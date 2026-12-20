@@ -60,14 +60,22 @@
 // resolve and format with en-US rules, stated);
 // startViewTransition runs the update callback and
 // settles ready/finished (no visual transition).
+// (Stage 1C supersedes the IdleDetector/EyeDropper/
+// DocumentPictureInPicture/WebGPU presence described
+// in the probe notes above: all hidden, see HONESTY
+// RULE; Intl supportedLocalesOf/resolvedOptions now
+// report en-US only, matching the formatting.)
 //
 // HONESTY RULE: no QUIC host (WebTransport ready/closed
-// reject, streams never connect), no idle/eye-dropper/
-// OTP/digital-credential/PiP host (requestPermission
-// denied / open+requestWindow reject), no GPU adapter
-// (navigator.gpu.requestAdapter resolves null, GPU*
-// ctors illegal). Shape and failure agree; nothing
-// fakes a grant, a connection, or an adapter.
+// reject, streams never connect), no OTP/digital-
+// credential host. Stage 1C: IdleDetector, EyeDropper,
+// DocumentPictureInPicture (+ documentPictureInPicture)
+// and WebGPU (navigator.gpu + GPU*) are NOT exposed at
+// all — presence alone sent sites down paths that
+// always denied/rejected/resolved-null instead of their
+// fallback. Implementations stay internal for host
+// wiring. Intl is honestly en-US only (see below).
+// Nothing fakes a grant, a connection, or an adapter.
 (function () {
   "use strict";
   var G = globalThis;
@@ -1382,6 +1390,7 @@
   // ---------- IdleDetector / EyeDropper ----------
   var idleI = legalInterface("IdleDetector",
     ["userState", "screenState"], 0, {
+      noGlobal: true, // Stage 1C: hidden, no idle host
       eventTarget: true,
       init: function (slot, args, self) {
         slot.userState = null;
@@ -1418,7 +1427,7 @@
     return undefined;
   }, 0);
   var eyeDropperI = legalInterface("EyeDropper", [],
-    0, {});
+    0, { noGlobal: true }); // Stage 1C: hidden
   defMethod(eyeDropperI.proto, "open",
     function (options) {
       eyeDropperI.slot(this, "open");
@@ -1515,8 +1524,14 @@
       return Object.freeze([]);
     });
   tailState.gpuInstance = gpuInstance;
+  // Stage 1C: navigator.gpu not exposed (no adapter
+  // host; presence + requestAdapter()->null trapped
+  // sites that would have fallen back to WebGL/canvas).
   if (G.navigator) {
-    defNavGetter("gpu", gpuInstance);
+    try { delete G.navigator.gpu; } catch (e) {}
+    try {
+      delete Object.getPrototypeOf(G.navigator).gpu;
+    } catch (e) {}
   }
   ["GPUAdapter", "GPUDevice", "GPUBuffer",
    "GPUTexture", "GPUTextureView", "GPUSampler",
@@ -1541,6 +1556,24 @@
     });
   eventCtor("GPUUncapturedErrorEvent", "Event",
     [["error", any, null]], null);
+  // Stage 1C: GPU* interface names hidden with
+  // navigator.gpu (implementations stay internal).
+  deleteGlobals(tailState.gpuNames = ["GPU",
+    "GPUAdapter", "GPUDevice",    "GPUBuffer", "GPUTexture", "GPUTextureView",
+    "GPUSampler", "GPUBindGroup",
+    "GPUBindGroupLayout", "GPUPipelineLayout",
+    "GPUShaderModule", "GPUComputePipeline",
+    "GPURenderPipeline", "GPUCommandEncoder",
+    "GPUComputePassEncoder", "GPURenderPassEncoder",
+    "GPURenderBundleEncoder", "GPURenderBundle",
+    "GPUCommandBuffer", "GPUQueue", "GPUQuerySet",
+    "GPUCanvasContext", "GPUCompilationInfo",
+    "GPUCompilationMessage", "GPUError",
+    "GPUValidationError", "GPUOutOfMemoryError",
+    "GPUInternalError", "GPUPipelineError",
+    "GPUSupportedFeatures", "GPUSupportedLimits",
+    "GPUAdapterInfo",
+    "GPUUncapturedErrorEvent"]);
 
   // ---------- DocumentPictureInPicture ----------
   var docPipI = fieldInterface(
@@ -1559,10 +1592,13 @@
         "DocumentPictureInPicture.requestWindow: " +
         "no picture-in-picture host in Pluto"));
     }, 0);
-  if (isPage) {
-    defGlobal("documentPictureInPicture",
-      docPipInstance);
-  }
+  // Stage 1C: DocumentPictureInPicture +
+  // documentPictureInPicture hidden (no PiP host;
+  // requestWindow always rejected). Internal instance
+  // stays for host wiring.
+  void docPipInstance;
+  deleteGlobals(["DocumentPictureInPicture",
+    "documentPictureInPicture"]);
 
   // ---------- ViewTransition ----------
   var viewTransitionI = fieldInterface(
@@ -1671,11 +1707,17 @@
   // === TAIL SPLIT 2 (build.rs splits here) ===
 
   // ---------- Intl (one shared implementation) ----------
-  // en-US formatting rules; other locales resolve and
-  // format with en-US rules (stated limit, same as the
-  // QuickJS api178 surface this replaces; tok-js had a
-  // divergent stub). timeZone conversion is real for
-  // UTC and the local zone only.
+  // Stage 1C: honestly en-US only. Formatting always
+  // used en-US rules, but supportedLocalesOf echoed
+  // every requested locale and resolvedOptions().locale
+  // reported the request — sites that checked either
+  // believed e.g. fr formatting existed. Now
+  // supportedLocalesOf returns only en/en-US requests
+  // and resolvedOptions().locale is always "en-US"
+  // (requested tags are still validated, and
+  // getCanonicalLocales/Intl.Locale still canonicalise
+  // any tag — that part is real). timeZone conversion
+  // is real for UTC and the local zone only.
   var MONTHS = ["January", "February", "March",
     "April", "May", "June", "July", "August",
     "September", "October", "November", "December"];
@@ -1724,11 +1766,13 @@
     return list.map(canonicalLocale);
   }
   function pickLocale(locales) {
-    var list = localeList(locales);
-    return list.length ? list[0] : "en-US";
+    localeList(locales); // validate requested tags
+    return "en-US"; // Stage 1C: only locale we format
   }
   function supportedLocalesOf(locales) {
-    return localeList(locales);
+    return localeList(locales).filter(function (tag) {
+      return tag === "en" || tag === "en-US";
+    });
   }
   function intlOptions(options, iface) {
     if (options === undefined || options === null) {
@@ -3085,27 +3129,22 @@
     "WebTransportDatagramDuplexStream",
     "WebTransportBidirectionalStream",
     "WebTransportReceiveStream",
-    "WebTransportSendStream", "GPU", "GPUAdapter",
-    "GPUDevice", "GPUBuffer", "GPUTexture",
-    "GPUTextureView", "GPUSampler", "GPUBindGroup",
-    "GPUBindGroupLayout", "GPUPipelineLayout",
-    "GPUShaderModule", "GPUComputePipeline",
-    "GPURenderPipeline", "GPUCommandEncoder",
-    "GPUComputePassEncoder", "GPURenderPassEncoder",
-    "GPURenderBundleEncoder", "GPURenderBundle",
-    "GPUCommandBuffer", "GPUQueue", "GPUQuerySet",
-    "GPUCanvasContext", "GPUCompilationInfo",
-    "GPUCompilationMessage", "GPUError",
-    "GPUValidationError", "GPUOutOfMemoryError",
-    "GPUInternalError", "GPUPipelineError",
-    "GPUSupportedFeatures", "GPUSupportedLimits",
-    "GPUAdapterInfo", "GPUUncapturedErrorEvent"];
+    "WebTransportSendStream"].concat(
+      tailState.gpuNames);
   function applyWorkerShape(mode) {
     deleteGlobals(WINDOW_ONLY);
+    // Stage 1C: GPU* + navigator.gpu hidden in every
+    // realm (no adapter host), worker and SW alike.
+    deleteGlobals(tailState.gpuNames);
+    if (G.navigator) {
+      try { delete G.navigator.gpu; } catch (e) {}
+      try {
+        delete Object.getPrototypeOf(G.navigator).gpu;
+      } catch (e) {}
+    }
     if (mode === "sw") {
       deleteGlobals(SW_ONLY_DELETE);
       deleteGlobals(["FileReaderSync"]);
-      try { delete G.navigator.gpu; } catch (e) {}
     } else {
       defGlobal("FileReaderSync",
         tailState.fileReaderSyncCtor);
@@ -3117,9 +3156,6 @@
         tailState.lockManagerInstance);
       defNavGetter("scheduling",
         tailState.schedulingInstance);
-      if (mode !== "sw") {
-        defNavGetter("gpu", tailState.gpuInstance);
-      }
     }
   }
   Object.defineProperty(G, "__plutoTailApplyWorker",

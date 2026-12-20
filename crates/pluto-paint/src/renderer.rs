@@ -52,8 +52,14 @@
 //! The renderer owns its own `FontSystem` for `SwashCache` lookups: the
 //! cache keys in the display list are font ids, and two `FontSystem`s
 //! loading the same system fonts in the same order assign the same ids.
-//! (If that ever proves untrue on a machine, the fix is to hand the
-//! renderer's `FontSystem` to layout instead of building a second one.)
+//! Stage 3: `@font-face` faces reach this `FontSystem` through
+//! pluto-layout's shared registry — `prepare` syncs it (and rebuilds
+//! the font-id map) before glyph lookup, and
+//! [`PaintRenderer::load_web_fonts`] registers faces directly. That
+//! covers same-process rendering; a renderer in another process
+//! still needs the font bytes delivered over IPC/display-list
+//! resources, which is outside this stage's file scope (the shell
+//! must forward them — glyph ids alone cannot carry a face).
 
 use crate::canvas::is_video_blob_id;
 use crate::glyph_key::font_id_map;
@@ -188,13 +194,13 @@ fn clip_coverage(page: vec2<f32>) -> f32 {
             let half = slot.rect.zw * 0.5;
             let center = slot.rect.xy + half;
             let d = rounded_box_sdf(page - center, half, slot.radii_a.xy, slot.radii_a.zw, slot.radii_b.xy, slot.radii_b.zw);
-            cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+            cov = min(cov, 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d));
         } else if (slot.kind == 1u) {
             let d = polygon_sdf(page, slot.points, slot.point_count, slot.even_odd);
-            cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+            cov = min(cov, 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d));
         } else if (slot.kind == 2u) {
             let d = ellipse_sdf(page, slot.rect.xy, slot.rect.zw);
-            cov = min(cov, 1.0 - smoothstep(-0.5, 0.5, d));
+            cov = min(cov, 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d));
         }
     }
     return cov;
@@ -216,6 +222,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -264,6 +273,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -315,6 +327,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -375,6 +390,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -429,6 +447,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -487,6 +508,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -531,7 +555,7 @@ fn rounded_fs(in: RoundedOut) -> @location(0) vec4<f32> {
     let half = in.rect.zw * 0.5;
     let center = in.rect.xy + half;
     let d = rounded_box_sdf(in.page - center, half, in.radii_a.xy, in.radii_a.zw, in.radii_b.xy, in.radii_b.zw);
-    let cov = (1.0 - smoothstep(-0.5, 0.5, d)) * clip_coverage(in.page);
+    let cov = (1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d)) * clip_coverage(in.page);
     if (cov <= 0.0) { discard; }
     return vec4<f32>(in.color.rgb, in.color.a * cov);
 }
@@ -552,6 +576,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -608,8 +635,8 @@ fn border_fs(in: BorderOut) -> @location(0) vec4<f32> {
     let inner_half = in.inner.zw * 0.5;
     let inner_center = in.inner.xy + inner_half;
     let d_inner = rounded_box_sdf(in.page - inner_center, inner_half, in.inner_radii_a.xy, in.inner_radii_a.zw, in.inner_radii_b.xy, in.inner_radii_b.zw);
-    let outer_cov = 1.0 - smoothstep(-0.5, 0.5, d_outer);
-    let inner_cov = 1.0 - smoothstep(-0.5, 0.5, d_inner);
+    let outer_cov = 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d_outer);
+    let inner_cov = 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d_inner);
     let cov = (outer_cov - inner_cov) * clip_coverage(in.page);
     if (cov <= 0.0) { discard; }
     return vec4<f32>(in.color.rgb, in.color.a * cov);
@@ -632,6 +659,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -695,15 +725,15 @@ fn shadow_fs(in: ShadowOut) -> @location(0) vec4<f32> {
         let pad_half = in.pad.zw * 0.5;
         let pad_center = in.pad.xy + pad_half;
         let d_pad = rounded_box_sdf(in.page - pad_center, pad_half, in.pad_radii_a.xy, in.pad_radii_a.zw, in.pad_radii_b.xy, in.pad_radii_b.zw);
-        let pad_cov = 1.0 - smoothstep(-0.5, 0.5, d_pad);
+        let pad_cov = 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d_pad);
         if (sigma < 0.01) {
-            cov = pad_cov * smoothstep(-0.5, 0.5, d);
+            cov = pad_cov * smoothstep(-uniforms.aa.x, uniforms.aa.x, d);
         } else {
             cov = pad_cov * 0.5 * (1.0 + erf_approx(d / (sigma * 1.41421356)));
         }
     } else {
         if (sigma < 0.01) {
-            cov = 1.0 - smoothstep(-0.5, 0.5, d);
+            cov = 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d);
         } else {
             cov = 0.5 * (1.0 - erf_approx(d / (sigma * 1.41421356)));
         }
@@ -794,6 +824,9 @@ var<uniform> clip: ClipUniform;
 struct Uniforms {
     viewport: vec2<f32>,
     scroll: vec2<f32>,
+    // aa.x: SDF AA half-width in list px (0.5 / display scale,
+    // written by prepare_scaled); aa.y: the display scale.
+    aa: vec2<f32>,
 }
 
 @group(0) @binding(0)
@@ -891,7 +924,7 @@ fn composite_fs(in: CompositeOut) -> @location(0) vec4<f32> {
     let half = composite.rect.zw * 0.5;
     let center = composite.rect.xy + half;
     let d = rounded_box_sdf(page - center, half, composite.radii_a.xy, composite.radii_a.zw, composite.radii_b.xy, composite.radii_b.zw);
-    var cov = 1.0 - smoothstep(-0.5, 0.5, d);
+    var cov = 1.0 - smoothstep(-uniforms.aa.x, uniforms.aa.x, d);
     cov = cov * clip_coverage(page);
     if (cov <= 0.0) { discard; }
     let uv = in.pos.xy / composite.tex_size;
@@ -1502,6 +1535,24 @@ pub fn shadow_coverage(
     pad: [f32; 4],
     pad_radii: ResolvedCorners,
 ) -> f32 {
+    shadow_coverage_scaled(page, shape, shape_radii, sigma, inset, pad, pad_radii, 1.0)
+}
+
+/// [`shadow_coverage`] at a display scale: the sharp-branch
+/// AA band is half a device px (`aa_half_width`), mirroring
+/// the shader's `uniforms.aa.x`.
+#[allow(clippy::too_many_arguments)]
+pub fn shadow_coverage_scaled(
+    page: [f32; 2],
+    shape: [f32; 4],
+    shape_radii: ResolvedCorners,
+    sigma: f32,
+    inset: bool,
+    pad: [f32; 4],
+    pad_radii: ResolvedCorners,
+    scale: f32,
+) -> f32 {
+    let aa = aa_half_width(scale);
     const SQRT_2: f32 = std::f32::consts::SQRT_2;
     let smoothstep = |edge0: f32, edge1: f32, x: f32| {
         let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -1522,9 +1573,9 @@ pub fn shadow_coverage(
             pad_half,
             pad_radii,
         );
-        let pad_cov = 1.0 - smoothstep(-0.5, 0.5, d_pad);
+        let pad_cov = 1.0 - smoothstep(-aa, aa, d_pad);
         if sigma < 0.01 {
-            pad_cov * smoothstep(-0.5, 0.5, d)
+            pad_cov * smoothstep(-aa, aa, d)
         } else {
             pad_cov * 0.5 * (1.0 + erf_approx(d / (sigma * SQRT_2)))
         }
@@ -3058,20 +3109,191 @@ fn upload_colour_glyph(queue: &wgpu::Queue, texture: &wgpu::Texture, rect: Atlas
 /// and must not be clamped. (Stage 1 research: the old code added
 /// `placement.top` here, displacing each glyph down by `2 * top` —
 /// most for overshooting round letters like O/S.)
+#[allow(dead_code)]
 fn glyph_quad(glyph: &PaintGlyph, placement: cosmic_text::Placement) -> (f32, f32, f32, f32) {
-    let x0 = glyph.x + placement.left as f32;
-    let y0 = glyph.y - placement.top as f32;
+    glyph_quad_scaled(glyph, placement, 1.0)
+}
+
+/// Glyph quad in list px when the glyph rasterized at
+/// `scale` device px per list px: placement metrics are
+/// device px and divide back down.
+fn glyph_quad_scaled(
+    glyph: &PaintGlyph,
+    placement: cosmic_text::Placement,
+    scale: f32,
+) -> (f32, f32, f32, f32) {
+    let scale = sanitize_scale(scale);
+    let x0 = glyph.x + placement.left as f32 / scale;
+    let y0 = glyph.y - placement.top as f32 / scale;
     (
         x0,
         y0,
-        x0 + placement.width as f32,
-        y0 + placement.height as f32,
+        x0 + placement.width as f32 / scale,
+        y0 + placement.height as f32 / scale,
     )
 }
 
 /// Identity of a `prepare` call for the clean-skip check:
 /// (list address, viewport, scroll).
-type PreparedIdentity = (usize, (f32, f32), (f32, f32));
+/// Sanitize a display scale (device px per list px): finite
+/// and positive, clamped to a sane raster range.
+pub fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.1, 16.0)
+    } else {
+        1.0
+    }
+}
+
+/// SDF antialiasing half-width in list px at `scale`: half a
+/// device pixel. At scale 2 the AA band is 0.25 list px wide
+/// on each side of an edge (one device px total).
+pub fn aa_half_width(scale: f32) -> f32 {
+    0.5 / sanitize_scale(scale)
+}
+
+/// Snap one edge coordinate to the device-pixel grid. Device
+/// position is `(edge + translate - scroll) * scale`; the
+/// snapped list coordinate puts it on an integer.
+fn snap_edge(edge: f32, translate: f32, scroll: f32, scale: f32) -> f32 {
+    scroll - translate + ((edge + translate - scroll) * scale).round() / scale
+}
+
+/// Snap a rect's edges to device px, keeping a positive size
+/// from collapsing below one device px when it was at least
+/// half a device px (a hairline divider stays visible, crisp,
+/// instead of blurring across two rows or vanishing).
+fn snap_rect(
+    rect: [f32; 4],
+    translate: (f32, f32),
+    scroll: (f32, f32),
+    scale: f32,
+) -> [f32; 4] {
+    let [x, y, w, h] = rect;
+    let x0 = snap_edge(x, translate.0, scroll.0, scale);
+    let mut x1 = snap_edge(x + w, translate.0, scroll.0, scale);
+    let y0 = snap_edge(y, translate.1, scroll.1, scale);
+    let mut y1 = snap_edge(y + h, translate.1, scroll.1, scale);
+    if x1 <= x0 && w * scale >= 0.5 {
+        x1 = x0 + 1.0 / scale;
+    }
+    if y1 <= y0 && h * scale >= 0.5 {
+        y1 = y0 + 1.0 / scale;
+    }
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
+/// Hairline snapping for one item: axis-aligned, untransformed
+/// (pure-translation transform at most) borders and
+/// backgrounds snap their edges to device px. Border rings
+/// always snap (outer and inner edges, widths re-derived);
+/// fill/rounded rects snap when a dimension is hairline
+/// (<= 2 device px -- dividers, rules, border segments).
+/// Anything rotated/scaled by a transform, and large
+/// backgrounds, paint unsnapped (the SDF AA band, scaled by
+/// `aa_half_width`, handles their edges). `None` = no snap.
+fn snap_item(
+    item: &DisplayItem,
+    transform: &Affine,
+    scroll: (f32, f32),
+    scale: f32,
+) -> Option<DisplayItem> {
+    if transform.a != 1.0 || transform.d != 1.0 || transform.b != 0.0 || transform.c != 0.0 {
+        return None;
+    }
+    let translate = (transform.e, transform.f);
+    match item {
+        DisplayItem::Border {
+            x,
+            y,
+            width,
+            height,
+            widths,
+            radii,
+            color,
+        } => {
+            let outer = snap_rect([*x, *y, *width, *height], translate, scroll, scale);
+            let inner = [
+                x + widths[3],
+                y + widths[0],
+                (width - widths[1] - widths[3]).max(0.0),
+                (height - widths[0] - widths[2]).max(0.0),
+            ];
+            // Snap inner edges directly (not via snap_rect's
+            // min-size rule: a border covering the whole box
+            // keeps a zero inner rect).
+            let ix0 = snap_edge(inner[0], translate.0, scroll.0, scale)
+                .clamp(outer[0], outer[0] + outer[2]);
+            let ix1 = snap_edge(inner[0] + inner[2], translate.0, scroll.0, scale)
+                .clamp(ix0, outer[0] + outer[2]);
+            let iy0 = snap_edge(inner[1], translate.1, scroll.1, scale)
+                .clamp(outer[1], outer[1] + outer[3]);
+            let iy1 = snap_edge(inner[1] + inner[3], translate.1, scroll.1, scale)
+                .clamp(iy0, outer[1] + outer[3]);
+            // A visible hairline side keeps >= 1 device px.
+            let mut snapped_widths = [
+                (iy0 - outer[1]).max(0.0),
+                (outer[0] + outer[2] - ix1).max(0.0),
+                (outer[1] + outer[3] - iy1).max(0.0),
+                (ix0 - outer[0]).max(0.0),
+            ];
+            for i in 0..4 {
+                if widths[i] > 0.0
+                    && widths[i] * scale >= 0.5
+                    && snapped_widths[i] <= 0.0
+                {
+                    snapped_widths[i] = 1.0 / scale;
+                }
+            }
+            Some(DisplayItem::Border {
+                x: outer[0],
+                y: outer[1],
+                width: outer[2],
+                height: outer[3],
+                widths: snapped_widths,
+                radii: *radii,
+                color: *color,
+            })
+        }
+        DisplayItem::FillRect {
+            x,
+            y,
+            width,
+            height,
+            color,
+        } if width.min(*height) * scale <= 2.0 => {
+            let r = snap_rect([*x, *y, *width, *height], translate, scroll, scale);
+            Some(DisplayItem::FillRect {
+                x: r[0],
+                y: r[1],
+                width: r[2],
+                height: r[3],
+                color: *color,
+            })
+        }
+        DisplayItem::RoundedRect {
+            x,
+            y,
+            width,
+            height,
+            radii,
+            color,
+        } if width.min(*height) * scale <= 2.0 => {
+            let r = snap_rect([*x, *y, *width, *height], translate, scroll, scale);
+            Some(DisplayItem::RoundedRect {
+                x: r[0],
+                y: r[1],
+                width: r[2],
+                height: r[3],
+                radii: *radii,
+                color: *color,
+            })
+        }
+        _ => None,
+    }
+}
+
+type PreparedIdentity = (usize, (f32, f32), (f32, f32), u32);
 
 pub struct PaintRenderer {
     rect_pipeline: wgpu::RenderPipeline,
@@ -3138,9 +3360,12 @@ pub struct PaintRenderer {
     /// its colour namesake.
     colour_atlas: GlyphAtlas,
     font_system: FontSystem,
-    /// fontdb id (as the `u64` in [`GlyphKey`]) -> `fontdb::ID`,
-    /// built once from the font database: the reverse map
-    /// [`GlyphKey::to_cache_key`] needs.
+    /// `@font-face` registry hashes already synced into
+    /// `font_system` (Stage 3).
+    loaded_web_fonts: HashSet<u64>,
+    /// fontdb id (as the `u64` in [`GlyphKey`]) -> `fontdb::ID`:
+    /// the reverse map [`GlyphKey::to_cache_key`] needs. Rebuilt
+    /// whenever new webfont faces sync in.
     font_ids: HashMap<u64, fontdb::ID>,
     swash: SwashCache,
     rect_buffer: Option<wgpu::Buffer>,
@@ -3189,6 +3414,9 @@ pub struct PaintRenderer {
     /// same identity is a clean skip — no rebuild, no re-encode.
     last_prepared: Option<PreparedIdentity>,
     viewport: (f32, f32),
+    /// Display scale last written to the uniform (device px
+    /// per list px; see `prepare_scaled`).
+    scale: f32,
     /// The scroll offset last written to the uniform (page
     /// coordinates): the vertex shaders subtract it, so the content
     /// scrolls without a re-layout. The canvas fill is translated
@@ -3230,7 +3458,7 @@ impl PaintRenderer {
         }));
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pluto viewport uniform"),
-            contents: bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0]),
+            contents: bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0, 0.5, 1.0]),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         // Group 0 carries the viewport/scroll uniform (binding
@@ -4045,8 +4273,12 @@ impl PaintRenderer {
 
         // The font-id map for resolving wire glyph keys: built from
         // this renderer's own FontSystem, which loads the same system
-        // fonts in the same order as layout's.
-        let font_system = FontSystem::new();
+        // fonts in the same order as layout's. Stage 3: sync any
+        // already-registered `@font-face` faces first so their ids
+        // line up with layout's.
+        let mut font_system = FontSystem::new();
+        let mut loaded_web_fonts = HashSet::new();
+        pluto_layout::sync_web_fonts(&mut font_system, &mut loaded_web_fonts);
         let font_ids = font_id_map(&font_system);
 
         Self {
@@ -4073,6 +4305,7 @@ impl PaintRenderer {
             mask_atlas: GlyphAtlas::new(),
             colour_atlas: GlyphAtlas::new(),
             font_system,
+            loaded_web_fonts,
             font_ids,
             swash: SwashCache::new(),
             rect_buffer: None,
@@ -4091,6 +4324,7 @@ impl PaintRenderer {
             image_meta: ImageTextureCache::new(),
             last_prepared: None,
             viewport: (1.0, 1.0),
+            scale: 1.0,
             scroll: (0.0, 0.0),
             target_format: format,
             atlas_full_skips: 0,
@@ -4098,6 +4332,39 @@ impl PaintRenderer {
             subpixel_skips: 0,
             image_skips: 0,
             items_culled: 0,
+        }
+    }
+
+    /// Register `@font-face` faces with this renderer (Stage 3):
+    /// they enter pluto-layout's shared registry and sync into
+    /// this renderer's `FontSystem`; the font-id map rebuilds and
+    /// the clean-skip identity invalidates so the next `prepare`
+    /// re-rasterises glyphs in the new faces. Returns per-input
+    /// decode errors (WOFF2 unsupported offline).
+    pub fn load_web_fonts(
+        &mut self,
+        faces: &[pluto_layout::WebFontFaceInput],
+    ) -> Vec<(usize, pluto_layout::FontDecodeError)> {
+        let mut errors = Vec::new();
+        for (i, face) in faces.iter().enumerate() {
+            if let Err(e) = pluto_layout::register_web_font(face) {
+                errors.push((i, e));
+            }
+        }
+        self.sync_web_fonts();
+        errors
+    }
+
+    /// Sync the shared `@font-face` registry into this renderer's
+    /// `FontSystem`. True when new faces landed (font-id map
+    /// rebuilt, clean-skip invalidated).
+    pub fn sync_web_fonts(&mut self) -> bool {
+        if pluto_layout::sync_web_fonts(&mut self.font_system, &mut self.loaded_web_fonts) {
+            self.font_ids = font_id_map(&self.font_system);
+            self.last_prepared = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -4149,11 +4416,54 @@ impl PaintRenderer {
         viewport: (f32, f32),
         scroll: (f32, f32),
     ) {
+        self.prepare_scaled(list, resources, device, queue, viewport, scroll, 1.0)
+    }
+
+    /// Like [`Self::prepare`], with the display scale: device
+    /// px per list px (the monitor scale factor; the list
+    /// itself is already page-zoom scaled, so this is NOT
+    /// zoom x scale -- it is the factor `render`'s target
+    /// rect applies on top of list coordinates). It drives:
+    ///
+    /// * glyph rasterization: glyphs rasterize into the atlas
+    ///   at `font_size * scale` (subpixel bins from the scaled
+    ///   position) and their quads shrink back to list px, so
+    ///   text is sharp on HiDPI instead of an upscaled bitmap;
+    /// * the SDF AA half-width uniform (`0.5 / scale` list
+    ///   px = half a device px) for rounded/border/shadow/
+    ///   clip edges;
+    /// * hairline snapping of axis-aligned untransformed
+    ///   borders/backgrounds to device px (see `snap_item`).
+    ///
+    /// The clean-skip identity includes the scale: a scale
+    /// change rebuilds even for the same list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_scaled(
+        &mut self,
+        list: &DisplayList,
+        resources: &ResourceTable,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        viewport: (f32, f32),
+        scroll: (f32, f32),
+        scale: f32,
+    ) {
+        let scale = sanitize_scale(scale);
         let started = Instant::now();
+        // Stage 3: `@font-face` faces registered since the last
+        // frame (by layout/engine in this process) must be in this
+        // FontSystem before glyph lookup; syncing invalidates the
+        // clean-skip identity when faces land.
+        self.sync_web_fonts();
         // Clean skip (Stage 8 Rec 1/5): the same list, viewport,
         // and scroll as last time paints nothing new — the buffers
         // and runs from the last prepare stay valid.
-        let identity = (list as *const DisplayList as usize, viewport, scroll);
+        let identity = (
+            list as *const DisplayList as usize,
+            viewport,
+            scroll,
+            scale.to_bits(),
+        );
         if self.last_prepared == Some(identity) {
             if let Ok(mut counters) = perf::global().lock() {
                 counters.frames_clean_skipped += 1;
@@ -4183,13 +4493,21 @@ impl PaintRenderer {
         }
         self.last_prepared = Some(identity);
 
-        if viewport != self.viewport || scroll != self.scroll {
+        if viewport != self.viewport || scroll != self.scroll || scale != self.scale {
             self.viewport = viewport;
             self.scroll = scroll;
+            self.scale = scale;
             queue.write_buffer(
                 &self.uniform_buffer,
                 0,
-                bytemuck::cast_slice(&[viewport.0, viewport.1, scroll.0, scroll.1]),
+                bytemuck::cast_slice(&[
+                    viewport.0,
+                    viewport.1,
+                    scroll.0,
+                    scroll.1,
+                    aa_half_width(scale),
+                    scale,
+                ]),
             );
         }
 
@@ -4535,8 +4853,12 @@ impl PaintRenderer {
                 | DisplayItem::Highlight { .. } => {
                     has_content = true;
                     let first = rect_vertices.len() as u32;
-                    let verts =
-                        rect_vertices_for(item, &effective_transform, effective_opacity);
+                    let snapped = snap_item(item, &effective_transform, scroll, scale);
+                    let verts = rect_vertices_for(
+                        snapped.as_ref().unwrap_or(item),
+                        &effective_transform,
+                        effective_opacity,
+                    );
                     let count = verts.len() as u32;
                     rect_vertices.extend(verts);
                     extend_run(
@@ -4553,8 +4875,12 @@ impl PaintRenderer {
                 DisplayItem::RoundedRect { .. } => {
                     has_content = true;
                     let first = rounded_vertices.len() as u32;
-                    let verts =
-                        rounded_vertices_for(item, &effective_transform, effective_opacity);
+                    let snapped = snap_item(item, &effective_transform, scroll, scale);
+                    let verts = rounded_vertices_for(
+                        snapped.as_ref().unwrap_or(item),
+                        &effective_transform,
+                        effective_opacity,
+                    );
                     let count = verts.len() as u32;
                     rounded_vertices.extend(verts);
                     extend_run(
@@ -4589,8 +4915,12 @@ impl PaintRenderer {
                 DisplayItem::Border { .. } => {
                     has_content = true;
                     let first = border_vertices.len() as u32;
-                    let verts =
-                        border_vertices_for(item, &effective_transform, effective_opacity);
+                    let snapped = snap_item(item, &effective_transform, scroll, scale);
+                    let verts = border_vertices_for(
+                        snapped.as_ref().unwrap_or(item),
+                        &effective_transform,
+                        effective_opacity,
+                    );
                     let count = verts.len() as u32;
                     border_vertices.extend(verts);
                     extend_run(
@@ -4631,9 +4961,27 @@ impl PaintRenderer {
                         // unresolvable key (a font the renderer
                         // never loaded) is skipped like a cache
                         // miss — never drawn wrong.
-                        let Some(cache_key) = glyph.key.to_cache_key(&self.font_ids) else {
+                        let Some(mut cache_key) = glyph.key.to_cache_key(&self.font_ids)
+                        else {
                             continue;
                         };
+                        // Rasterize at device size: font size
+                        // and subpixel bins scale, the quad
+                        // (below) divides placement back to
+                        // list px. The atlas keys on the scaled
+                        // cache key, so scales coexist.
+                        if scale != 1.0 {
+                            let size = f32::from_bits(cache_key.font_size_bits) * scale;
+                            cache_key.font_size_bits = size.to_bits();
+                            let bin = |pos: f32| match crate::subpixel_bin(pos * scale) {
+                                0 => cosmic_text::SubpixelBin::Zero,
+                                1 => cosmic_text::SubpixelBin::One,
+                                2 => cosmic_text::SubpixelBin::Two,
+                                _ => cosmic_text::SubpixelBin::Three,
+                            };
+                            cache_key.x_bin = bin(glyph.x);
+                            cache_key.y_bin = bin(glyph.y);
+                        }
                         let Some(image) = self
                             .swash
                             .get_image(&mut self.font_system, cache_key)
@@ -4670,7 +5018,8 @@ impl PaintRenderer {
                             }
                             continue;
                         }
-                        let (gx0, gy0, gx1, gy1) = glyph_quad(glyph, placement);
+                        let (gx0, gy0, gx1, gy1) =
+                            glyph_quad_scaled(glyph, placement, scale);
                         // The quad's corners through the current
                         // transform (Rec 7): a rotated glyph stays
                         // a rotated quad — the AABB alone would
@@ -5016,6 +5365,10 @@ impl PaintRenderer {
                 | DisplayItem::PopFixed => {
                     unreachable!("stack items handled above")
                 }
+                // A frame marker that reaches the renderer is
+                // an iframe with no live child composited yet:
+                // it paints nothing.
+                DisplayItem::FrameMarker { .. } => {}
             }
         }
 
@@ -5786,6 +6139,99 @@ mod tests {
     use crate::DisplayItem;
     use pluto_layout::{LayoutTree, Theme};
     use cosmic_text::{Attrs, Buffer, Metrics, Shaping};
+
+    #[test]
+    fn aa_and_snap_follow_display_scale() {
+        assert_eq!(aa_half_width(1.0), 0.5);
+        assert_eq!(aa_half_width(2.0), 0.25);
+        assert_eq!(aa_half_width(0.0), 0.5);
+        assert_eq!(sanitize_scale(f32::NAN), 1.0);
+        // 1px divider at x=10.3, scale 2: edges snap to
+        // device grid (multiples of 0.5), width stays 1.
+        let item = DisplayItem::FillRect {
+            x: 10.3,
+            y: 5.2,
+            width: 1.0,
+            height: 40.0,
+            color: [0.0; 4],
+        };
+        match snap_item(&item, &Affine::identity(), (0.0, 0.0), 2.0) {
+            Some(DisplayItem::FillRect { x, y, width, height, .. }) => {
+                assert_eq!((x, width), (10.5, 1.0));
+                assert_eq!((y, height), (5.0, 40.0));
+            }
+            other => panic!("expected snapped fill, got {other:?}"),
+        }
+        // Large background does not snap.
+        let big = DisplayItem::FillRect {
+            x: 10.3,
+            y: 5.2,
+            width: 100.0,
+            height: 40.0,
+            color: [0.0; 4],
+        };
+        assert!(snap_item(&big, &Affine::identity(), (0.0, 0.0), 2.0).is_none());
+        // Rotated transform never snaps.
+        let rot = Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 0.0, f: 0.0 };
+        assert!(snap_item(&item, &rot, (0.0, 0.0), 2.0).is_none());
+        // Border ring: fractional origin, 1px widths at
+        // scale 2 snap outer+inner to the 0.5 grid.
+        let border = DisplayItem::Border {
+            x: 10.3,
+            y: 10.3,
+            width: 50.0,
+            height: 30.0,
+            widths: [1.0; 4],
+            radii: ResolvedCorners::ZERO,
+            color: [0.0; 4],
+        };
+        match snap_item(&border, &Affine::identity(), (0.0, 0.0), 2.0) {
+            Some(DisplayItem::Border { x, y, widths, .. }) => {
+                assert_eq!((x, y), (10.5, 10.5));
+                assert_eq!(widths, [1.0; 4]);
+            }
+            other => panic!("expected snapped border, got {other:?}"),
+        }
+        // Hairline 0.4px at scale 2 = 0.8 device px: kept at
+        // 1 device px (0.5 list px), not vanished.
+        let hair = DisplayItem::FillRect {
+            x: 10.1,
+            y: 0.0,
+            width: 0.4,
+            height: 10.0,
+            color: [0.0; 4],
+        };
+        match snap_item(&hair, &Affine::identity(), (0.0, 0.0), 2.0) {
+            Some(DisplayItem::FillRect { width, .. }) => {
+                assert!(width >= 0.5, "hairline kept: {width}")
+            }
+            other => panic!("expected snapped hairline, got {other:?}"),
+        }
+        // Glyph quad: device placement divides back to list px.
+        let glyph = PaintGlyph {
+            x: 10.0,
+            y: 20.0,
+            key: crate::GlyphKey {
+                font_id: 0,
+                glyph_id: 1,
+                font_size_bits: 32.0f32.to_bits(),
+                x_bin: 0,
+                y_bin: 0,
+                font_weight: 400,
+                flags: 0,
+            },
+        };
+        let placement = cosmic_text::Placement {
+            left: 2,
+            top: 24,
+            width: 16,
+            height: 28,
+        };
+        assert_eq!(
+            glyph_quad_scaled(&glyph, placement, 2.0),
+            (11.0, 8.0, 19.0, 22.0)
+        );
+    }
 
     /// Real cache keys, shaped from a real font (DejaVu ships in the
     /// sandbox), so the test does not guess at `CacheKey`'s fields.

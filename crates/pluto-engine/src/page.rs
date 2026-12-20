@@ -149,6 +149,15 @@ pub struct LoadSinks {
     /// defer, module, preload — none of them), and never
     /// hands a script to the hooks. Defaults to `true`.
     pub scripting: bool,
+    /// Stage 4 frame load context; None top-level.
+    pub frame: Option<FrameLoadContext>,
+}
+#[derive(Debug, Clone, Default)]
+pub struct FrameLoadContext {
+    pub ancestor_origins: Vec<String>,
+    pub resolution_base_url: Option<String>,
+    pub document_origin: Option<String>,
+    pub allow_downloads: bool,
 }
 
 impl Default for LoadSinks {
@@ -160,6 +169,7 @@ impl Default for LoadSinks {
             events: None,
             partial_tx: None,
             scripting: true,
+            frame: None,
         }
     }
 }
@@ -361,6 +371,8 @@ pub struct Document {
     /// from the DOM they carry, so a script-mutated `<base>` is
     /// honoured by the next sync.
     effective_base_url: String,
+    /// Stage 4 resolution base override (srcdoc/blank embedder base); effective base computed against this when set.
+    resolution_base_url: Option<String>,
     /// `defer` (and `type="module"`) scripts, in document order: run
     /// after the parse, before `DOMContentLoaded` (Stage 7).
     pub defer_scripts: Vec<NodeId>,
@@ -455,8 +467,12 @@ impl Document {
     /// there is no usable base (record 106). Origin, referrer,
     /// and storage keep using `base_url`; only *resolution* uses
     /// this.
-    pub fn effective_base_url(&self) -> &str {
-        &self.effective_base_url
+    pub fn effective_base_url(&self) -> &str { &self.effective_base_url }
+    pub fn resolution_base_url(&self) -> Option<&str> { self.resolution_base_url.as_deref() }
+    pub fn set_resolution_base_url(&mut self, base: Option<String>) {
+        self.resolution_base_url = base;
+        let fallback = self.resolution_base_url.as_deref().unwrap_or(&self.base_url).to_string();
+        self.effective_base_url = pluto_html::effective_base_url(&self.dom, &fallback);
     }
 
     /// A copy of this document with `dom` swapped in (the wave-2b
@@ -466,7 +482,8 @@ impl Document {
     /// -changed `<base>` takes effect on the next sync.
     pub fn with_dom(&self, dom: Dom) -> Document {
         let mut doc = self.clone();
-        doc.effective_base_url = pluto_html::effective_base_url(&dom, &doc.base_url);
+        let fallback = doc.resolution_base_url.clone().unwrap_or_else(|| doc.base_url.clone());
+        doc.effective_base_url = pluto_html::effective_base_url(&dom, &fallback);
         doc.dom = dom;
         doc
     }
@@ -482,6 +499,7 @@ impl Document {
             dom,
             sheet,
             base_url: base_url.to_string(),
+            resolution_base_url: None,
             defer_scripts: Vec::new(),
             async_scripts: Vec::new(),
             held_scripts: Vec::new(),
@@ -1175,6 +1193,7 @@ fn map_html_destination(d: HtmlDestination) -> Destination {
         HtmlDestination::Video => Destination::Video,
         HtmlDestination::WebSocket => Destination::WebSocket,
         HtmlDestination::Other => Destination::Other,
+        HtmlDestination::Iframe => Destination::Iframe,
     }
 }
 
@@ -1407,14 +1426,17 @@ pub async fn load_page_cancellable_with_hooks(
     // Dec 7 screenshot). The fetch-API gate in `js_host` still
     // rejects non-http(s) schemes — that is the `fetch()` API,
     // not the document loader, and stays as is.
-    if url == "about:blank" {
-        return Ok(PageLoad::Document(
-            Box::new(parse_document_with_base(
-                "<!doctype html><html><head></head><body></body></html>",
-                "about:blank",
-            )),
-            "about:blank".to_string(),
-        ));
+    if url == "about:blank" || url == "about:srcdoc" {
+        if sinks.frame.is_some() {
+            let base = sinks.frame.as_ref().and_then(|f| f.resolution_base_url.clone()).unwrap_or_else(|| url.clone());
+            return load_html_document(fetch, "<!doctype html><html><head></head><body></body></html>".to_string(), url.clone(), base, cancel, hooks, sinks, tab_id, epoch, viewport).await;
+        }
+        return Ok(PageLoad::Document(Box::new(parse_document_with_base("<!doctype html><html><head></head><body></body></html>", "about:blank")), "about:blank".to_string()));
+    }
+    if url.to_ascii_lowercase().starts_with("data:") {
+        if sinks.frame.is_none() { return Err("data: URLs are only allowed in frames".to_string()); }
+        let html = decode_data_url_html(&url)?;
+        return load_html_document(fetch, html, url.clone(), url.clone(), cancel, hooks, sinks, tab_id, epoch, viewport).await;
     }
     // Stage 9 Rec 7 (T11): scheme allowlist at the load entry
     // point — defence in depth behind `normalize_url` (link clicks
@@ -1649,6 +1671,14 @@ pub async fn load_page_cancellable_with_hooks(
                 return Err("document fetch ended without response headers".to_string());
             };
             decided = true;
+            if let Some(frame) = &sinks.frame {
+                let header_pairs: Vec<(String,String)> = headers.iter().filter_map(|(n,v)| v.to_str().ok().map(|v|(n.to_string(),v.to_string()))).collect();
+                if let Err(reason) = crate::frames::framing_allowed(&header_pairs, &final_url, &frame.ancestor_origins) {
+                    eprintln!("[pluto] framing refused: {reason}");
+                    stream_cancel.cancel().await;
+                    return Err(reason);
+                }
+            }
             {
                 use crate::downloads::{DownloadDecision, decide_with_sniff, is_mixed_download_blocked};
                 let disposition = headers
@@ -1689,9 +1719,8 @@ pub async fn load_page_cancellable_with_hooks(
                         // the load drives it. Record 171: a no-JS load parses with
                         // scripting off, so `<noscript>` contents are real
                         // elements, not one raw-text node.
-                        let parser = std::rc::Rc::new(std::cell::RefCell::new(
-                            Parser::with_opts(&final_url, sinks.scripting),
-                        ));
+                        let parser_base = sinks.frame.as_ref().and_then(|f| f.resolution_base_url.clone()).unwrap_or_else(|| final_url.clone());
+                        let parser = std::rc::Rc::new(std::cell::RefCell::new(Parser::with_opts(&parser_base, sinks.scripting)));
                         // Stage 11 Rec 10: the parser selects srcset / <picture>
                         // candidates against the real viewport, so its viewport must
                         // be the tab's, not the scanner default. DPR is 1.0: the
@@ -1707,6 +1736,7 @@ pub async fn load_page_cancellable_with_hooks(
                             h.set_document_csp(csp.clone());
                             h.parser_created(&parser);
                         }
+                        let frame_ctx = sinks.frame.clone();
                         let mut new_load = StreamingLoad::new(
                             fetch.clone(),
                             cancel.clone(),
@@ -1718,6 +1748,8 @@ pub async fn load_page_cancellable_with_hooks(
                             epoch,
                             csp,
                         );
+                        new_load.resolution_base_url = frame_ctx.as_ref().and_then(|f| f.resolution_base_url.clone());
+                        new_load.document_origin = frame_ctx.as_ref().and_then(|f| f.document_origin.clone());
                         // Feed the buffered prefix in 4 KiB chunks,
                         // like the old whole-body feed.
                         let buffered = std::mem::take(&mut prefix);
@@ -1734,6 +1766,9 @@ pub async fn load_page_cancellable_with_hooks(
                         return Err(format!("mixed download blocked: {final_url}"));
                     }
                     DownloadDecision::Download(mut prompt) => {
+                        if sinks.frame.as_ref().is_some_and(|f| !f.allow_downloads) {
+                            return Err("download blocked by sandbox (allow-downloads missing)".to_string());
+                        }
                         // The decision inputs carry no length; the
                         // prompt's `size` is filled here from the
                         // response headers (see `DownloadPrompt`).
@@ -1881,6 +1916,50 @@ pub async fn load_page_cancellable_with_hooks(
     Ok(PageLoad::Document(Box::new(document), final_url))
 }
 
+
+pub fn decode_data_url_html(url: &str) -> Result<String, String> {
+    let rest = url.get(5..).ok_or_else(|| "invalid data URL".to_string())?;
+    let (meta, data) = rest.split_once(',').ok_or_else(|| "invalid data URL".to_string())?;
+    let mime = meta.split(';').next().unwrap_or("");
+    if !(mime.is_empty() || mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("text/plain")) {
+        return Err(format!("data: frame document type {mime} is not HTML"));
+    }
+    let bytes = if meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("invalid data URL base64: {e}"))?
+    } else {
+        percent_decode_bytes(data)
+    };
+    if bytes.len() > 10 * 1024 * 1024 { return Err("data: frame document too large".to_string()); }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes(); let mut out = Vec::with_capacity(bytes.len()); let mut i=0;
+    while i < bytes.len() {
+        if bytes[i]==b'%' && i+2<bytes.len() {
+            if let Ok(v)=u8::from_str_radix(std::str::from_utf8(&bytes[i+1..i+3]).unwrap_or(""),16) { out.push(v); i+=3; continue; }
+        }
+        out.push(bytes[i]); i+=1;
+    } out
+}
+/// Load HTML from memory (srcdoc/data/blank frame) through streaming parser/hooks.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_html_document(fetch: &crate::broker::FetchSource, html: String, document_url: String, resolution_base: String, cancel: CancellationToken, mut hooks: Option<Box<dyn ScriptHooks + '_>>, mut sinks: LoadSinks, tab_id: u64, epoch: u64, viewport: (f32,f32)) -> Result<PageLoad,String> {
+    let parser = std::rc::Rc::new(std::cell::RefCell::new(Parser::with_opts(&resolution_base, sinks.scripting)));
+    parser.borrow_mut().set_viewport(viewport.0, 1.0);
+    if let Some(h)=hooks.as_mut() { h.set_document_csp(PolicySet::new()); h.parser_created(&parser); }
+    let frame_ctx=sinks.frame.clone();
+    let mut load=StreamingLoad::new(fetch.clone(), cancel.clone(), document_url.clone(), parser, hooks.take(), std::mem::take(&mut sinks), tab_id, epoch, PolicySet::new());
+    load.resolution_base_url=Some(resolution_base);
+    load.document_origin=frame_ctx.as_ref().and_then(|f| f.document_origin.clone());
+    for chunk in html.as_bytes().chunks(FEED_CHUNK_BYTES) { if cancel.is_cancelled(){return Err("navigation cancelled".to_string());} load.drive(chunk).await?; }
+    load.drain_pending_async_scripts().await;
+    load.prefetch_inline_module_graphs().await;
+    let mut hooks=load.take_hooks(); let mut document=load.finish_document();
+    if let Some(hooks)=hooks.as_mut(){ document=hooks.parse_finished(document).await; }
+    Ok(PageLoad::Document(Box::new(document), document_url))
+}
+
 /// Fire-and-forget fetches for the preload scanner's discoveries.
 /// Non-image discoveries run on their own tasks and their bytes
 /// are discarded: the point is warming the scheduler / connection
@@ -1922,6 +2001,14 @@ fn fire_preloads(
         // by URL, but the sink contract is one report per image).
         // The scan's job is the non-image preloads below.
         if found.destination == HtmlDestination::Image {
+            continue;
+        }
+        // Stage 4: an iframe discovery is NOT warm-fetched
+        // here — the frame's own renderer process owns the
+        // navigation under sandbox/allow policy, and a
+        // discarded preload would leak the URL and
+        // double-load it outside that policy.
+        if found.destination == HtmlDestination::Iframe {
             continue;
         }
         let fetch = fetch.clone();
@@ -2015,6 +2102,8 @@ struct StreamingLoad<'h> {
     fetch: crate::broker::FetchSource,
     cancel: CancellationToken,
     base_url: String,
+    resolution_base_url: Option<String>,
+    document_origin: Option<String>,
     /// The parser, shared with the script runner (via the host) so
     /// a parser-blocking script's execution can raise the
     /// `DocumentWriter` nesting level and `document.write` can
@@ -2115,6 +2204,8 @@ impl<'h> StreamingLoad<'h> {
             fetch,
             cancel,
             base_url: base_url.clone(),
+            resolution_base_url: None,
+            document_origin: None,
             parser,
             hooks,
             sinks,
@@ -2169,11 +2260,14 @@ impl<'h> StreamingLoad<'h> {
     fn snapshot_document(&self) -> Document {
         let dom = self.parser.borrow().shared_dom();
         let dom = dom.lock().unwrap().clone();
-        let origin = Origin::from_url(&self.base_url);
+        let origin = self.document_origin.as_deref().map(|o| if o=="null" { Origin::opaque() } else { Origin::from_url(o) }).unwrap_or_else(|| Origin::from_url(&self.base_url));
         let sources = collect_style_sources(&dom, Some((&self.csp, &origin)));
-        let effective_base_url = pluto_html::effective_base_url(&dom, &self.base_url);
+        let fallback = self.resolution_base_url.as_deref().unwrap_or(&self.base_url);
+        let effective_base_url = pluto_html::effective_base_url(&dom, fallback);
         let sheet = merge_sources(&sources, &self.sheet_cache, &effective_base_url);
-        Document::from_parts(dom, sheet, &self.base_url)
+        let mut doc = Document::from_parts(dom, sheet, &self.base_url);
+        doc.set_resolution_base_url(self.resolution_base_url.clone());
+        doc
     }
 
     /// Feed one chunk and handle every event it surfaces, resuming
@@ -3405,14 +3499,15 @@ impl<'h> StreamingLoad<'h> {
         // policies are the load's own (built from the document
         // response's headers at the load site), so the gate holds
         // in both fetch modes.
-        let origin = Origin::from_url(&self.base_url);
+        let origin = self.document_origin.as_deref().map(|o| if o=="null" { Origin::opaque() } else { Origin::from_url(o) }).unwrap_or_else(|| Origin::from_url(&self.base_url));
         let sources = collect_style_sources(&dom, Some((&self.csp, &origin)));
         // Record 106: external stylesheet hrefs resolve against
         // the effective base (the `<base>` URL), not the document
         // URL — the fetch cache is keyed by the resolved URL the
         // streaming discoveries used, so resolving here against
         // anything else would miss the cache and drop the sheet.
-        let effective_base_url = pluto_html::effective_base_url(&dom, &self.base_url);
+        let fallback = self.resolution_base_url.as_deref().unwrap_or(&self.base_url);
+        let effective_base_url = pluto_html::effective_base_url(&dom, fallback);
         let sheet = merge_sources(&sources, &self.sheet_cache, &effective_base_url);
         // Site-compat round + Record 154: sheets the load
         // rendered without — timed out at the render-blocking
@@ -3475,6 +3570,7 @@ impl<'h> StreamingLoad<'h> {
             dom,
             sheet,
             base_url: self.base_url,
+            resolution_base_url: self.resolution_base_url,
             effective_base_url,
             defer_scripts: parsed.defer_scripts,
             async_scripts: parsed.async_scripts,
@@ -3657,6 +3753,7 @@ pub fn parse_document_with_base(html: &str, base_url: &str) -> Document {
         dom,
         sheet,
         base_url: base_url.to_string(),
+        resolution_base_url: None,
         effective_base_url,
         defer_scripts: Vec::new(),
         async_scripts: Vec::new(),
@@ -4966,6 +5063,7 @@ mod tests {
             events: None,
             partial_tx: None,
             scripting: true,
+            frame: None,
         };
         let _ = load_page_cancellable_with_hooks(
             &fetch,

@@ -15,8 +15,40 @@ use pluto_js::{EvalKind, JsEngine, JsValue, RealmConfig, TabJs, TokJsRealm};
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn realm() -> (std::sync::MutexGuard<'static, ()>, TokJsRealm) {
+    ensure_tok_worker_exe();
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     (guard, TokJsRealm::new().expect("claim tok-js realm"))
+}
+
+/// Worker cases spawn the real `--tok-worker` child; point
+/// PLUTO_TOK_WORKER_EXE at the built example like
+/// dom_stage_worker_canvas / tok_worker_sw do, else the
+/// spawn re-execs this test binary and silently deopts to
+/// the closure fallback.
+fn ensure_tok_worker_exe() {
+    if std::env::var_os("PLUTO_TOK_WORKER_EXE").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let mut dir = exe.parent().expect("exe dir");
+    let worker_exe = loop {
+        let candidate = dir.join("examples").join("tok_worker_host");
+        if candidate.exists() {
+            break candidate;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => break candidate,
+        }
+    };
+    assert!(
+        worker_exe.exists(),
+        "tok_worker_host example not built at {}; run: \
+         cargo build -p pluto-js --features tok-js \
+         --example tok_worker_host",
+        worker_exe.display()
+    );
+    unsafe { std::env::set_var("PLUTO_TOK_WORKER_EXE", &worker_exe) };
 }
 
 const DIFF_DOC: &str = "<!doctype html><html><head><title>Test Page</title><link id=\"lk\" rel=\"stylesheet\" href=\"/s.css\"></head><body><div id=\"app\"><p id=\"para\">Hello</p><canvas id=\"cv\" width=\"4\" height=\"3\"></canvas><img id=\"im\" src=\"/i.png\" alt=\"hi\" width=\"10\"><a id=\"an\" href=\"/page?x=1#frag\" name=\"top\">link</a><form id=\"f\" action=\"/submit\"></form><video id=\"v\" src=\"/v.mp4\"></video><audio id=\"au\" src=\"/a.mp3\"></audio><iframe id=\"fr\" src=\"/frame.html\"></iframe><embed id=\"em\" src=\"/e.swf\"><map><area id=\"ar\" href=\"/area\"></map><script id=\"sc\" src=\"/s.js\"></script></div></body></html>";
@@ -463,6 +495,9 @@ const DOM_STAGE_M_SYNC: &[(&str, &str)] = &[
     (
         "webgl-shapes",
         r##"
+        // Stage 1C: WebGL2RenderingContext hidden
+        // (typeof below is "undefined"); getContext
+        // ('webgl2') still null + error event.
         // R15: no GPU adapter in the sandbox means an
         // honest null + webglcontextcreationerror in both
         // engines (the old script dereferenced the null,

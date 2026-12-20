@@ -4,9 +4,12 @@
 //! WEB-API-NEXT.md rows 88-100). One shared family
 //! file (src/bindings/tail_family.js, QuickJS via
 //! api178.rs, tok-js prelude parts 29/30/31 split
-//! for bytecode budget). No QUIC/idle/eye-dropper/
-//! OTP/PiP/GPU host exists, so those assert honest
-//! rejection/null; scheduler, locks, trusted types,
+//! for bytecode budget). No QUIC/OTP host exists, so
+//! those assert honest rejection; Stage 1C hides
+//! IdleDetector/EyeDropper/DocumentPictureInPicture/
+//! WebGPU entirely (presence was a dead-end trap), and
+//! Intl asserts honest en-US-only signals; scheduler,
+//! locks, trusted types,
 //! sanitizer, FileReaderSync and Intl assert real
 //! behaviour identical in both engines.
 
@@ -211,7 +214,11 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  var out=[];
  for(var i=0;i<names.length;i++){var c=globalThis[names[i]];out.push(names[i]+":"+typeof c+"/"+(c&&c.name)+"/"+(c&&c.length));}
  out.push("absent:"+typeof FileReaderSync);
- out.push("singletons:"+Object.prototype.toString.call(trustedTypes)+"/"+(trustedTypes instanceof TrustedTypePolicyFactory)+"/"+Object.prototype.toString.call(scheduler)+"/"+(scheduler instanceof Scheduler)+"/"+Object.prototype.toString.call(navigator.locks)+"/"+(navigator.locks instanceof LockManager)+"/"+Object.prototype.toString.call(navigator.scheduling)+"/"+(navigator.scheduling instanceof Scheduling)+"/"+Object.prototype.toString.call(navigator.gpu)+"/"+(navigator.gpu instanceof GPU)+"/"+Object.prototype.toString.call(documentPictureInPicture)+"/"+(documentPictureInPicture instanceof DocumentPictureInPicture)+"/"+documentPictureInPicture.window);
+ out.push("singletons:"+Object.prototype.toString.call(trustedTypes)+"/"+(trustedTypes instanceof TrustedTypePolicyFactory)+"/"+Object.prototype.toString.call(scheduler)+"/"+(scheduler instanceof Scheduler)+"/"+Object.prototype.toString.call(navigator.locks)+"/"+(navigator.locks instanceof LockManager)+"/"+Object.prototype.toString.call(navigator.scheduling)+"/"+(navigator.scheduling instanceof Scheduling));
+ // Stage 1C: hidden dead ends (names list above pins
+ // IdleDetector/EyeDropper/GPU*/DocumentPictureInPicture
+ // as undefined).
+ out.push("hidden:"+typeof navigator.gpu+"/"+("gpu" in navigator)+"/"+typeof documentPictureInPicture+"/"+("documentPictureInPicture" in globalThis));
  out.push("ownKeys:"+Object.keys(scheduler).length+"/"+Object.keys(navigator.locks).length+"/"+Object.keys(navigator).indexOf("locks"));
  var gd=Object.getOwnPropertyDescriptor(globalThis,"Sanitizer");
  out.push("globalDesc:"+gd.enumerable+"/"+gd.writable+"/"+gd.configurable);
@@ -391,23 +398,21 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
 "##,
     ),
     (
-        "idle-eye-otp-gpu-pip",
+        "hidden-dead-ends-otp",
         r##"
  function keys(o){return Object.getOwnPropertyNames(o).sort().join(",");}
  function t(f){var r;try{r=f();}catch(e){r="throw:"+e.name+":"+e.message;}return r;}
  var out=[];
- out.push("proto:"+keys(IdleDetector.prototype)+"/"+keys(EyeDropper.prototype)+"/"+keys(GPU.prototype)+"/"+keys(DocumentPictureInPicture.prototype));
- var idle=new IdleDetector();
- out.push("idle:"+idle.userState+"/"+idle.screenState+"/"+idle.onchange+"/"+(idle instanceof EventTarget)+"/"+typeof IdleDetector.requestPermission);
- idle.onchange=function(){};
- out.push("idleHandler:"+typeof idle.onchange);
- idle.stop();
- var eye=new EyeDropper();
- out.push("eye:"+(eye instanceof EyeDropper)+"/"+Object.prototype.toString.call(eye));
- out.push("gpu:"+navigator.gpu.getPreferredCanvasFormat()+"/"+navigator.gpu.wgslLanguageFeatures.length+"/"+typeof navigator.gpu.requestAdapter);
+ // Stage 1C: no idle/eye-dropper/PiP/GPU host, so the
+ // names are absent and sites take their fallback
+ // (previously presence + always-denied/null).
+ var hidden=["IdleDetector","EyeDropper","GPU","GPUAdapter","GPUDevice","GPUBuffer","GPUTexture","GPUCanvasContext","GPUUncapturedErrorEvent","DocumentPictureInPicture","documentPictureInPicture"];
+ out.push("hidden:"+hidden.map(function(n){return n+"="+typeof globalThis[n];}).join(","));
+ out.push("navGpu:"+typeof navigator.gpu+"/"+("gpu" in navigator)+"/"+("gpu" in Object.getPrototypeOf(navigator)));
+ var c=document.createElement("canvas");
+ out.push("webgpuCtx:"+String(c.getContext("webgpu")));
  out.push("credChains:"+(Object.getPrototypeOf(OTPCredential.prototype)===Credential.prototype)+"/"+(Object.getPrototypeOf(DigitalCredential.prototype)===Credential.prototype)+"/"+keys(OTPCredential.prototype)+"/"+keys(DigitalCredential.prototype));
- out.push("illegal:"+t(function(){return new OTPCredential();})+"|"+t(function(){return new DigitalCredential();})+"|"+t(function(){return new GPU();})+"|"+t(function(){return new GPUAdapter();})+"|"+t(function(){return new GPUDevice();})+"|"+t(function(){return new DocumentPictureInPicture();})+"|"+t(function(){return new ViewTransition();}));
- out.push("brand:"+t(function(){return EyeDropper.prototype.open.call({});})+"|"+t(function(){return GPU.prototype.requestAdapter.call({});}));
+ out.push("illegal:"+t(function(){return new OTPCredential();})+"|"+t(function(){return new DigitalCredential();})+"|"+t(function(){return new ViewTransition();}));
  return out.join(";");
 "##,
     ),
@@ -459,7 +464,10 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  var loc=new Intl.Locale("en-US");
  out.push("locale:"+loc.language+"/"+loc.region+"/"+loc.baseName+"/"+String(loc)+"/"+new Intl.Locale("zh-Hant-TW").script+"/"+new Intl.Locale("en").maximize().toString()+"/"+new Intl.Locale("en-Latn-US").minimize().toString()+"/"+new Intl.Locale("de-DE-u-ca-buddhist").calendar);
  out.push("canon:"+Intl.getCanonicalLocales(["EN-us","fr-FR","zh-hant-tw"]).join(","));
- out.push("supported:"+Intl.NumberFormat.supportedLocalesOf(["en-US","fr"]).join(",")+"/"+Intl.supportedValuesOf("calendar").indexOf("gregory")+"/"+(Intl.supportedValuesOf("timeZone").indexOf("UTC")>=0)+"/"+t(function(){return Intl.supportedValuesOf("bogus");}));
+ // Stage 1C: honest en-US only.
+ out.push("supported:"+Intl.NumberFormat.supportedLocalesOf(["en-US","fr"]).join(",")+"/"+Intl.NumberFormat.supportedLocalesOf(["fr","de"]).length+"/"+Intl.NumberFormat.supportedLocalesOf(["en","en-GB","EN-us"]).join(",")+"/"+Intl.DateTimeFormat.supportedLocalesOf("fr").length+"/"+Intl.supportedValuesOf("calendar").indexOf("gregory")+"/"+(Intl.supportedValuesOf("timeZone").indexOf("UTC")>=0)+"/"+t(function(){return Intl.supportedValuesOf("bogus");}));
+ out.push("resolvedLocale:"+new Intl.NumberFormat("fr").resolvedOptions().locale+"/"+new Intl.DateTimeFormat("de-DE").resolvedOptions().locale+"/"+new Intl.Collator("fr").resolvedOptions().locale+"/"+new Intl.PluralRules("fr").resolvedOptions().locale+"/"+new Intl.RelativeTimeFormat("fr").resolvedOptions().locale+"/"+new Intl.ListFormat("fr").resolvedOptions().locale+"/"+new Intl.Segmenter("fr").resolvedOptions().locale+"/"+new Intl.DisplayNames(["fr"],{type:"region"}).resolvedOptions().locale+"/"+new Intl.NumberFormat("en").resolvedOptions().locale);
+ out.push("frFormatsEnUs:"+new Intl.NumberFormat("fr").format(1234.5)+"/"+t(function(){return new Intl.NumberFormat("!!");}));
  out.push("brand:"+t(function(){return Intl.NumberFormat.prototype.format.call({},1);}));
  return out.join(";");
 "##,
@@ -541,13 +549,9 @@ const DIFF_ASYNC_SCRIPTS: &[(&str, &str)] = &[
     (
         "honest-rejections",
         r##"
- IdleDetector.requestPermission().then(function(v){T("idlePerm",function(){return v;});});
- new IdleDetector().start().then(null,function(e){T("idleStart",function(){return e.name+"/"+e.message;});});
- new IdleDetector().start({threshold:1000}).then(null,function(e){T("idleThreshold",function(){return e.name+"/"+e.message;});});
- new EyeDropper().open().then(null,function(e){T("eye",function(){return e.name+"/"+e.message;});});
- navigator.gpu.requestAdapter().then(function(a){T("gpuAdapter",function(){return String(a);});});
- navigator.gpu.requestAdapter({powerPreference:"bogus"}).then(function(){T("gpuValidate",function(){return "resolved";});},function(e){T("gpuValidate",function(){return e.name;});});
- documentPictureInPicture.requestWindow().then(null,function(e){T("pip",function(){return e.name+"/"+e.message;});});
+ // Stage 1C: idle/eye/gpu/pip names absent, not
+ // present-but-rejecting.
+ T("hidden",function(){return typeof IdleDetector+"/"+typeof EyeDropper+"/"+typeof navigator.gpu+"/"+typeof documentPictureInPicture;});
  navigator.credentials.get({otp:{transport:["sms"]}}).then(null,function(e){T("otp",function(){return e.name+"/"+e.message;});});
  navigator.credentials.get({digital:{providers:[{protocol:"openid4vp",request:"{}"}]}}).then(null,function(e){T("digital",function(){return e.name+"/"+e.message;});});
  navigator.credentials.get({identity:{providers:[{configURL:"https://example.com/config.json",clientId:"x"}]}}).then(null,function(e){T("identity",function(){return e.name+"/"+e.message;});});
@@ -584,7 +588,7 @@ onmessage = function (e) {
   out.push("policy=" + String(p.createHTML("<b>x</b>")));
   out.push("scheduler=" + Object.prototype.toString.call(scheduler));
   out.push("locks=" + Object.prototype.toString.call(navigator.locks));
-  out.push("gpu=" + Object.prototype.toString.call(navigator.gpu));
+  out.push("gpu=" + typeof navigator.gpu + "/" + ("gpu" in navigator));
   out.push("intl=" + new Intl.NumberFormat("en-US", { style: "currency", currency: "EUR" }).format(1234.5) + "/" + new Intl.Locale("en-US").language);
   var reader = new FileReaderSync();
   var blob = new Blob(["hello worker"], { type: "text/plain" });
@@ -595,7 +599,7 @@ onmessage = function (e) {
   Promise.all([
     scheduler.postTask(function () { return "task"; }),
     navigator.locks.request("wlock", function (lock) { return lock.name + "/" + lock.mode; }),
-    navigator.gpu.requestAdapter().then(function (a) { return String(a); })
+    Promise.resolve(typeof navigator.gpu)
   ]).then(function (values) {
     out.push("async=" + values.join(","));
     postMessage(out.join("\n"));

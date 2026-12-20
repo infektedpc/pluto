@@ -37,7 +37,12 @@
 // the css_obs rule machinery (extra-type registry).
 //
 // HONESTY RULE: no paint/layout/animation worklet host
-// exists, so Worklet.addModule rejects NotSupported
+// exists, so (Stage 1C) CSS.paintWorklet/layoutWorklet/
+// animationWorklet are not exposed at all — presence
+// sent sites to addModule, which always rejected,
+// instead of their no-Houdini fallback. The Worklet
+// interface + internal instances stay for host wiring;
+// addModule would reject NotSupported
 // (never fake-registers); computedStyleMap can only
 // report what the host computed-style snapshot plus
 // inline/custom state expose (the sandbox test host
@@ -3027,13 +3032,8 @@
   Object.defineProperty(
     cssNamespace.registerProperty, "name",
     { value: "registerProperty" });
-  if (isPage) {
-    defNamespace("paintWorklet", makeWorklet("paint"));
-    defNamespace("layoutWorklet",
-                 makeWorklet("layout"));
-    defNamespace("animationWorklet",
-                 makeWorklet("animation"));
-  }
+  // Stage 1C: worklet namespaces hidden (see header).
+  void makeWorklet;
   Object.keys(UNITS).forEach(function (unit) {
     var factory = function (value) {
       return makeUnit(finiteNumber(value,

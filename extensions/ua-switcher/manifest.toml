@@ -1,0 +1,10 @@
+[extension]
+name = "User Agent Switcher"
+version = "0.1.0"
+id = "ua-switcher"
+permissions = ["ui", "identity"]
+entry = "extension.wasm"
+
+[signature]
+public-key = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+signature = "0bc5e9eae2dcd9bac0c067b95cacf4b29abef0a6b57578792d969728ccf20e874f64b864fed0931adc65e7626daaaf06cd6650a4b68f8dfccf1aa17efc828204"

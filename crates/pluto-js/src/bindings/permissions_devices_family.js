@@ -75,11 +75,13 @@
 // to it; until then query state and feature
 // behaviour agree.
 //
-// Remaining partials: navigator.connection values
-// (effectiveType/downlink/rtt) and deviceMemory are
-// unmeasured spec-shaped placeholders (no host
-// measurement reaches JS; type is "unknown",
-// saveData false is real); userAgentData brands are
+// Remaining partials: Stage 1C hides
+// navigator.connection, navigator.deviceMemory and
+// the NetworkInformation name entirely (Firefox shape):
+// the values were unmeasured placeholders
+// (effectiveType/downlink/rtt/deviceMemory=8) that
+// sites used for real adaptation decisions. The
+// internal instance stays for host wiring; userAgentData brands are
 // derived from the live userAgent string, high-
 // entropy values are the platform constants both
 // engines already reported; QuickJS worker/SW
@@ -109,7 +111,10 @@
     "GamepadButton", "GamepadEvent", "BatteryManager",
     "WakeLock", "WakeLockSentinel", "Touch",
     "TouchList", "TouchEvent", "DeviceOrientationEvent",
-    "DeviceMotionEvent", "UserActivation"];
+    "DeviceMotionEvent", "UserActivation",
+    // Stage 1D: plugins surface is Window-only.
+    "PluginArray", "MimeTypeArray", "Plugin",
+    "MimeType"];
   function deleteGlobals(names) {
     names.forEach(function (name) {
       try { delete G[name]; } catch (e) { /* locked */ }
@@ -562,8 +567,13 @@
     var obj = Object.create(PermissionStatusProto);
     var slot = newSlot({
       name: name,
-      state: name === "persistent-storage"
-        ? "prompt" : "denied",
+      // Stage 5b: clipboard has a real host backend
+      // (registry.hostCompletion), so it reports granted
+      // instead of the old deferred "denied".
+      state: name === "persistent-storage" ? "prompt"
+        : (name === "clipboard-read" ||
+           name === "clipboard-write") ? "granted"
+        : "denied",
       nativeStatus: nativeStatus || null
     });
     permissionStatusSlots.set(obj, slot);
@@ -1025,6 +1035,10 @@
     downlinkMax: Infinity, downlink: 10, rtt: 50,
     saveData: false
   });
+  // Stage 1C: NetworkInformation name hidden with
+  // navigator.connection (fake values, Firefox shape).
+  deleteGlobals(["NetworkInformation"]);
+  void connectionInstance;
 
   // ---------- WakeLock ----------
   var wakeLockSentinelIface = eventTargetInterface(
@@ -1070,22 +1084,67 @@
   wakeLockSlots.set(wakeLockInstance, newSlot({}));
 
   // ---------- NavigatorUAData ----------
+  // Stage 1D identity coherence: every identity surface
+  // derives LIVE from the claimed userAgent string (the
+  // same per-origin decision the wire makes), so a Chrome
+  // claim (mode / override / google.com exception), a
+  // Firefox claim and a Pluto claim each present the
+  // matching JS identity. Firefox implements no UA-CH:
+  // navigator.userAgentData reads undefined under a
+  // Firefox UA, never a Pluto-branded object.
+  function uaString() {
+    try { return String(getUserAgent.call(nav) || ""); }
+    catch (e) { return ""; }
+  }
+  function isFirefoxUa() {
+    var ua = uaString();
+    return /Firefox\/\d/.test(ua) &&
+      !/Chrome\/\d|CriOS\/\d|Edg\/\d/.test(ua);
+  }
+  function isChromeUa() {
+    return /Chrome\/\d|CriOS\/\d|Edg\/\d/.test(uaString());
+  }
+  // UA-CH exists exactly for Chromium (desktop/Android
+  // Chrome, Edge) and Pluto claims. Firefox, Safari/
+  // WebKit, CriOS and FxiOS (WebKit underneath on iOS)
+  // implement no userAgentData — matching the wire,
+  // where those profiles send no Sec-CH-UA*.
+  function hasUserAgentData() {
+    return /Chrome\/\d|Edg\/\d|Pluto\//.test(uaString());
+  }
+  // The real full version from the claimed UA itself,
+  // never the old fabricated "0.0.0.0". ([0-9.] not
+  // [\d.]: the tok-js regex engine stops at the dot
+  // inside a \d class — differential-proven.)
+  function uaFullVersion() {
+    var ua = uaString();
+    var m = /Edg\/([0-9.]+)/.exec(ua) ||
+      /Chrome\/([0-9.]+)/.exec(ua) ||
+      /CriOS\/([0-9.]+)/.exec(ua) ||
+      /Pluto\/([0-9.]+)/.exec(ua);
+    return m ? m[1] : "0";
+  }
   function uaBrands() {
-    var ua = "";
-    try { ua = String(getUserAgent.call(nav) || ""); }
-    catch (e) {}
-    var chrome = /Chrome\/(\d+)/.exec(ua);
+    var ua = uaString();
+    var chrome = /Chrome\/(\d+)/.exec(ua) ||
+      /CriOS\/(\d+)/.exec(ua);
+    var edge = /Edg\/(\d+)/.exec(ua);
     var brands;
-    if (chrome) {
+    if (edge) {
+      brands = [
+        { brand: "Chromium", version: edge[1] },
+        { brand: "Microsoft Edge", version: edge[1] },
+        { brand: "Not-A.Brand", version: "99" }];
+    } else if (chrome) {
       brands = [
         { brand: "Chromium", version: chrome[1] },
         { brand: "Google Chrome", version: chrome[1] },
         { brand: "Not-A.Brand", version: "99" }];
     } else {
-      var pluto = /Pluto\/(\d+)/.exec(ua);
+      var pluto = /Pluto\/([0-9.]+)/.exec(ua);
       brands = [
         { brand: "Pluto",
-          version: pluto ? pluto[1] : "0" },
+          version: pluto ? pluto[1].split(".")[0] : "0" },
         { brand: "Not-A.Brand", version: "99" }];
     }
     brands.forEach(function (b) {
@@ -1095,8 +1154,25 @@
     return brands;
   }
   function uaPlatform() {
+    // Derived from the claimed UA (matching the wire
+    // Sec-CH-UA-Platform for Chromium profiles), not the
+    // install-time platform capture: a Windows/Android
+    // claim must not report "Linux" here. Pluto claims
+    // the build platform.
+    var ua = uaString();
+    if (/Windows NT/.test(ua)) return "Windows";
+    if (/iPhone|iPad/.test(ua)) return "iOS";
+    if (/Android/.test(ua)) return "Android";
+    if (/Macintosh|Mac OS X/.test(ua)) return "macOS";
+    if (/FreeBSD/.test(ua)) return "FreeBSD";
+    if (/Linux|X11/.test(ua)) return "Linux";
     return String(platformValue).split(" ")[0] ||
       "Linux";
+  }
+  function uaMobile() {
+    // Phone claims carry Mobile/iPhone; tablets report
+    // false, matching Sec-CH-UA-Mobile ?0 for tablets.
+    return /Mobile|iPhone/.test(uaString());
   }
   var NavigatorUADataProto =
     Object.create(Object.prototype);
@@ -1112,7 +1188,7 @@
   });
   defGetter(NavigatorUADataProto, "mobile", function () {
     uaDataSlot(this, "mobile");
-    return false;
+    return uaMobile();
   });
   defGetter(NavigatorUADataProto, "platform",
     function () {
@@ -1131,13 +1207,9 @@
       }
       var brands = uaBrands();
       var out = {
-        brands: brands, mobile: false,
+        brands: brands, mobile: uaMobile(),
         platform: uaPlatform()
       };
-      var ua = "";
-      try { ua = String(getUserAgent.call(nav) || ""); }
-      catch (e) {}
-      var chrome = /Chrome\/(\d+)/.exec(ua);
       for (var i = 0; i < hints.length; i++) {
         var hint = domString(hints[i]);
         if (hint === "architecture") {
@@ -1149,18 +1221,20 @@
         } else if (hint === "platformVersion") {
           out.platformVersion = "";
         } else if (hint === "uaFullVersion") {
-          out.uaFullVersion = chrome
-            ? chrome[1] + ".0.0.0" : "0.0.0.0";
+          out.uaFullVersion = uaFullVersion();
         } else if (hint === "fullVersionList") {
+          var full = uaFullVersion();
           out.fullVersionList = brands.map(
             function (b) {
               return { brand: b.brand,
-                version: b.version + ".0.0.0" };
+                version: b.brand === "Not-A.Brand"
+                  ? "99.0.0.0" : full };
             });
         } else if (hint === "wow64") {
           out.wow64 = false;
         } else if (hint === "formFactors") {
-          out.formFactors = ["Desktop"];
+          out.formFactors = [uaMobile()
+            ? "Mobile" : "Desktop"];
         }
       }
       return Promise.resolve(out);
@@ -1168,7 +1242,7 @@
   defMethod(NavigatorUADataProto, "toJSON", function () {
     uaDataSlot(this, "toJSON");
     return {
-      brands: uaBrands(), mobile: false,
+      brands: uaBrands(), mobile: uaMobile(),
       platform: uaPlatform()
     };
   }, 0);
@@ -1176,6 +1250,73 @@
   var uaDataInstance =
     Object.create(NavigatorUADataProto);
   uaDataSlots.set(uaDataInstance, newSlot({}));
+
+  // ---------- PluginArray / MimeTypeArray ----------
+  // Stage 1D: Pluto has no plugins and no PDF viewer, so
+  // navigator.plugins / mimeTypes are EMPTY array-likes
+  // with the real interface shape (length 0, item() /
+  // namedItem() -> null, refresh() on PluginArray,
+  // iterable) and pdfViewerEnabled stays false — present
+  // so feature-detection (`navigator.plugins.length`)
+  // does not throw, never populated with fake PDF
+  // plugins. Window-Navigator only (installed pageShape
+  // below); the constructors exist with illegal-
+  // constructor semantics like the other interfaces.
+  function emptyPluginLike(name, withRefresh) {
+    var proto = Object.create(Object.prototype);
+    var ctor = illegalCtor(name, proto);
+    fixHasInstance(ctor);
+    var slots = new WeakMap();
+    var slot = slotGetter(slots, name);
+    defGetter(proto, "length", function () {
+      slot(this, "length");
+      return 0;
+    });
+    defMethod(proto, "item", function () {
+      slot(this, "item");
+      return null;
+    }, 1);
+    defMethod(proto, "namedItem", function () {
+      slot(this, "namedItem");
+      return null;
+    }, 1);
+    if (withRefresh) {
+      defMethod(proto, "refresh", function () {
+        slot(this, "refresh");
+        return undefined;
+      }, 0);
+    }
+    try {
+      Object.defineProperty(proto, Symbol.iterator, {
+        value: function () {
+          slot(this, "Symbol.iterator");
+          return {
+            next: function () {
+              return { value: undefined, done: true };
+            }
+          };
+        },
+        writable: true, configurable: true
+      });
+    } catch (e) { /* no Symbol.iterator host */ }
+    defGlobal(name, ctor);
+    var instance = Object.create(proto);
+    slots.set(instance, newSlot({}));
+    return instance;
+  }
+  var pluginsInstance =
+    emptyPluginLike("PluginArray", true);
+  var mimeTypesInstance =
+    emptyPluginLike("MimeTypeArray", false);
+  // Plugin / MimeType interfaces exist (empty arrays
+  // contain none, but the names are part of the surface
+  // feature-detection reads).
+  ["Plugin", "MimeType"].forEach(function (name) {
+    var proto = Object.create(Object.prototype);
+    var ctor = illegalCtor(name, proto);
+    fixHasInstance(ctor);
+    defGlobal(name, ctor);
+  });
 
   // ---------- Credentials (shape only; R16 depth) --
   var credentialSlots = new WeakMap();
@@ -1817,6 +1958,10 @@
   }
   function installNavigator(proto, iface, pageShape) {
     if (!proto) return;
+    // Stage 1C: drop connection/deviceMemory getters
+    // an earlier install may have left on this proto.
+    try { delete proto.connection; } catch (e) {}
+    try { delete proto.deviceMemory; } catch (e) {}
     function brand(self, member) {
       if (self !== nav) throw brandError(iface, member);
     }
@@ -1850,14 +1995,30 @@
     getter("platform", function () {
       return platformValue;
     });
-    getter("vendor", function () { return vendorValue; });
+    // Stage 1D: vendor derives live from the claimed UA
+    // ("Google Inc." for a Chrome claim, "" for Pluto /
+    // Firefox) instead of the install-time capture, so a
+    // per-origin UA flip (google.com exception, override)
+    // stays coherent. vendorValue is only the fallback
+    // for a UA string that claims neither.
+    getter("vendor", function () {
+      if (isChromeUa()) return "Google Inc.";
+      if (isFirefoxUa() || /Pluto\//.test(uaString()) ||
+          /FxiOS\//.test(uaString())) {
+        return "";
+      }
+      if (/Safari\/|AppleWebKit\//.test(uaString())) {
+        return "Apple Computer, Inc.";
+      }
+      return vendorValue;
+    });
     getter("hardwareConcurrency", function () {
       var cores = 0;
       try { cores = Number(getCores.call(nav)); }
       catch (e) {}
       return cores > 0 ? Math.trunc(cores) : 4;
     });
-    getter("deviceMemory", function () { return 8; });
+    // Stage 1C: deviceMemory hidden (was a fake 8).
     getter("maxTouchPoints", function () { return 0; });
     getter("cookieEnabled", function () { return true; });
     getter("webdriver", function () { return false; });
@@ -1867,14 +2028,16 @@
     getter("storage", function () {
       return storageInstance;
     });
-    getter("connection", function () {
-      return connectionInstance;
-    });
+    // Stage 1C: connection hidden (fake values).
     getter("credentials", function () {
       return credentialsInstance;
     });
     getter("userAgentData", function () {
-      return uaDataInstance;
+      // Stage 1D: Firefox/Safari/CriOS/FxiOS claims ->
+      // undefined (no UA-CH there); Chrome/Edge/Pluto
+      // claims -> the object, whose brands/full versions
+      // derive live above.
+      return hasUserAgentData() ? uaDataInstance : undefined;
     });
     method("javaEnabled", function () { return false; },
       0);
@@ -1893,6 +2056,15 @@
       getter("doNotTrack", function () { return null; });
       getter("pdfViewerEnabled", function () {
         return false;
+      });
+      // Stage 1D: empty PluginArray/MimeTypeArray (no
+      // plugins, no PDF viewer — consistent with
+      // pdfViewerEnabled false above).
+      getter("plugins", function () {
+        return pluginsInstance;
+      });
+      getter("mimeTypes", function () {
+        return mimeTypesInstance;
       });
       getter("geolocation", function () {
         return geolocationInstance;
@@ -1996,6 +2168,7 @@
      "onLine", "cookieEnabled", "doNotTrack",
      "hardwareConcurrency", "deviceMemory",
      "maxTouchPoints", "pdfViewerEnabled", "webdriver",
+     "plugins", "mimeTypes",
      "permissions", "storage", "connection",
      "credentials", "userAgentData", "geolocation",
      "mediaDevices", "wakeLock", "userActivation",
@@ -2082,7 +2255,8 @@
          "share", "getGamepads", "getBattery",
          "sendBeacon", "doNotTrack", "appName",
          "appCodeName", "product", "productSub",
-         "vendorSub", "pdfViewerEnabled"].forEach(
+         "vendorSub", "pdfViewerEnabled", "plugins",
+         "mimeTypes"].forEach(
           function (name) {
             try { delete nav[name]; } catch (e) {}
           });

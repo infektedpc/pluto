@@ -439,13 +439,20 @@ impl EmbedRenderer {
         target_px: (u32, u32, u32, u32),
         scale: f32,
     ) {
-        self.paint.prepare(
+        // prepare_scaled wants device px per list px. The
+        // embed API folds zoom into `scale` (CSS->device) and
+        // does not split it back out, so passing `scale` is
+        // exact at zoom 1 and over-rasterizes glyphs (sharper,
+        // more atlas) when zoom > 1 is folded in; AA/snap use
+        // the finer grid. Documented approximation.
+        self.paint.prepare_scaled(
             &frame.display,
             &frame.resources,
             device,
             queue,
             viewport,
             scroll,
+            scale,
         );
         self.paint.render(encoder, target, target_px, scale);
     }

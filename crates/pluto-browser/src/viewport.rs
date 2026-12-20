@@ -14,8 +14,8 @@
 //!   `cosmic::iced::wgpu`, and it is wgpu 28 -- the same version the
 //!   workspace pins, so these types match the shared device exactly.
 
-use cosmic::iced::widget::shader::{self, Pipeline, Primitive, Program};
 use cosmic::iced::wgpu;
+use cosmic::iced::widget::shader::{self, Pipeline, Primitive, Program};
 use cosmic::iced::{Rectangle, mouse};
 use pluto_paint::renderer::PaintRenderer;
 use pluto_paint::{DecodedImage, DisplayList, ResourceId, ResourceTable};
@@ -302,11 +302,7 @@ pub struct WebRenderPipeline {
 }
 
 impl Pipeline for WebRenderPipeline {
-    fn new(
-        device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-    ) -> Self {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         Self {
             renderer: PaintRenderer::new(device, format),
             thumbnail_renderer: None,
@@ -323,7 +319,7 @@ impl Primitive for WebPrimitive {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         _bounds: &Rectangle,
-        _viewport: &shader::Viewport,
+        viewport: &shader::Viewport,
     ) {
         // Upload the display-list vertex buffers and any new glyphs.
         // `self.clear_color` is the fallback page background when the
@@ -339,13 +335,19 @@ impl Primitive for WebPrimitive {
         for id in self.video_dirty.lock().unwrap().drain() {
             pipeline.renderer.advance_image_frame(id);
         }
-        pipeline.renderer.prepare(
+        // Display scale = device px per list px: the list is
+        // already page-zoom scaled and bounds are logical px,
+        // so this is the window scale factor alone. It drives
+        // glyph atlas raster size, SDF AA width and hairline
+        // snapping in prepare_scaled.
+        pipeline.renderer.prepare_scaled(
             &self.display,
             &self.resources,
             device,
             queue,
             (self.bounds.width, self.bounds.height),
             self.scroll,
+            viewport.scale_factor() as f32,
         );
         // Record 159: thumbnail capture, when the slot's
         // decision says so (commit request / first stable list /
@@ -448,7 +450,16 @@ fn capture_thumbnail(
         bounds.0,
         bounds.0 * THUMBNAIL_HEIGHT as f32 / THUMBNAIL_WIDTH as f32,
     );
-    renderer.prepare(display, resources, device, queue, viewport, scroll);
+    // Thumbnail target scale: device (thumbnail) px per list px.
+    renderer.prepare_scaled(
+        display,
+        resources,
+        device,
+        queue,
+        viewport,
+        scroll,
+        THUMBNAIL_WIDTH as f32 / bounds.0,
+    );
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("pluto tab thumbnail"),
         size: wgpu::Extent3d {
@@ -503,22 +514,24 @@ fn capture_thumbnail(
     queue.submit([encoder.finish()]);
     let slot = Arc::clone(slot);
     let staging_readback = staging.clone();
-    staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-        let mut slot = slot.lock().unwrap();
-        slot.in_flight = false;
-        if result.is_err() || slot.generation != generation {
-            return;
-        }
-        let rgba = staging_readback.slice(..).get_mapped_range().to_vec();
-        staging_readback.unmap();
-        slot.image = Some(DecodedImage {
-            width: THUMBNAIL_WIDTH,
-            height: THUMBNAIL_HEIGHT,
-            rgba,
-        });
-        slot.captured_ptr = ptr;
-        slot.requested_after = None;
-        slot.last_capture = Some(Instant::now());
+    staging
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let mut slot = slot.lock().unwrap();
+            slot.in_flight = false;
+            if result.is_err() || slot.generation != generation {
+                return;
+            }
+            let rgba = staging_readback.slice(..).get_mapped_range().to_vec();
+            staging_readback.unmap();
+            slot.image = Some(DecodedImage {
+                width: THUMBNAIL_WIDTH,
+                height: THUMBNAIL_HEIGHT,
+                rgba,
+            });
+            slot.captured_ptr = ptr;
+            slot.requested_after = None;
+            slot.last_capture = Some(Instant::now());
         });
 }
 
@@ -555,7 +568,10 @@ mod tests {
         assert!(!slot.decide(11, true, t0), "old page list not captured");
         assert!(slot.decide(22, true, t0), "new list after commit captures");
         slot.in_flight = true;
-        assert!(!slot.decide(33, true, t0), "in flight never double-captures");
+        assert!(
+            !slot.decide(33, true, t0),
+            "in flight never double-captures"
+        );
         slot.in_flight = false;
         slot.image = Some(DecodedImage {
             width: THUMBNAIL_WIDTH,
@@ -565,7 +581,10 @@ mod tests {
         slot.captured_ptr = 22;
         slot.requested_after = None;
         slot.last_capture = Some(t0);
-        assert!(!slot.decide(22, true, t0 + Duration::from_secs(10)), "same list");
+        assert!(
+            !slot.decide(22, true, t0 + Duration::from_secs(10)),
+            "same list"
+        );
         assert!(
             !slot.decide(33, true, t0 + Duration::from_secs(1)),
             "changed list inside 2 s does not refresh"
@@ -601,8 +620,7 @@ mod tests {
             });
             // Hardware-first even in tests (pluto_paint::gpu);
             // sandbox gets SwiftShader, logged as fallback.
-            let adapter =
-                pluto_paint::gpu::request_adapter(&instance, "thumbnail test").await;
+            let adapter = pluto_paint::gpu::request_adapter(&instance, "thumbnail test").await;
             let adapter = match adapter {
                 Ok(adapter) => adapter,
                 Err(err) => {
@@ -659,8 +677,14 @@ mod tests {
             .expect("device poll");
         let slot = slot.lock().unwrap();
         let image = slot.image.as_ref().expect("thumbnail captured");
-        assert_eq!((image.width, image.height), (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT));
-        assert_eq!(image.rgba.len(), (THUMBNAIL_WIDTH * THUMBNAIL_HEIGHT * 4) as usize);
+        assert_eq!(
+            (image.width, image.height),
+            (THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT)
+        );
+        assert_eq!(
+            image.rgba.len(),
+            (THUMBNAIL_WIDTH * THUMBNAIL_HEIGHT * 4) as usize
+        );
         let center = ((THUMBNAIL_HEIGHT / 2 * THUMBNAIL_WIDTH + THUMBNAIL_WIDTH / 2) * 4) as usize;
         assert_eq!(
             &image.rgba[center..center + 4],

@@ -87,7 +87,7 @@ pub use observers::{
 };
 pub use scanner::{
     ConnectionHint, Destination, DiscoveredResource, HintKind, PictureSource, Priority,
-    SrcsetCandidate, SrcsetDescriptor, effective_base_url, eval_sizes, media_matches, parse_srcset,
+    SrcsetCandidate, SrcsetDescriptor, effective_base_url, eval_sizes, media_matches, media_matches_with_dpr, parse_srcset,
     resolve_url, scan, scan_hints, scan_with_viewport, select_img_url, select_img_url_from_dom,
     select_srcset, source_type_supported,
 };

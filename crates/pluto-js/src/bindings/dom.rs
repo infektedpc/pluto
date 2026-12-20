@@ -5473,8 +5473,12 @@ fn install_image_constructor<'js>(
 /// `measureText()` returns `{width}` only; `fillText` honours
 /// the `font` size but not its family (system font);
 /// `putImageData` ignores the dirty-rect arguments;
-/// `globalAlpha` / `globalCompositeOperation` / shadows /
-/// `setLineDash` / `arcTo` / `ellipse` are not exposed.
+/// `arcTo` / `ellipse` are not exposed natively (the shared
+/// family JS implements them over the path methods). Stage
+/// 5a2: `globalAlpha` / `globalCompositeOperation` / shadows /
+/// `setLineDash` / `filter` / image smoothing /
+/// `createConicGradient` / `createPattern` forward to the
+/// raster through `CanvasCall`.
 fn install_canvas_methods<'js>(
     ctx: &Ctx<'js>,
     bindings: &Rc<RefCell<BindingState>>,
@@ -5653,6 +5657,18 @@ fn gradient_id_of<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> rquickjs::Result<Op
     Ok(value.as_number().map(|n| n as u64))
 }
 
+/// Symbol carrying the host pattern id on a `CanvasPattern`
+/// object (Stage 5a2, the gradient symbol's sibling).
+const CANVAS_PATTERN_SYMBOL: &str = "pluto.canvasPattern";
+
+/// The host pattern id carried by a `CanvasPattern` object,
+/// if `obj` is one.
+fn pattern_id_of<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> rquickjs::Result<Option<u64>> {
+    let sym = Symbol::new_global(ctx.clone(), CANVAS_PATTERN_SYMBOL)?;
+    let value: Value = obj.get(sym.as_atom())?;
+    Ok(value.as_number().map(|n| n as u64))
+}
+
 /// A `CanvasPaintSpec` as a JS value: a colour string, or the
 /// live `CanvasGradient` object for a gradient id.
 fn paint_to_js<'js>(
@@ -5664,6 +5680,15 @@ fn paint_to_js<'js>(
         CanvasPaintSpec::Color(c) => Ok(js(ctx, format_canvas_color(*c))),
         CanvasPaintSpec::Gradient(id) => {
             let map = registry_map(ctx, "canvasGradients")?;
+            let v = map_get(ctx, &map, *id)?;
+            if v.is_undefined() || v.is_null() {
+                Ok(js_null(ctx))
+            } else {
+                Ok(v)
+            }
+        }
+        CanvasPaintSpec::Pattern(id) => {
+            let map = registry_map(ctx, "canvasPatterns")?;
             let v = map_get(ctx, &map, *id)?;
             if v.is_undefined() || v.is_null() {
                 Ok(js_null(ctx))
@@ -5756,6 +5781,50 @@ fn make_gradient_object<'js>(
     .map_err(|e| throw_named(ctx, "TypeError", &format!("addColorStop: {e}")))?;
     obj.set("addColorStop", add)?;
     let map = registry_map(ctx, "canvasGradients")?;
+    map_set(ctx, &map, id, Value::from(obj.clone()))?;
+    Ok(obj)
+}
+
+/// One `CanvasPattern` object for a host pattern id: a
+/// `setTransform(matrix?)` method closing over the id (and
+/// the canvas key, which the host call routes through). No
+/// argument resets to the identity transform, per spec.
+fn make_pattern_object<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<BindingState>>,
+    key: DomKey,
+    id: u64,
+) -> rquickjs::Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    let sym = Symbol::new_global(ctx.clone(), CANVAS_PATTERN_SYMBOL)?;
+    obj.set(sym.as_atom(), id as f64)?;
+    let b = Rc::clone(state);
+    let set_transform = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, matrix: Rest<Value<'js>>| -> rquickjs::Result<()> {
+            let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            if let Some(value) = matrix.0.first()
+                && !value.is_undefined()
+                && !value.is_null()
+            {
+                let Some(obj) = value.as_object() else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "setTransform: argument is not a DOMMatrix",
+                    ));
+                };
+                for (i, name) in ["a", "b", "c", "d", "e", "f"].iter().enumerate() {
+                    let v: Value = obj.get(*name)?;
+                    m[i] = f64::from_js(&ctx, v).unwrap_or(m[i]);
+                }
+            }
+            let _ = call_canvas(&ctx, &b, key, CanvasCall::SetPatternTransform(id, m))?;
+            Ok(())
+        },
+    )
+    .map_err(|e| throw_named(ctx, "TypeError", &format!("setTransform: {e}")))?;
+    obj.set("setTransform", set_transform)?;
+    let map = registry_map(ctx, "canvasPatterns")?;
     map_set(ctx, &map, id, Value::from(obj.clone()))?;
     Ok(obj)
 }
@@ -6147,6 +6216,166 @@ fn install_context_methods<'js>(
             .map_err(|e| format!("createRadialGradient: {e}"))?;
     }
 
+    // createConicGradient(startAngle, x, y) (Stage 5a2: the
+    // raster sweeps stops clockwise from the start angle).
+    {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Object<'js>> {
+                let a = &args.0;
+                let spec = CanvasGradientSpec {
+                    kind: CanvasGradientKindSpec::Conic(
+                        carg(&ctx, a, 0),
+                        carg(&ctx, a, 1),
+                        carg(&ctx, a, 2),
+                    ),
+                    stops: Vec::new(),
+                };
+                match call_canvas(&ctx, &b, key, CanvasCall::CreateGradient(spec))? {
+                    CanvasOutcome::GradientId(id) => make_gradient_object(&ctx, &b, key, id),
+                    _ => Err(throw_type_error(&ctx, "the canvas has no gradient support")),
+                }
+            },
+        )
+        .map_err(|e| format!("createConicGradient: {e}"))?;
+        obj.set("createConicGradient", f)
+            .map_err(|e| format!("createConicGradient: {e}"))?;
+    }
+
+    // createPattern(image, repetition) (Stage 5a2): the host
+    // snapshots the source pixels; a source with no pixels
+    // (an unloaded `<img>`, a zero-size canvas) answers
+    // `null`, an invalid repetition throws `SyntaxError`.
+    {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let a = &args.0;
+                let Some(src_obj) = a.first().and_then(|v| v.as_object()) else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "createPattern: the source is not an image or canvas",
+                    ));
+                };
+                let Some(wid) = wrapper_id_of(&ctx, src_obj) else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "createPattern: the source is not an image or canvas",
+                    ));
+                };
+                let Some(src_key) = b.borrow().wrapper_keys.get(&wid).copied() else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "createPattern: the source is not an image or canvas",
+                    ));
+                };
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                let tag = host.borrow().tag_name(src_key);
+                drop(host);
+                if !matches!(tag.as_deref(), Some("canvas") | Some("img")) {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "createPattern: the source is not an image or canvas",
+                    ));
+                }
+                let repetition = match a.get(1) {
+                    None => "repeat".to_string(),
+                    Some(v) if v.is_undefined() || v.is_null() => "repeat".to_string(),
+                    Some(v) => to_dom_string(&ctx, v)?,
+                };
+                if !matches!(
+                    repetition.as_str(),
+                    "repeat" | "repeat-x" | "repeat-y" | "no-repeat"
+                ) {
+                    return Err(throw_dom(
+                        &ctx,
+                        "SyntaxError",
+                        &format!("createPattern: repetition '{repetition}' is not valid"),
+                    ));
+                }
+                match call_canvas(
+                    &ctx,
+                    &b,
+                    key,
+                    CanvasCall::CreatePattern {
+                        src: src_key,
+                        repetition,
+                    },
+                )? {
+                    CanvasOutcome::PatternId(id) => {
+                        Ok(Value::from(make_pattern_object(&ctx, &b, key, id)?))
+                    }
+                    _ => Ok(js_null(&ctx)),
+                }
+            },
+        )
+        .map_err(|e| format!("createPattern: {e}"))?;
+        obj.set("createPattern", f)
+            .map_err(|e| format!("createPattern: {e}"))?;
+    }
+
+    // setLineDash(segments) / getLineDash() (Stage 5a2).
+    {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, segments: Value<'js>| -> rquickjs::Result<()> {
+                let Some(list) = segments.as_object() else {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "setLineDash: argument is not a sequence",
+                    ));
+                };
+                let len = list.get::<_, f64>("length").unwrap_or(0.0);
+                if !len.is_finite() || len < 0.0 {
+                    return Err(throw_type_error(
+                        &ctx,
+                        "setLineDash: argument is not a sequence",
+                    ));
+                }
+                let mut out = Vec::with_capacity(len as usize);
+                for i in 0..len as usize {
+                    let v: Value = list.get(i as i32)?;
+                    let n = f64::from_js(&ctx, v).unwrap_or(f64::NAN);
+                    if !n.is_finite() || n < 0.0 {
+                        return Err(throw_type_error(
+                            &ctx,
+                            "setLineDash: segment lengths must be non-negative and finite",
+                        ));
+                    }
+                    out.push(n);
+                }
+                let _ = call_canvas(&ctx, &b, key, CanvasCall::SetLineDash(out))?;
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("setLineDash: {e}"))?;
+        obj.set("setLineDash", f)
+            .map_err(|e| format!("setLineDash: {e}"))?;
+    }
+    {
+        let b = Rc::clone(bindings);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<Array<'js>> {
+                let dash = match call_canvas(&ctx, &b, key, CanvasCall::LineDash)? {
+                    CanvasOutcome::Numbers(dash) => dash,
+                    _ => Vec::new(),
+                };
+                let arr = Array::new(ctx.clone())?;
+                for (i, v) in dash.iter().enumerate() {
+                    arr.set(i, *v)?;
+                }
+                Ok(arr)
+            },
+        )
+        .map_err(|e| format!("getLineDash: {e}"))?;
+        obj.set("getLineDash", f)
+            .map_err(|e| format!("getLineDash: {e}"))?;
+    }
+
     // drawImage(source, dx, dy) / (source, dx, dy, dw, dh) /
     // (source, sx, sy, sw, sh, dx, dy, dw, dh). A source that is
     // not fully loaded draws nothing (spec); a cross-origin
@@ -6393,6 +6622,17 @@ fn install_context_methods<'js>(
                 let _ = call_canvas(&ctx, &b, key, call)?;
                 return Ok(());
             }
+            if let Some(obj) = value.as_object()
+                && let Some(id) = pattern_id_of(&ctx, obj)?
+            {
+                let call = if is_fill {
+                    CanvasCall::SetFill(CanvasPaintSpec::Pattern(id))
+                } else {
+                    CanvasCall::SetStroke(CanvasPaintSpec::Pattern(id))
+                };
+                let _ = call_canvas(&ctx, &b, key, call)?;
+                return Ok(());
+            }
             let text = to_dom_string(&ctx, &value)?;
             let call = if is_fill {
                 CanvasCall::SetFillText(text)
@@ -6405,13 +6645,58 @@ fn install_context_methods<'js>(
         def_accessor(ctx, obj, name, get, set)?;
     }
 
-    // lineWidth (number).
-    {
+    // Number accessors: lineWidth + the Stage 5a2 state
+    // (globalAlpha / shadows / lineDashOffset / miterLimit).
+    // Invalid values are ignored by the raster, per spec.
+    for (name, get_call, set_call, default) in [
+        (
+            "lineWidth",
+            CanvasCall::LineWidth,
+            (|w: f64| CanvasCall::SetLineWidth(w)) as fn(f64) -> CanvasCall,
+            1.0,
+        ),
+        (
+            "globalAlpha",
+            CanvasCall::GlobalAlpha,
+            (|w: f64| CanvasCall::SetGlobalAlpha(w)) as fn(f64) -> CanvasCall,
+            1.0,
+        ),
+        (
+            "shadowBlur",
+            CanvasCall::ShadowBlur,
+            (|w: f64| CanvasCall::SetShadowBlur(w)) as fn(f64) -> CanvasCall,
+            0.0,
+        ),
+        (
+            "shadowOffsetX",
+            CanvasCall::ShadowOffsetX,
+            (|w: f64| CanvasCall::SetShadowOffsetX(w)) as fn(f64) -> CanvasCall,
+            0.0,
+        ),
+        (
+            "shadowOffsetY",
+            CanvasCall::ShadowOffsetY,
+            (|w: f64| CanvasCall::SetShadowOffsetY(w)) as fn(f64) -> CanvasCall,
+            0.0,
+        ),
+        (
+            "lineDashOffset",
+            CanvasCall::LineDashOffset,
+            (|w: f64| CanvasCall::SetLineDashOffset(w)) as fn(f64) -> CanvasCall,
+            0.0,
+        ),
+        (
+            "miterLimit",
+            CanvasCall::MiterLimit,
+            (|w: f64| CanvasCall::SetMiterLimit(w)) as fn(f64) -> CanvasCall,
+            10.0,
+        ),
+    ] {
         let b = Rc::clone(bindings);
         let get = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<f64> {
-            match call_canvas(&ctx, &b, key, CanvasCall::LineWidth)? {
+            match call_canvas(&ctx, &b, key, get_call.clone())? {
                 CanvasOutcome::Number(w) => Ok(w),
-                _ => Ok(1.0),
+                _ => Ok(default),
             }
         };
         let b = Rc::clone(bindings);
@@ -6419,11 +6704,39 @@ fn install_context_methods<'js>(
                         This(_this): This<Object<'js>>,
                         value: Value<'js>|
               -> rquickjs::Result<()> {
-            let w = f64::from_js(&ctx, value).unwrap_or(1.0);
-            let _ = call_canvas(&ctx, &b, key, CanvasCall::SetLineWidth(w))?;
+            // Non-numeric: NaN, which every raster setter
+            // ignores (the previous value stays, per spec).
+            let w = f64::from_js(&ctx, value).unwrap_or(f64::NAN);
+            let _ = call_canvas(&ctx, &b, key, set_call(w))?;
             Ok(())
         };
-        def_accessor(ctx, obj, "lineWidth", get, set)?;
+        def_accessor(ctx, obj, name, get, set)?;
+    }
+
+    // imageSmoothingEnabled (bool, Stage 5a2).
+    {
+        let b = Rc::clone(bindings);
+        let get = move |ctx: Ctx<'js>, This(_this): This<Object<'js>>| -> rquickjs::Result<bool> {
+            match call_canvas(&ctx, &b, key, CanvasCall::ImageSmoothingEnabled)? {
+                CanvasOutcome::Bool(enabled) => Ok(enabled),
+                _ => Ok(true),
+            }
+        };
+        let b = Rc::clone(bindings);
+        let set = move |ctx: Ctx<'js>,
+                        This(_this): This<Object<'js>>,
+                        value: Value<'js>|
+              -> rquickjs::Result<()> {
+            let enabled = bool::from_js(&ctx, value).unwrap_or(true);
+            let _ = call_canvas(
+                &ctx,
+                &b,
+                key,
+                CanvasCall::SetImageSmoothingEnabled(enabled),
+            )?;
+            Ok(())
+        };
+        def_accessor(ctx, obj, "imageSmoothingEnabled", get, set)?;
     }
 
     // lineCap / lineJoin / font / textAlign / textBaseline
@@ -6453,6 +6766,28 @@ fn install_context_methods<'js>(
             "textBaseline",
             CanvasCall::TextBaseline,
             (|s: String| CanvasCall::SetTextBaseline(s)) as fn(String) -> CanvasCall,
+        ),
+        (
+            "globalCompositeOperation",
+            CanvasCall::GlobalCompositeOperation,
+            (|s: String| CanvasCall::SetGlobalCompositeOperation(s))
+                as fn(String) -> CanvasCall,
+        ),
+        (
+            "shadowColor",
+            CanvasCall::ShadowColor,
+            (|s: String| CanvasCall::SetShadowColorText(s)) as fn(String) -> CanvasCall,
+        ),
+        (
+            "filter",
+            CanvasCall::Filter,
+            (|s: String| CanvasCall::SetFilter(s)) as fn(String) -> CanvasCall,
+        ),
+        (
+            "imageSmoothingQuality",
+            CanvasCall::ImageSmoothingQuality,
+            (|s: String| CanvasCall::SetImageSmoothingQuality(s))
+                as fn(String) -> CanvasCall,
         ),
     ] {
         let b = Rc::clone(bindings);
@@ -8629,23 +8964,85 @@ globalThis.__pluto_dispatch_posted = function (id, origin) {
   const reg = globalThis[Symbol.for('pluto.registry')];
   const data = reg.postedMessages.get(id);
   reg.postedMessages.delete(id);
-  const ev = new Event('message');
-  ev.data = data;
-  ev.origin = origin;
-  ev.source = globalThis;
+  // Stage 1A: a real MessageEvent (instanceof MessageEvent,
+  // ports: []), not a plain Event with fields stapled on.
+  const ev = new MessageEvent('message', {
+    data: data, origin: origin, source: globalThis, ports: [],
+  });
   globalThis.dispatchEvent(ev);
 };
 globalThis.__pluto_dispatch_cross_tab = function (dataJson, origin, sourceTabId) {
   const data = JSON.parse(dataJson);
-  const ev = new Event('message');
-  ev.data = data;
-  ev.origin = origin;
-  ev.source = globalThis.__pluto_window_proxy(sourceTabId);
+  const ev = new MessageEvent('message', {
+    data: data, origin: origin,
+    source: globalThis.__pluto_window_proxy(sourceTabId),
+    ports: [],
+  });
+  globalThis.dispatchEvent(ev);
+};
+globalThis.__pluto_frame_proxies = {};
+globalThis.__pluto_dispatch_frame_message = function (dataJson, origin, handle) {
+  const key = String(handle);
+  let source = globalThis.__pluto_frame_proxies[key];
+  if (!source) {
+    source = globalThis.__pluto_frame_proxy(key);
+    if (source) globalThis.__pluto_frame_proxies[key] = source;
+  }
+  const ev = new MessageEvent('message', {
+    data: JSON.parse(dataJson), origin: origin,
+    source: source, ports: [],
+  });
+  globalThis.dispatchEvent(ev);
+};
+globalThis.__pluto_dispatch_parent_message = function (dataJson, origin) {
+  const ev = new MessageEvent('message', {
+    data: JSON.parse(dataJson), origin: origin,
+    source: globalThis.__pluto_parent_proxy(false), ports: [],
+  });
   globalThis.dispatchEvent(ev);
 };"#,
     )
     .map_err(|e| format!("install structuredClone: {e}"))?;
     Ok(())
+}
+
+/// Parse the `postMessage` target argument (Stage 1A): the
+/// legacy string form, the options-object form
+/// (`{ targetOrigin, transfer }`, `WindowPostMessageOptions`),
+/// or omitted/`undefined` — the latter two default
+/// `targetOrigin` to `"/"` (same origin as the sender), per
+/// spec. Returns `(target_origin, transfer)`; an explicit
+/// third-argument transfer wins over the options' list.
+/// `targetOrigin` is compared as a string against the
+/// document origin (plus `"*"` / `"/"`): it is not URL-parsed,
+/// so a trailing-slash origin drops silently instead of
+/// delivering — a documented departure, kept for parity with
+/// the tok-js prelude.
+fn parse_post_message_args<'js>(
+    ctx: &Ctx<'js>,
+    arg: &Value<'js>,
+    transfer: Option<Value<'js>>,
+) -> rquickjs::Result<(String, Option<Value<'js>>)> {
+    if arg.is_undefined() {
+        return Ok(("/".to_string(), transfer));
+    }
+    if let Some(obj) = arg.as_object() {
+        let target: Value = obj.get("targetOrigin")?;
+        let target_origin = if target.is_undefined() {
+            "/".to_string()
+        } else {
+            String::from_js(ctx, target)?
+        };
+        let transfer = match transfer {
+            Some(t) => Some(t),
+            None => {
+                let t: Value = obj.get("transfer")?;
+                if t.is_undefined() { None } else { Some(t) }
+            }
+        };
+        return Ok((target_origin, transfer));
+    }
+    Ok((String::from_js(ctx, arg.clone())?, transfer))
 }
 
 /// The shared body of `window.postMessage` (record 102) and a
@@ -8678,7 +9075,9 @@ fn post_message_to_self<'js>(
     let host = host_of(bindings).map_err(|e| throw_type_error(ctx, &e))?;
     let doc_url = host.borrow().document_url().unwrap_or_default();
     let doc_origin = blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string());
-    if target_origin != "*" && target_origin != doc_origin {
+    // "/" = same origin as the sender; addressed at self that
+    // always matches (Stage 1A).
+    if target_origin != "*" && target_origin != "/" && target_origin != doc_origin {
         return Ok(()); // silently dropped
     }
     // Clone via structuredClone (throws DataCloneError
@@ -8745,6 +9144,12 @@ enum ProxyTarget {
     Open(u64),
     /// This window itself.
     Own,
+    /// Stage 4: a child frame behind this iframe element.
+    Frame(DomKey),
+    /// Stage 4: this frame's parent window.
+    Parent,
+    /// Stage 4: the top-level window.
+    Top,
 }
 
 /// Build a `WindowProxy` object for `target` (record 107): the
@@ -8774,6 +9179,7 @@ fn make_window_proxy<'js>(
             ProxyTarget::Tab(id) => host.is_tab_closed(id),
             ProxyTarget::Open(open_id) => host.is_open_closed(open_id),
             ProxyTarget::Own => false,
+            ProxyTarget::Frame(_) | ProxyTarget::Parent | ProxyTarget::Top => false,
         })
     };
     proxy.prop("closed", Accessor::from(get_closed).enumerable())?;
@@ -8786,34 +9192,62 @@ fn make_window_proxy<'js>(
             ProxyTarget::Tab(id) => host.borrow_mut().request_window_close(Some(id)),
             ProxyTarget::Open(open_id) => host.borrow_mut().request_open_close(open_id),
             ProxyTarget::Own => host.borrow_mut().request_window_close(None),
+            // A frame/parent/top proxy cannot be closed
+            // from here (spec: close() is a no-op unless
+            // script-opened).
+            ProxyTarget::Frame(_) | ProxyTarget::Parent | ProxyTarget::Top => {}
         }
         Ok(())
     })?;
     proxy.set("close", close)?;
-    // `postMessage(data, targetOrigin)`: structured-clone the
-    // payload, JSON-serialise it, and route it to the other
-    // tab's window through the host. `targetOrigin` is checked
-    // by the receiving worker against its own document origin.
+    // `postMessage(data, targetOrigin | options, transfer?)`:
+    // structured-clone the payload, JSON-serialise it, and
+    // route it to the other tab's window through the host.
+    // `targetOrigin` is checked by the receiving worker
+    // against its own document origin; `"/"` resolves here to
+    // the sender's origin (its spec meaning), so the receiver
+    // only ever sees `"*"`, an origin, or a mismatch to drop.
+    // A non-empty transfer list throws `DataCloneError`, like
+    // the self path — no transferables cross tabs yet.
     let b = Rc::clone(bindings);
     let post = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
               data: Value<'js>,
-              target_origin: Coerced<String>|
+              arg: Opt<Value<'js>>,
+              transfer: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
+            let arg = arg.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+            let (target_origin, transfer) = parse_post_message_args(&ctx, &arg, transfer.0)?;
+            if let Some(t) = &transfer {
+                let is_empty = t.is_null()
+                    || t.is_undefined()
+                    || t.as_array().map(|a| a.is_empty()).unwrap_or(true);
+                if !is_empty {
+                    return Err(throw_dom(
+                        &ctx,
+                        "DataCloneError",
+                        "Transfer is not supported",
+                    ));
+                }
+            }
             match target {
-                ProxyTarget::Own => post_message_to_self(&ctx, &b, data, target_origin.0, None),
+                ProxyTarget::Own => post_message_to_self(&ctx, &b, data, target_origin, None),
                 ProxyTarget::Tab(id) => {
                     let data_json = clone_to_json(&ctx, data)?;
                     let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                     let source_origin = {
-                        let doc_url = host.borrow().document_url().unwrap_or_default();
-                        blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string())
+                        host.borrow().document_origin().unwrap_or_else(|| { let doc_url = host.borrow().document_url().unwrap_or_default(); blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string()) })
+                    };
+                    let target_origin = if target_origin == "/" {
+                        source_origin.clone()
+                    } else {
+                        target_origin
                     };
                     host.borrow_mut().request_cross_tab_message(
                         id,
                         data_json,
-                        target_origin.0,
+                        target_origin,
                         source_origin,
                     );
                     Ok(())
@@ -8822,14 +9256,56 @@ fn make_window_proxy<'js>(
                     let data_json = clone_to_json(&ctx, data)?;
                     let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                     let source_origin = {
-                        let doc_url = host.borrow().document_url().unwrap_or_default();
-                        blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string())
+                        host.borrow().document_origin().unwrap_or_else(|| { let doc_url = host.borrow().document_url().unwrap_or_default(); blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string()) })
+                    };
+                    let target_origin = if target_origin == "/" {
+                        source_origin.clone()
+                    } else {
+                        target_origin
                     };
                     host.borrow_mut().request_open_message(
                         open_id,
                         data_json,
-                        target_origin.0,
+                        target_origin,
                         source_origin,
+                    );
+                    Ok(())
+                }
+                ProxyTarget::Frame(key) => {
+                    let data_json = clone_to_json(&ctx, data)?;
+                    let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                    let source_origin = {
+                        host.borrow().document_origin().unwrap_or_else(|| { let doc_url = host.borrow().document_url().unwrap_or_default(); blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string()) })
+                    };
+                    let target_origin = if target_origin == "/" {
+                        source_origin.clone()
+                    } else {
+                        target_origin
+                    };
+                    host.borrow_mut().request_frame_message(
+                        key,
+                        data_json,
+                        target_origin,
+                        source_origin,
+                    );
+                    Ok(())
+                }
+                ProxyTarget::Parent | ProxyTarget::Top => {
+                    let data_json = clone_to_json(&ctx, data)?;
+                    let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                    let source_origin = {
+                        host.borrow().document_origin().unwrap_or_else(|| { let doc_url = host.borrow().document_url().unwrap_or_default(); blob::origin_of(&doc_url).unwrap_or_else(|| "null".to_string()) })
+                    };
+                    let target_origin = if target_origin == "/" {
+                        source_origin.clone()
+                    } else {
+                        target_origin
+                    };
+                    host.borrow_mut().request_parent_message(
+                        data_json,
+                        target_origin,
+                        source_origin,
+                        target == ProxyTarget::Top,
                     );
                     Ok(())
                 }
@@ -8837,6 +9313,99 @@ fn make_window_proxy<'js>(
         },
     )?;
     proxy.set("postMessage", post)?;
+    if matches!(
+        target,
+        ProxyTarget::Frame(_) | ProxyTarget::Parent | ProxyTarget::Top
+    ) {
+        // Stage 4 cross-origin-allowed surface: length,
+        // name, focus/blur, location (href read is
+        // same-origin only; href write navigates).
+        proxy.set("length", 0)?;
+        let b = Rc::clone(bindings);
+        let get_name = move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            Ok(match target {
+                ProxyTarget::Frame(key) => host
+                    .borrow()
+                    .frame_window_info(key)
+                    .map(|info| info.name)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            })
+        };
+        proxy.prop("name", Accessor::from(get_name).enumerable())?;
+        let noop = Function::new(ctx.clone(), |_: Ctx<'js>| {})?;
+        proxy.set("focus", noop.clone())?;
+        proxy.set("blur", noop)?;
+        // location object: href accessor + assign/replace.
+        let location = Object::new(ctx.clone())?;
+        let b = Rc::clone(bindings);
+        let get_href = move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            match target {
+                ProxyTarget::Frame(key) => match host.borrow().frame_window_info(key) {
+                    Some(info) if info.same_origin => Ok(info.url),
+                    _ => Err(throw_dom(
+                        &ctx,
+                        "SecurityError",
+                        "Blocked a frame from accessing a cross-origin frame.",
+                    )),
+                },
+                _ => Err(throw_dom(
+                    &ctx,
+                    "SecurityError",
+                    "Blocked a frame from accessing a cross-origin frame.",
+                )),
+            }
+        };
+        let b = Rc::clone(bindings);
+        let set_href = move |ctx: Ctx<'js>, value: Coerced<String>| -> rquickjs::Result<()> {
+            let url = resolve_url(&b, &value.0);
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            match target {
+                ProxyTarget::Frame(key) => {
+                    host.borrow_mut().request_frame_navigate(key, url)
+                }
+                _ => host.borrow_mut().request_top_navigation(url),
+            }
+            Ok(())
+        };
+        location.prop(
+            "href",
+            Accessor::new(get_href, set_href).enumerable().configurable(),
+        )?;
+        let assign = Function::new(ctx.clone(), {
+            let b = Rc::clone(bindings);
+            move |ctx: Ctx<'js>, value: Coerced<String>| -> rquickjs::Result<()> {
+                let url = resolve_url(&b, &value.0);
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                match target { ProxyTarget::Frame(key)=>host.borrow_mut().request_frame_navigate(key,url), _=>host.borrow_mut().request_top_navigation(url) }
+                Ok(())
+            }
+        })?;
+        location.set("assign", assign.clone())?;
+        location.set("replace", assign)?;
+        proxy.set("location", location)?;
+        // Identity-ish navigation surface. Parent/top objects are cached in JS globals by install_window wrappers below.
+        proxy.set("frames", proxy.clone())?;
+        proxy.set("window", proxy.clone())?;
+        proxy.set("self", proxy.clone())?;
+        if matches!(target, ProxyTarget::Frame(_)) {
+            proxy.set("parent", Value::from(ctx.globals()))?;
+            let top = ctx.globals().get::<_, Value>("__pluto_top_proxy_cache").unwrap_or_else(|_| Value::from(ctx.globals()));
+            proxy.set("top", if top.is_undefined() { Value::from(ctx.globals()) } else { top })?;
+        }
+        if let ProxyTarget::Frame(key) = target {
+            // Stamp the handle so api178 can register this
+            // proxy in the identity cache the message
+            // dispatcher reads.
+            use slotmap::Key as _;
+            proxy.set(
+                "__plutoFrameHandle",
+                key.data().as_ffi().to_string(),
+            )?;
+        }
+    }
     Ok(proxy)
 }
 
@@ -8976,19 +9545,34 @@ pub fn install_window<'js>(
         .set("self", Value::from(globals.clone()))
         .map_err(|e| format!("install self: {e}"))?;
 
-    // `window.parent` / `window.top` (record 126): Pluto has no
-    // frames yet, so every window is top-level and both are the
-    // window itself. testharness.js walks `window.parent` to find
-    // same-origin windows when a file completes; with `parent`
-    // undefined the walk threw "cannot read property 'parent' of
-    // undefined" inside `Tests.notify_complete`, so no WPT file
-    // could ever report its results.
-    globals
-        .set("parent", Value::from(globals.clone()))
-        .map_err(|e| format!("install parent: {e}"))?;
-    globals
-        .set("top", Value::from(globals.clone()))
-        .map_err(|e| format!("install top: {e}"))?;
+    // `window.parent` / `window.top` (record 126; Stage 4
+    // frames): at top level both are the window itself
+    // (testharness.js walks `window.parent`); inside a
+    // frame they are parent/top proxies. Read live from
+    // the host — the frame context lands after install.
+    for (name, target) in [
+        ("parent", ProxyTarget::Parent),
+        ("top", ProxyTarget::Top),
+    ] {
+        let b = Rc::clone(bindings);
+        let get = move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            if host.borrow().frame_tree_info().is_some() {
+                let cache_name = if target == ProxyTarget::Top { "__pluto_top_proxy_cache" } else { "__pluto_parent_proxy_cache" };
+                if let Ok(cached) = ctx.globals().get::<_, Value>(cache_name) {
+                    if !cached.is_undefined() && !cached.is_null() { return Ok(cached); }
+                }
+                let proxy = make_window_proxy(&ctx, &b, target)?;
+                let _ = ctx.globals().set(cache_name, proxy.clone());
+                Ok(Value::from(proxy))
+            } else {
+                Ok(Value::from(ctx.globals()))
+            }
+        };
+        globals
+            .prop(name, Accessor::from(get).enumerable().configurable())
+            .map_err(|e| format!("install {name}: {e}"))?;
+    }
 
     // `CSS` namespace (record 126): `CSS.supports` and
     // `CSS.escape`. `supports` reuses the `@supports` evaluator
@@ -9101,21 +9685,24 @@ pub fn install_window<'js>(
             .map_err(|e| format!("install window.{name}: {e}"))?;
     }
 
-    // `window.postMessage(data, targetOrigin, transfer?)`
-    // (record 102): clone the payload with `structuredClone`,
-    // check the target origin against the document origin (a
-    // mismatch drops the message silently, per spec), and queue
-    // an async dispatch — the `message` event fires on the
-    // window after the current task, never synchronously.
+    // `window.postMessage(data, targetOrigin | options,
+    // transfer?)` (record 102; options/`"/"` Stage 1A): clone
+    // the payload with `structuredClone`, check the target
+    // origin against the document origin (a mismatch drops
+    // the message silently, per spec), and queue an async
+    // dispatch — the `message` event fires on the window
+    // after the current task, never synchronously.
     let b = Rc::clone(bindings);
     let post_message = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>,
               data: Value<'js>,
-              target_origin: Coerced<String>,
+              arg: Opt<Value<'js>>,
               transfer: Opt<Value<'js>>|
               -> rquickjs::Result<()> {
-            post_message_to_self(&ctx, &b, data, target_origin.0, transfer.0)
+            let arg = arg.0.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+            let (target_origin, transfer) = parse_post_message_args(&ctx, &arg, transfer.0)?;
+            post_message_to_self(&ctx, &b, data, target_origin, transfer)
         },
     )
     .map_err(|e| format!("window.postMessage: {e}"))?;
@@ -9169,10 +9756,16 @@ pub fn install_window<'js>(
             let target = target.0.map(|t| t.0).unwrap_or_default();
             let lower = target.to_ascii_lowercase();
             if matches!(lower.as_str(), "_self" | "_parent" | "_top") {
+                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+                if lower != "_self" && host.borrow().frame_tree_info().is_some() {
+                    // Stage 4: top-navigation ask from a
+                    // frame — gated + relayed renderer-side.
+                    host.borrow_mut().request_top_navigation(url);
+                    return make_window_proxy(&ctx, &b, ProxyTarget::Top);
+                }
                 // Same browsing context: navigate this tab (no
                 // new tab, no shell open request) and return a
                 // proxy for this window.
-                let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
                 host.borrow_mut().request_navigation(&url, false);
                 let proxy_target = match host.borrow().own_tab_id() {
                     Some(id) => ProxyTarget::Tab(id),
@@ -9300,6 +9893,73 @@ pub fn install_window<'js>(
         .set("__pluto_window_proxy", window_proxy_fn)
         .map_err(|e| format!("install __pluto_window_proxy: {e}"))?;
 
+    // Stage 4 frame proxy factories (hidden by
+    // convention): `__pluto_frame_window_for(el)` is
+    // `el.contentWindow` (null when the element has no
+    // live frame), `__pluto_frame_proxy(handle)` builds
+    // the message-event source for a frame handle, and
+    // `__pluto_parent_proxy(toTop)` the parent/top
+    // source inside a frame.
+    let b = Rc::clone(bindings);
+    let frame_window_for = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, el: Object<'js>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &el)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            if host.borrow().frame_window_info(key).is_none() {
+                return Ok(js_null(&ctx));
+            }
+            Ok(Value::from(make_window_proxy(
+                &ctx,
+                &b,
+                ProxyTarget::Frame(key),
+            )?))
+        },
+    )
+    .map_err(|e| format!("install __pluto_frame_window_for: {e}"))?;
+    globals
+        .set("__pluto_frame_window_for", frame_window_for)
+        .map_err(|e| format!("install __pluto_frame_window_for: {e}"))?;
+    let b = Rc::clone(bindings);
+    let frame_proxy_fn = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, handle: Coerced<String>| -> rquickjs::Result<Value<'js>> {
+            let Some(key) = handle
+                .0
+                .parse::<u64>()
+                .ok()
+                .filter(|ffi| *ffi > 0)
+                .map(|ffi| DomKey::from(slotmap::KeyData::from_ffi(ffi)))
+            else {
+                return Ok(js_null(&ctx));
+            };
+            Ok(Value::from(make_window_proxy(
+                &ctx,
+                &b,
+                ProxyTarget::Frame(key),
+            )?))
+        },
+    )
+    .map_err(|e| format!("install __pluto_frame_proxy: {e}"))?;
+    globals
+        .set("__pluto_frame_proxy", frame_proxy_fn)
+        .map_err(|e| format!("install __pluto_frame_proxy: {e}"))?;
+    let b = Rc::clone(bindings);
+    let parent_proxy_fn = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, to_top: bool| -> rquickjs::Result<Object<'js>> {
+            let cache_name = if to_top { "__pluto_top_proxy_cache" } else { "__pluto_parent_proxy_cache" };
+            if let Ok(cached) = ctx.globals().get::<_, Object>(cache_name) { return Ok(cached); }
+            let proxy = make_window_proxy(&ctx,&b,if to_top{ProxyTarget::Top}else{ProxyTarget::Parent})?;
+            let _ = ctx.globals().set(cache_name, proxy.clone());
+            Ok(proxy)
+        },
+    )
+    .map_err(|e| format!("install __pluto_parent_proxy: {e}"))?;
+    globals
+        .set("__pluto_parent_proxy", parent_proxy_fn)
+        .map_err(|e| format!("install __pluto_parent_proxy: {e}"))?;
+
     // `window.innerWidth` / `innerHeight` + `window.matchMedia`
     // (compat round 1: Apple's breakpoint code calls
     // `window.matchMedia("(max-width: …)").matches` and Pluto
@@ -9331,9 +9991,8 @@ pub fn install_window<'js>(
 
     // `window.devicePixelRatio` (record 155: missing entirely —
     // Joel's log). Reads the tab's shared ratio cell: the worker
-    // writes the page-zoom factor there (the shell's HiDPI scale
-    // factor never reaches the worker yet), so this is 1.0 at
-    // 100% zoom and tracks zoom like Chrome's.
+    // writes zoom x display scale there (the shell forwards its
+    // window scale via `SetDisplayScale`), like Chrome's.
     let b = Rc::clone(bindings);
     let get_dpr = move |_ctx: Ctx<'js>| -> rquickjs::Result<f64> {
         Ok(b.borrow().device_pixel_ratio.get() as f64)
@@ -9348,8 +10007,11 @@ pub fn install_window<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, query: Coerced<String>| -> rquickjs::Result<Object<'js>> {
             let query = query.0;
-            let width = b.borrow().viewport.get().0;
-            let matches = pluto_html::media_matches(&query, width);
+            let (width, dpr) = {
+                let bindings = b.borrow();
+                (bindings.viewport.get().0, bindings.device_pixel_ratio.get())
+            };
+            let matches = pluto_html::media_matches_with_dpr(&query, width, dpr);
             let mql = Object::new(ctx.clone())?;
             mql.set("media", query.as_str())?;
             mql.set("matches", matches)?;

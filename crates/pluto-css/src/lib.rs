@@ -94,17 +94,18 @@ pub enum Value {
     Border(Border),
     /// `border-width: <1-4 widths>` (thin/medium/thick included).
     BorderWidths([CssLength; 4]),
-    /// `border-style: <style>` — one uniform style (a 1-4 list
-    /// whose values differ is dropped at parse time, v1).
-    BorderStyle(BorderStyle),
-    /// `border-color: <color>` — one uniform color (`None` =
-    /// current color; a 1-4 list whose values differ is dropped).
-    BorderColor(Option<(u8, u8, u8, f32)>),
+    /// `border-style: <1-4 styles>` expanded top/right/bottom/left.
+    /// (`column-rule-style` reuses this and takes the top slot —
+    /// a rule has one style; a differing list is invalid there
+    /// but the first value is the honest fallback.)
+    BorderStyle([BorderStyle; 4]),
+    /// `border-color: <1-4 colors>` expanded per side (`None` =
+    /// current color on that side).
+    BorderColor([Option<(u8, u8, u8, f32)>; 4]),
     /// `border-top|right|bottom|left: <width> <style> <color>` —
     /// one side's parts. `width`/`style` are `None` when not
     /// given (keeps the current value); `color` is `None` when
     /// not given, `Some(None)` for an explicit `currentcolor`.
-    /// The side's style/color collapse to the uniform ones, v1.
     BorderSide {
         side: usize,
         width: Option<CssLength>,
@@ -2209,10 +2210,10 @@ pub struct BoxShadow {
     pub color: Option<Value>,
 }
 
-/// A `border-style` keyword. Only `Solid` paints as its own
-/// pattern in v1 — the other visible styles render as a solid
-/// ring for now (documented approximation); `None`/`Hidden`
-/// paint nothing.
+/// A `border-style` keyword. Paint renders every visible style
+/// per side (dashed/dotted/double segment patterns, groove/
+/// ridge/inset/outset two-tone shading); `None`/`Hidden` paint
+/// nothing and their used width is zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorderStyle {
     None,
@@ -2227,15 +2228,14 @@ pub enum BorderStyle {
     Outset,
 }
 
-/// One element's border: per-side widths (top, right, bottom,
-/// left), one style, one color. `color: None` means current
-/// color (the element's `color`). Per-side styles/colors collapse
-/// to the uniform ones in v1 (last one wins — see `Value`).
+/// One element's border: per-side widths, styles and colors
+/// (top, right, bottom, left). A `colors[i]: None` means current
+/// color (the element's `color`) on that side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Border {
     pub widths: [CssLength; 4],
-    pub style: BorderStyle,
-    pub color: Option<(u8, u8, u8, f32)>,
+    pub styles: [BorderStyle; 4],
+    pub colors: [Option<(u8, u8, u8, f32)>; 4],
 }
 
 impl Border {
@@ -2243,16 +2243,37 @@ impl Border {
     pub fn none() -> Self {
         Border {
             widths: [CssLength::Px(0.0); 4],
-            style: BorderStyle::None,
-            color: None,
+            styles: [BorderStyle::None; 4],
+            colors: [None; 4],
         }
     }
 
-    /// True when nothing paints (zero width on every side, or a
-    /// style that paints nothing).
+    /// A uniform border (the `border` shorthand's shape).
+    pub fn uniform(
+        width: CssLength,
+        style: BorderStyle,
+        color: Option<(u8, u8, u8, f32)>,
+    ) -> Self {
+        Border {
+            widths: [width; 4],
+            styles: [style; 4],
+            colors: [color; 4],
+        }
+    }
+
+    /// Whether side `i` paints at all (style not none/hidden).
+    pub fn side_visible(&self, i: usize) -> bool {
+        !matches!(self.styles[i], BorderStyle::None | BorderStyle::Hidden)
+    }
+
+    /// True when nothing paints: every side is none/hidden or
+    /// has a zero px width. (A non-px width with a visible style
+    /// is not empty — it resolves at layout/paint time.)
     pub fn is_empty(&self) -> bool {
-        matches!(self.style, BorderStyle::None | BorderStyle::Hidden)
-            || self.widths.iter().all(|w| matches!(w, CssLength::Px(v) if *v <= 0.0))
+        (0..4).all(|i| {
+            !self.side_visible(i)
+                || matches!(self.widths[i], CssLength::Px(v) if v <= 0.0)
+        })
     }
 }
 
@@ -2463,6 +2484,20 @@ impl PseudoClass {
 
 /// A pseudo-element (`::before`, ...). Parsed and stored on the
 /// selector; generated boxes are a layout concern, not a CSS one.
+///
+/// Stage 1B: the `-webkit-` scrollbar family, `:-webkit-autofill`,
+/// and `::placeholder` (plus its `-webkit-input-placeholder`
+/// spelling) are recognised so a selector list mentioning them
+/// survives instead of poisoning the whole rule. Layout only ever
+/// generates `::before` / `::after` boxes and a selector carrying
+/// any other pseudo-element never matches a real element, so these
+/// are valid-but-unmatched until a later round models them.
+/// `:-webkit-autofill` is stored here rather than as a
+/// [`PseudoClass`] for the same reason: Pluto tracks no autofill
+/// state, so it must never match, and the pseudo-element slot is
+/// the existing never-matches-a-real-element mechanism (it also
+/// keeps `pluto-layout`'s exhaustive pseudo-class matches intact).
+/// Serialisation therefore renders it `::-webkit-autofill`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PseudoElement {
     Before,
@@ -2471,6 +2506,21 @@ pub enum PseudoElement {
     FirstLetter,
     Marker,
     Selection,
+    /// `::placeholder` and `::-webkit-input-placeholder`.
+    Placeholder,
+    /// `::-webkit-scrollbar`.
+    WebkitScrollbar,
+    /// `::-webkit-scrollbar-thumb`.
+    WebkitScrollbarThumb,
+    /// `::-webkit-scrollbar-track`.
+    WebkitScrollbarTrack,
+    /// `::-webkit-scrollbar-button`.
+    WebkitScrollbarButton,
+    /// `::-webkit-scrollbar-corner`.
+    WebkitScrollbarCorner,
+    /// `:-webkit-autofill` (see the enum docs for why this is not
+    /// a pseudo-class here).
+    WebkitAutofill,
 }
 
 impl PseudoElement {
@@ -2483,7 +2533,34 @@ impl PseudoElement {
             PseudoElement::FirstLetter => "first-letter",
             PseudoElement::Marker => "marker",
             PseudoElement::Selection => "selection",
+            PseudoElement::Placeholder => "placeholder",
+            PseudoElement::WebkitScrollbar => "-webkit-scrollbar",
+            PseudoElement::WebkitScrollbarThumb => "-webkit-scrollbar-thumb",
+            PseudoElement::WebkitScrollbarTrack => "-webkit-scrollbar-track",
+            PseudoElement::WebkitScrollbarButton => "-webkit-scrollbar-button",
+            PseudoElement::WebkitScrollbarCorner => "-webkit-scrollbar-corner",
+            PseudoElement::WebkitAutofill => "-webkit-autofill",
         }
+    }
+
+    /// The `-webkit-` pseudo-elements Chrome treats specially:
+    /// they may be followed by a pseudo-class
+    /// (`::-webkit-scrollbar-thumb:hover`,
+    /// `input:-webkit-autofill:focus`), by another pseudo-element
+    /// (`input:-webkit-autofill::first-line`), and may sit in a
+    /// non-final compound (`:-webkit-autofill + label`). The
+    /// selector parser allows those shapes for these variants
+    /// only; the selector still never matches (see enum docs).
+    pub fn is_webkit_special(&self) -> bool {
+        matches!(
+            self,
+            PseudoElement::WebkitScrollbar
+                | PseudoElement::WebkitScrollbarThumb
+                | PseudoElement::WebkitScrollbarTrack
+                | PseudoElement::WebkitScrollbarButton
+                | PseudoElement::WebkitScrollbarCorner
+                | PseudoElement::WebkitAutofill
+        )
     }
 }
 
@@ -2767,6 +2844,31 @@ pub enum MediaCondition {
     Unknown(String),
 }
 
+/// A media `resolution` value in dppx: `2dppx` / `2x` are the
+/// ratio itself, `192dpi` divides by 96, `75.59dpcm` by
+/// 96/2.54. A bare number (the `-webkit-device-pixel-ratio`
+/// spelling) is the ratio. The value arrives as `Raw`/`Keyword`
+/// (there is no resolution `Value` variant — nothing else in
+/// the cascade consumes one).
+fn resolution_dppx(v: &Value) -> Option<f32> {
+    let text = match v {
+        Value::Raw(t) | Value::Keyword(t) => t.trim().to_ascii_lowercase(),
+        Value::Length(x) => return Some(*x),
+        _ => return None,
+    };
+    for (unit, divisor) in [
+        ("dppx", 1.0f32),
+        ("dpcm", 96.0 / 2.54),
+        ("dpi", 96.0),
+        ("x", 1.0),
+    ] {
+        if let Some(num) = text.strip_suffix(unit) {
+            return num.trim().parse::<f32>().ok().map(|n| n / divisor);
+        }
+    }
+    text.parse::<f32>().ok()
+}
+
 impl MediaCondition {
     /// Parse a media query list. Never fails: unparseable input becomes
     /// [`MediaCondition::Unknown`].
@@ -2806,6 +2908,38 @@ impl MediaCondition {
         }
         if text.starts_with('(') && text.ends_with(')') {
             let inner = text[1..text.len() - 1].trim();
+            // Range syntax (MQ5): `(width >= 700px)`,
+            // `(resolution > 1dppx)`. Encoded onto the plain
+            // feature names eval already knows (`min-`/`max-`
+            // for inclusive, `-gt`/`-lt` suffixes for strict).
+            // The reversed form (`700px <= width`) and chained
+            // ranges stay Unknown.
+            for (op, make) in [
+                (">=", 0u8),
+                ("<=", 1),
+                (">", 2),
+                ("<", 3),
+            ] {
+                if let Some((name, value)) = inner.split_once(op) {
+                    let name = name.trim().to_ascii_lowercase();
+                    if matches!(
+                        name.as_str(),
+                        "width" | "height" | "resolution" | "device-pixel-ratio"
+                            | "-webkit-device-pixel-ratio"
+                    ) {
+                        let name = match make {
+                            0 => format!("min-{name}"),
+                            1 => format!("max-{name}"),
+                            2 => format!("{name}-gt"),
+                            _ => format!("{name}-lt"),
+                        };
+                        return MediaCondition::Feature {
+                            name,
+                            value: Some(parse_value(value.trim())),
+                        };
+                    }
+                }
+            }
             if let Some((name, value)) = inner.split_once(':') {
                 let name = name.trim().to_ascii_lowercase();
                 let value = value.trim();
@@ -2832,18 +2966,34 @@ impl MediaCondition {
         MediaCondition::Unknown(text.to_string())
     }
 
-    /// Evaluate against a viewport and a theme. `None` means
-    /// "cannot tell" (unknown feature or type); `em` in a feature
-    /// resolves against the initial 16px font size.
-    /// `prefers-color-scheme: dark` / `: light` compare against
-    /// `theme`; a bare `(prefers-color-scheme)` (no value) is
-    /// `None`.
+    /// Evaluate against a viewport and a theme at DPR 1.
     pub fn eval(
         &self,
         viewport_width: f32,
         viewport_height: f32,
         theme: Theme,
     ) -> Option<bool> {
+        self.eval_with_dpr(viewport_width, viewport_height, theme, 1.0)
+    }
+
+    /// Evaluate against a viewport, a theme and the device
+    /// pixel ratio (page zoom x display scale). `None` means
+    /// "cannot tell" (unknown feature or type); `em` in a feature
+    /// resolves against the initial 16px font size.
+    /// `prefers-color-scheme: dark` / `: light` compare against
+    /// `theme`; a bare `(prefers-color-scheme)` (no value) is
+    /// `None`. `resolution` / `min-` / `max-resolution` take
+    /// `dppx` / `x` / `dpi` / `dpcm` (1dppx = 96dpi); the
+    /// `-webkit-`/`device-pixel-ratio` spellings take a bare
+    /// number. A non-positive or non-finite `dpr` reads as 1.
+    pub fn eval_with_dpr(
+        &self,
+        viewport_width: f32,
+        viewport_height: f32,
+        theme: Theme,
+        dpr: f32,
+    ) -> Option<bool> {
+        let dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
         match self {
             MediaCondition::MediaType(t) => match t.as_str() {
                 "screen" | "all" => Some(true),
@@ -2863,6 +3013,32 @@ impl MediaCondition {
                         Some(_) => None,
                     };
                 }
+                // Resolution features compare against the DPR,
+                // not a length: `(min-resolution: 2dppx)`,
+                // `(-webkit-min-device-pixel-ratio: 2)`.
+                let res_name = name
+                    .strip_prefix("-webkit-")
+                    .unwrap_or(name.as_str());
+                if res_name.contains("resolution")
+                    || res_name.contains("device-pixel-ratio")
+                {
+                    let v = value.as_ref()?;
+                    let limit = resolution_dppx(v)?;
+                    return Some(match res_name {
+                        "resolution" | "device-pixel-ratio" => {
+                            (dpr - limit).abs() < 0.001
+                        }
+                        "min-resolution" | "min-device-pixel-ratio" => {
+                            dpr >= limit - 0.001
+                        }
+                        "max-resolution" | "max-device-pixel-ratio" => {
+                            dpr <= limit + 0.001
+                        }
+                        "resolution-gt" | "device-pixel-ratio-gt" => dpr > limit,
+                        "resolution-lt" | "device-pixel-ratio-lt" => dpr < limit,
+                        _ => return None,
+                    });
+                }
                 let px = |v: &Value| -> Option<f32> {
                     match v {
                         Value::Length(x) => Some(*x),
@@ -2880,13 +3056,17 @@ impl MediaCondition {
                     "min-height" => Some(viewport_height >= limit),
                     "width" => Some((viewport_width - limit).abs() < 0.5),
                     "height" => Some((viewport_height - limit).abs() < 0.5),
+                    "width-gt" => Some(viewport_width > limit),
+                    "width-lt" => Some(viewport_width < limit),
+                    "height-gt" => Some(viewport_height > limit),
+                    "height-lt" => Some(viewport_height < limit),
                     _ => None,
                 }
             }
             MediaCondition::And(parts) => {
                 let mut unknown = false;
                 for p in parts {
-                    match p.eval(viewport_width, viewport_height, theme) {
+                    match p.eval_with_dpr(viewport_width, viewport_height, theme, dpr) {
                         Some(false) => return Some(false),
                         None => unknown = true,
                         Some(true) => {}
@@ -2901,7 +3081,7 @@ impl MediaCondition {
             MediaCondition::Or(parts) => {
                 let mut unknown = false;
                 for p in parts {
-                    match p.eval(viewport_width, viewport_height, theme) {
+                    match p.eval_with_dpr(viewport_width, viewport_height, theme, dpr) {
                         Some(true) => return Some(true),
                         None => unknown = true,
                         Some(false) => {}
@@ -2914,7 +3094,7 @@ impl MediaCondition {
                 }
             }
             MediaCondition::Not(inner) => inner
-                .eval(viewport_width, viewport_height, theme)
+                .eval_with_dpr(viewport_width, viewport_height, theme, dpr)
                 .map(|b| !b),
             MediaCondition::Unknown(_) => None,
         }
@@ -2948,6 +3128,153 @@ impl SupportsCondition {
     }
 }
 
+/// Stage 1B: `-webkit-` prefixed aliases of properties Pluto
+/// already implements unprefixed, as `(prefixed, unprefixed)`
+/// pairs. Declaration parsing rewrites the property name through
+/// [`normalize_property_name`] before anything else looks at it,
+/// so the cascade, keyframes, and inline styles only ever see
+/// the unprefixed name, and `CSS.supports` answers for the alias
+/// exactly as for the real property.
+///
+/// Only aliases whose unprefixed property is genuinely applied
+/// by the cascade belong here. Deliberately absent:
+/// `-webkit-user-select`, `-webkit-appearance`, `-webkit-filter`,
+/// and `-webkit-mask` — checked 2026-12-19, none of `user-select`,
+/// `appearance`, `filter`, or `mask` is modelled (only
+/// `backdrop-filter` is), so aliasing them would make
+/// `CSS.supports` lie. The old-flexbox `-webkit-box-*` properties
+/// are not name aliases (their values need translating) and the
+/// accepted no-ops (`-webkit-text-size-adjust`,
+/// `-webkit-tap-highlight-color`, `-webkit-font-smoothing`) have
+/// no unprefixed implementation either; both groups are handled
+/// separately in `parse_declarations` / `grammar_checked_value`.
+pub const WEBKIT_PROPERTY_ALIASES: &[(&str, &str)] = &[
+    // Transform family.
+    ("-webkit-transform", "transform"),
+    ("-webkit-transform-origin", "transform-origin"),
+    ("-webkit-transform-style", "transform-style"),
+    ("-webkit-perspective", "perspective"),
+    ("-webkit-perspective-origin", "perspective-origin"),
+    ("-webkit-backface-visibility", "backface-visibility"),
+    // Transition + longhands.
+    ("-webkit-transition", "transition"),
+    ("-webkit-transition-property", "transition-property"),
+    ("-webkit-transition-duration", "transition-duration"),
+    (
+        "-webkit-transition-timing-function",
+        "transition-timing-function",
+    ),
+    ("-webkit-transition-delay", "transition-delay"),
+    // Animation + longhands.
+    ("-webkit-animation", "animation"),
+    ("-webkit-animation-name", "animation-name"),
+    ("-webkit-animation-duration", "animation-duration"),
+    (
+        "-webkit-animation-timing-function",
+        "animation-timing-function",
+    ),
+    ("-webkit-animation-delay", "animation-delay"),
+    (
+        "-webkit-animation-iteration-count",
+        "animation-iteration-count",
+    ),
+    ("-webkit-animation-direction", "animation-direction"),
+    ("-webkit-animation-fill-mode", "animation-fill-mode"),
+    ("-webkit-animation-play-state", "animation-play-state"),
+    // Box / paint properties with typed parsers or cascade arms.
+    ("-webkit-clip-path", "clip-path"),
+    ("-webkit-backdrop-filter", "backdrop-filter"),
+    ("-webkit-box-sizing", "box-sizing"),
+    ("-webkit-border-radius", "border-radius"),
+    (
+        "-webkit-border-top-left-radius",
+        "border-top-left-radius",
+    ),
+    (
+        "-webkit-border-top-right-radius",
+        "border-top-right-radius",
+    ),
+    (
+        "-webkit-border-bottom-right-radius",
+        "border-bottom-right-radius",
+    ),
+    (
+        "-webkit-border-bottom-left-radius",
+        "border-bottom-left-radius",
+    ),
+    ("-webkit-box-shadow", "box-shadow"),
+    ("-webkit-line-clamp", "line-clamp"),
+    // 2012 flexbox longhands (the `-webkit-box-*` 2009 syntax is
+    // translated by value in `parse_declarations`).
+    ("-webkit-flex", "flex"),
+    ("-webkit-flex-direction", "flex-direction"),
+    ("-webkit-flex-wrap", "flex-wrap"),
+    ("-webkit-flex-grow", "flex-grow"),
+    ("-webkit-flex-shrink", "flex-shrink"),
+    ("-webkit-flex-basis", "flex-basis"),
+    ("-webkit-justify-content", "justify-content"),
+    ("-webkit-align-items", "align-items"),
+    ("-webkit-align-content", "align-content"),
+    ("-webkit-align-self", "align-self"),
+    ("-webkit-order", "order"),
+    // Grid longhands.
+    ("-webkit-grid-template-columns", "grid-template-columns"),
+    ("-webkit-grid-template-rows", "grid-template-rows"),
+    ("-webkit-grid-template-areas", "grid-template-areas"),
+    ("-webkit-grid-column", "grid-column"),
+    ("-webkit-grid-row", "grid-row"),
+    ("-webkit-grid-area", "grid-area"),
+    ("-webkit-grid-column-start", "grid-column-start"),
+    ("-webkit-grid-column-end", "grid-column-end"),
+    ("-webkit-grid-row-start", "grid-row-start"),
+    ("-webkit-grid-row-end", "grid-row-end"),
+    ("-webkit-grid-auto-flow", "grid-auto-flow"),
+    ("-webkit-grid-auto-rows", "grid-auto-rows"),
+    ("-webkit-grid-auto-columns", "grid-auto-columns"),
+];
+
+/// The unprefixed name for a `-webkit-` alias in
+/// [`WEBKIT_PROPERTY_ALIASES`], or `property` unchanged. Input is
+/// expected lowercased (declaration parsing lowercases first);
+/// callers with raw text should lowercase before calling.
+pub fn normalize_property_name<'a>(property: &'a str) -> &'a str {
+    WEBKIT_PROPERTY_ALIASES
+        .iter()
+        .find(|(prefixed, _)| *prefixed == property)
+        .map(|(_, unprefixed)| *unprefixed)
+        .unwrap_or(property)
+}
+
+/// Properties accepted as known no-ops (Stage 1B): retained as
+/// declarations under their own name, dropped by the cascade
+/// (which has no arm for them), and reported supported by
+/// `CSS.supports` for grammatically valid values. Each is a
+/// rendering hint Pluto either already satisfies or has no
+/// surface for: text autosizing (no mobile text inflation),
+/// tap highlight (no touch tap flash), font smoothing (the
+/// rasteriser's antialiasing is not switchable per element).
+/// `text-size-adjust` is the standard spelling of the first.
+pub const KNOWN_NOOP_PROPERTIES: &[&str] = &[
+    "-webkit-text-size-adjust",
+    "text-size-adjust",
+    "-webkit-tap-highlight-color",
+    "-webkit-font-smoothing",
+];
+
+/// Old-flexbox (2009) `-webkit-box-*` properties whose values
+/// `parse_declarations` translates to modern flexbox. Listed so
+/// `CSS.supports` and the style Proxy recognise them; they are
+/// not name aliases (see [`WEBKIT_PROPERTY_ALIASES`]).
+pub const WEBKIT_BOX_PROPERTIES: &[&str] = &[
+    "-webkit-box-orient",
+    "-webkit-box-direction",
+    "-webkit-box-pack",
+    "-webkit-box-align",
+    "-webkit-box-flex",
+    "-webkit-box-lines",
+    "-webkit-box-ordinal-group",
+];
+
 /// Properties the parser recognises for `@supports` evaluation and
 /// for the `font` shorthand's keyword checks. This is a judgement
 /// list, not an exhaustive CSS property table.
@@ -2978,6 +3305,9 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "border-radius",
     "border-collapse",
     "border-spacing",
+    "caption-side",
+    "table-layout",
+    "word-break",
     "box-shadow",
     "box-sizing",
     "color",
@@ -3187,6 +3517,78 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "text-transform",
     "word-spacing",
     "word-wrap",
+    // Stage 1B: every `-webkit-` alias of an implemented
+    // property (see `WEBKIT_PROPERTY_ALIASES` — a test keeps
+    // this list and that table in sync), the old-flexbox
+    // `-webkit-box-*` properties, and the accepted no-ops.
+    // Listing the prefixed spellings here is what lets the
+    // style Proxy accept `el.style.webkitTransform` and store
+    // it in the style text, where declaration parsing then
+    // normalises it to the unprefixed name for the cascade.
+    "-webkit-transform",
+    "-webkit-transform-origin",
+    "-webkit-transform-style",
+    "-webkit-perspective",
+    "-webkit-perspective-origin",
+    "-webkit-backface-visibility",
+    "-webkit-transition",
+    "-webkit-transition-property",
+    "-webkit-transition-duration",
+    "-webkit-transition-timing-function",
+    "-webkit-transition-delay",
+    "-webkit-animation",
+    "-webkit-animation-name",
+    "-webkit-animation-duration",
+    "-webkit-animation-timing-function",
+    "-webkit-animation-delay",
+    "-webkit-animation-iteration-count",
+    "-webkit-animation-direction",
+    "-webkit-animation-fill-mode",
+    "-webkit-animation-play-state",
+    "-webkit-clip-path",
+    "-webkit-backdrop-filter",
+    "-webkit-box-sizing",
+    "-webkit-border-radius",
+    "-webkit-border-top-left-radius",
+    "-webkit-border-top-right-radius",
+    "-webkit-border-bottom-right-radius",
+    "-webkit-border-bottom-left-radius",
+    "-webkit-box-shadow",
+    "-webkit-flex",
+    "-webkit-flex-direction",
+    "-webkit-flex-wrap",
+    "-webkit-flex-grow",
+    "-webkit-flex-shrink",
+    "-webkit-flex-basis",
+    "-webkit-justify-content",
+    "-webkit-align-items",
+    "-webkit-align-content",
+    "-webkit-align-self",
+    "-webkit-order",
+    "-webkit-grid-template-columns",
+    "-webkit-grid-template-rows",
+    "-webkit-grid-template-areas",
+    "-webkit-grid-column",
+    "-webkit-grid-row",
+    "-webkit-grid-area",
+    "-webkit-grid-column-start",
+    "-webkit-grid-column-end",
+    "-webkit-grid-row-start",
+    "-webkit-grid-row-end",
+    "-webkit-grid-auto-flow",
+    "-webkit-grid-auto-rows",
+    "-webkit-grid-auto-columns",
+    "-webkit-box-orient",
+    "-webkit-box-direction",
+    "-webkit-box-pack",
+    "-webkit-box-align",
+    "-webkit-box-flex",
+    "-webkit-box-lines",
+    "-webkit-box-ordinal-group",
+    "-webkit-text-size-adjust",
+    "text-size-adjust",
+    "-webkit-tap-highlight-color",
+    "-webkit-font-smoothing",
 ];
 
 /// `CSS.supports(property, value)` — the two-argument form
@@ -3238,7 +3640,11 @@ pub fn grammar_checked_value(prop: &str, value: &str) -> Option<bool> {
     if is_css_wide_keyword(value) {
         return Some(true);
     }
-    let lower = value.to_ascii_lowercase();
+    // Stage 1B: a `-webkit-` alias is judged by the unprefixed
+    // property's grammar (`-webkit-transform: matrix(1, 2)` is
+    // rejected exactly like `transform: matrix(1, 2)`).
+    let prop = normalize_property_name(prop);
+    let lower = value.trim().to_ascii_lowercase();
     match prop {
         "background-blend-mode" => Some(
             !lower.trim().is_empty()
@@ -3305,6 +3711,57 @@ pub fn grammar_checked_value(prop: &str, value: &str) -> Option<bool> {
             lower.as_str(),
             "none" | "left" | "right" | "both" | "inline-start" | "inline-end"
         )),
+        // Stage 1B: old-flexbox `-webkit-box-*` values — the
+        // exact keyword sets `parse_declarations` translates.
+        "-webkit-box-orient" => Some(matches!(
+            lower.as_str(),
+            "horizontal" | "vertical" | "inline-axis" | "block-axis"
+        )),
+        "-webkit-box-direction" => {
+            Some(matches!(lower.as_str(), "normal" | "reverse"))
+        }
+        "-webkit-box-pack" => Some(matches!(
+            lower.as_str(),
+            "start" | "end" | "center" | "justify"
+        )),
+        "-webkit-box-align" => Some(matches!(
+            lower.as_str(),
+            "start" | "end" | "center" | "baseline" | "stretch"
+        )),
+        "-webkit-box-flex" => Some(
+            lower
+                .parse::<f32>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.0),
+        ),
+        "-webkit-box-lines" => {
+            Some(matches!(lower.as_str(), "single" | "multiple"))
+        }
+        "-webkit-box-ordinal-group" => Some(
+            lower
+                .parse::<i64>()
+                .is_ok_and(|n| n >= 1),
+        ),
+        // Stage 1B: accepted no-ops (see
+        // `KNOWN_NOOP_PROPERTIES`) — supported for their real
+        // value grammars, not for arbitrary text.
+        "-webkit-text-size-adjust" | "text-size-adjust" => Some(
+            matches!(lower.as_str(), "auto" | "none")
+                || matches!(parse_value(value), Value::Percentage(v) if v >= 0.0),
+        ),
+        "-webkit-tap-highlight-color" => Some(matches!(
+            parse_value(value),
+            Value::Color(..)
+                | Value::ColorA(..)
+                | Value::ColorVar { .. }
+                | Value::ColorMix { .. }
+                | Value::SystemColor(_)
+                | Value::Var { .. }
+        ) || lower == "transparent"
+            || lower == "currentcolor"),
+        "-webkit-font-smoothing" => Some(matches!(
+            lower.as_str(),
+            "auto" | "none" | "antialiased" | "subpixel-antialiased"
+        )),
         _ => None,
     }
 }
@@ -3321,10 +3778,60 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     // Record 129: grammar-checked properties first (see
     // `grammar_checked_value`) — the generic gate below would
     // accept any single keyword and reject the blend-mode list.
+    // Stage 1B: `grammar_checked_value` normalises `-webkit-`
+    // aliases, so an alias is judged by the real grammar.
     if let Some(valid) = grammar_checked_value(&prop, value) {
         return valid;
     }
-    !matches!(parse_value(value), Value::Raw(_))
+    // Stage 1B: properties whose values only their dedicated
+    // declaration parser can judge — `parse_value` leaves the
+    // multi-token forms `Raw`, which used to make
+    // `CSS.supports("animation", "spin 1s")` (and its
+    // `-webkit-` alias) answer false for an implemented
+    // shorthand. A `var()` value cannot be judged statically
+    // and is accepted, as the generic gate accepted it before.
+    let normalized = normalize_property_name(&prop);
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("var(") {
+        return true;
+    }
+    match normalized {
+        "display" => {
+            // The `-webkit-` display values declaration parsing
+            // translates to flex/inline-flex (Stage 1B); other
+            // values keep the generic keyword gate.
+            matches!(
+                lower.as_str(),
+                "-webkit-box" | "-webkit-inline-box" | "-webkit-flex"
+                    | "-webkit-inline-flex"
+            ) || !matches!(parse_value(value), Value::Raw(_))
+        }
+        "transition" => parse_transition_shorthand(value).is_some_and(|list| {
+            list.iter().all(|t| {
+                t.property == "all"
+                    || t.property == "none"
+                    || t.property.starts_with("--")
+                    || KNOWN_PROPERTIES.contains(&t.property.as_str())
+            })
+        }),
+        "animation" => parse_animation_shorthand(value).is_some_and(|list| {
+            list.iter().all(|a| {
+                !a.name.is_empty()
+                    && a.name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            })
+        }),
+        "backdrop-filter" => parse_backdrop_filter(value).is_some(),
+        "clip-path" => parse_clip_path(value).is_some(),
+        "box-shadow" => parse_box_shadow(value).is_some(),
+        // `calc()` radii stay supported via the generic gate.
+        "border-radius" => {
+            parse_border_radius(value).is_some()
+                || !matches!(parse_value(value), Value::Raw(_))
+        }
+        _ => !matches!(parse_value(value), Value::Raw(_)),
+    }
 }
 
 /// `CSS.supports(condition)` — the one-argument form (record 126).
@@ -3431,6 +3938,176 @@ pub struct FontFace {
     pub display: Option<String>,
     pub weight: Option<String>,
     pub style: Option<String>,
+}
+
+/// One entry of a `@font-face` `src` list (Stage 3 text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontFaceSource {
+    /// `local("Family Name")` — an installed family, no fetch.
+    Local(String),
+    /// `url(...)` with its `format(...)` hint when declared.
+    Url { url: String, format: Option<String> },
+}
+
+impl FontFaceSource {
+    /// Fetch preference: formats Pluto can actually decode first
+    /// (plain SFNT, then WOFF1), WOFF2 last — it is fetched only
+    /// when nothing decodable is offered, and then reported as
+    /// unsupported rather than silently mangled. `local(...)` is
+    /// preferred over every fetch when listed, per CSS Fonts
+    /// source order semantics for installed faces. Lower is better;
+    /// ties keep author order (the caller stable-sorts).
+    pub fn preference(&self) -> u8 {
+        match self {
+            FontFaceSource::Local(_) => 0,
+            FontFaceSource::Url { url, format } => {
+                let hint = format
+                    .as_deref()
+                    .map(|f| f.to_ascii_lowercase())
+                    .unwrap_or_else(|| {
+                        let lower = url.to_ascii_lowercase();
+                        let path = lower.split(['?', '#']).next().unwrap_or("");
+                        path.rsplit('.').next().unwrap_or("").to_string()
+                    });
+                match hint.as_str() {
+                    "truetype" | "opentype" | "ttf" | "otf" | "ttc" | "collection" => 1,
+                    "woff" => 2,
+                    "woff2" => 4,
+                    _ => 3,
+                }
+            }
+        }
+    }
+}
+
+impl FontFace {
+    /// The `src` descriptor parsed into sources, in author order.
+    pub fn sources(&self) -> Vec<FontFaceSource> {
+        let Some(src) = self.src.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in split_top_level(src, ',') {
+            let entry = entry.trim();
+            let lower = entry.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("local(") {
+                let inner = &entry[entry.len() - rest.len()..];
+                let name = inner
+                    .trim_end_matches(')')
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    out.push(FontFaceSource::Local(name));
+                }
+                continue;
+            }
+            // url(...) [format(...)] [tech(...)]
+            let Some(url_start) = lower.find("url(") else {
+                continue;
+            };
+            let after = &entry[url_start + 4..];
+            let Some(end) = after.find(')') else {
+                continue;
+            };
+            let url = after[..end]
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                continue;
+            }
+            let tail = after[end + 1..].to_ascii_lowercase();
+            let format = tail.find("format(").and_then(|pos| {
+                let rest = &after[end + 1 + pos + 7..];
+                let close = rest.find(')')?;
+                Some(
+                    rest[..close]
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .trim()
+                        .to_string(),
+                )
+            });
+            out.push(FontFaceSource::Url { url, format });
+        }
+        out
+    }
+
+    /// The source Pluto should use: best decodable format, author
+    /// order breaking ties (see [`FontFaceSource::preference`]).
+    pub fn best_source(&self) -> Option<FontFaceSource> {
+        let mut sources = self.sources();
+        sources.sort_by_key(|s| s.preference());
+        sources.into_iter().next()
+    }
+
+    /// `font-weight` descriptor as a range: `400`, `bold`, or the
+    /// variable-font form `100 900`. Defaults to `(400, 400)`.
+    pub fn weight_range(&self) -> (u16, u16) {
+        let parse = |tok: &str| -> Option<u16> {
+            match tok {
+                "normal" => Some(400),
+                "bold" => Some(700),
+                _ => tok.parse::<f32>().ok().map(|n| n.clamp(1.0, 1000.0) as u16),
+            }
+        };
+        let Some(raw) = self.weight.as_deref() else {
+            return (400, 400);
+        };
+        let nums: Vec<u16> = raw.split_whitespace().filter_map(parse).collect();
+        match nums.as_slice() {
+            [a] => (*a, *a),
+            [a, b, ..] => ((*a).min(*b), (*a).max(*b)),
+            [] => (400, 400),
+        }
+    }
+
+    /// `font-style` descriptor keyword (`normal` default; an
+    /// `oblique <angle>` descriptor reports `oblique`).
+    pub fn style_keyword(&self) -> &'static str {
+        match self.style.as_deref().map(str::trim) {
+            Some(s) if s.starts_with("italic") => "italic",
+            Some(s) if s.starts_with("oblique") => "oblique",
+            _ => "normal",
+        }
+    }
+
+    /// `unicode-range` descriptor as inclusive codepoint ranges
+    /// (`U+0025-00FF`, `U+4??` wildcards, single codepoints).
+    /// Empty when the descriptor is absent (full range).
+    pub fn unicode_ranges(&self) -> Vec<(u32, u32)> {
+        let Some(raw) = self.unicode_range.as_deref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in raw.split(',') {
+            let entry = entry.trim();
+            let Some(hex) = entry
+                .strip_prefix("U+")
+                .or_else(|| entry.strip_prefix("u+"))
+            else {
+                continue;
+            };
+            if let Some((lo, hi)) = hex.split_once('-') {
+                if let (Ok(lo), Ok(hi)) = (
+                    u32::from_str_radix(lo.trim(), 16),
+                    u32::from_str_radix(hi.trim(), 16),
+                ) {
+                    out.push((lo.min(hi), lo.max(hi)));
+                }
+            } else if hex.contains('?') {
+                let lo = u32::from_str_radix(&hex.replace('?', "0"), 16).unwrap_or(0);
+                let hi = u32::from_str_radix(&hex.replace('?', "F"), 16).unwrap_or(0);
+                out.push((lo, hi));
+            } else if let Ok(cp) = u32::from_str_radix(hex.trim(), 16) {
+                out.push((cp, cp));
+            }
+        }
+        out
+    }
 }
 
 /// One `@keyframes` rule: name plus its parsed steps (M6 Rec 10:
@@ -4370,17 +5047,20 @@ a:visited { color: #551A8B; }
 b, strong { font-weight: bold; }
 i, em { font-style: italic; }
 small { font-size: 0.83em; }
+code, kbd, samp, tt { font-family: monospace; }
+sub { font-size: 0.83em; vertical-align: sub; }
+sup { font-size: 0.83em; vertical-align: super; }
 blockquote { display: block; margin: 1em 40px; }
 figure { display: block; margin: 1em 40px; }
-pre { display: block; margin: 1em 0; white-space: pre; }
+pre { display: block; margin: 1em 0; white-space: pre; font-family: monospace; }
 hr { display: block; margin: 0.5em auto; border: 1px inset; }
 fieldset { display: block; margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 1px solid; }
-table { display: table; border-collapse: separate; border-spacing: 2px; }
+table { display: table; border-collapse: separate; }
 thead { display: table-header-group; }
 tbody { display: table-row-group; }
 tfoot { display: table-footer-group; }
 tr { display: table-row; }
-td, th { display: table-cell; padding: 1px; }
+td, th { display: table-cell; padding: 1px; vertical-align: middle; }
 th { font-weight: bold; text-align: center; }
 caption { display: table-caption; text-align: center; }
 col { display: table-column; }
@@ -4419,6 +5099,8 @@ svg, canvas { display: inline-block; }
    re-open the fallback-text leak. `<audio>` takes no space
    (no controls UI in M8), but it is still an atomic leaf. */
 video, audio { display: inline-block; }
+/* Stage 4: iframe replaced-element default box. Width/height attributes are presentational hints (author-level, specificity 0, in pluto-layout) so they beat this UA size per axis; author CSS beats both. Layout treats iframe as an atomic replaced leaf (fallback children never lay out). */
+iframe { display: inline-block; width: 300px; height: 150px; }
 /* The `<center>` element is a block that centers its inline
    content (HTML spec): without this rule it falls back to
    `display: inline`, so google.com's submit buttons — wrapped in
@@ -5373,34 +6055,55 @@ fn parse_complex_selector(text: &str) -> Option<Selector> {
         sel.compounds.push(p.parse_compound()?);
         sel.combinators.push(comb);
     }
-    // A pseudo-element may only appear on the last compound, as its
-    // final part; move it onto the selector.
+    // A pseudo-element may only appear on the last compound; move
+    // it onto the selector. Stage 1B exceptions, all for the
+    // valid-but-unmatched `-webkit-` pseudos (see
+    // `PseudoElement::is_webkit_special`): they may sit in a
+    // non-final compound (`:-webkit-autofill + label` — the part
+    // stays in the compound, where layout's matcher reads a
+    // pseudo-element part as never matching), they may be
+    // followed by pseudo-classes in the last compound
+    // (`::-webkit-scrollbar-thumb:hover`), and a second
+    // pseudo-element may follow them
+    // (`input:-webkit-autofill::first-line` — the final one is
+    // the selector's, the special one stays as a part).
     for compound in sel.compounds.iter().take(sel.compounds.len().saturating_sub(1)) {
-        if compound
-            .parts
-            .iter()
-            .any(|part| matches!(part, SimpleSelector::PseudoElement(_)))
-        {
+        if compound.parts.iter().any(|part| {
+            matches!(part, SimpleSelector::PseudoElement(pe) if !pe.is_webkit_special())
+        }) {
             return None;
         }
     }
-    let pseudo = sel
-        .compounds
-        .last()
-        .and_then(|last| last.parts.last())
-        .and_then(|part| match part {
+    let pseudo = sel.compounds.last().and_then(|last| {
+        last.parts.iter().rev().find_map(|part| match part {
             SimpleSelector::PseudoElement(pe) => Some(*pe),
             _ => None,
-        });
+        })
+    });
     if let Some(pe) = pseudo {
         let last = sel.compounds.last_mut().unwrap();
-        last.parts.pop();
+        // Remove only the final pseudo-element part (the one
+        // just found); any `-webkit-` special before it stays.
+        if let Some(pos) = last
+            .parts
+            .iter()
+            .rposition(|part| matches!(part, SimpleSelector::PseudoElement(_)))
+        {
+            last.parts.remove(pos);
+        }
         sel.pseudo_element = Some(pe);
         if last.parts.is_empty() {
-            // `::before` alone is not a selector; keep the
-            // compound only if something else matched. A bare
-            // pseudo-element has no originating element here.
-            return None;
+            if pe.is_webkit_special() || pe == PseudoElement::Placeholder {
+                // Bare `::-webkit-scrollbar` / `::placeholder`
+                // is the common spelling and means the universal
+                // selector's pseudo-element.
+                last.parts.push(SimpleSelector::Universal);
+            } else {
+                // `::before` alone is not a selector; keep the
+                // compound only if something else matched. A bare
+                // pseudo-element has no originating element here.
+                return None;
+            }
         }
     }
     sel.has_unimplemented = sel.compounds.iter().any(|c| {
@@ -5436,7 +6139,14 @@ impl<'a> SelectorParser<'a> {
 
     fn parse_compound(&mut self) -> Option<CompoundSelector> {
         let mut parts = Vec::new();
-        let mut saw_pseudo_element = false;
+        // The most recent pseudo-element in this compound, if
+        // any. Stage 1B: after a `-webkit-` special
+        // (`PseudoElement::is_webkit_special`) a pseudo-class or
+        // a further pseudo-element may still follow
+        // (`::-webkit-scrollbar-thumb:hover`,
+        // `input:-webkit-autofill::first-line`); after a
+        // standard pseudo-element nothing may.
+        let mut saw_pseudo_element: Option<PseudoElement> = None;
         loop {
             match self.peek() {
                 None => break,
@@ -5444,14 +6154,14 @@ impl<'a> SelectorParser<'a> {
                     break
                 }
                 Some('*') => {
-                    if saw_pseudo_element {
+                    if saw_pseudo_element.is_some() {
                         return None;
                     }
                     self.i += 1;
                     parts.push(SimpleSelector::Universal);
                 }
                 Some('#') | Some('.') => {
-                    if saw_pseudo_element {
+                    if saw_pseudo_element.is_some() {
                         return None;
                     }
                     let kind = self.peek().unwrap();
@@ -5464,28 +6174,32 @@ impl<'a> SelectorParser<'a> {
                     });
                 }
                 Some('[') => {
-                    if saw_pseudo_element {
+                    if saw_pseudo_element.is_some() {
                         return None;
                     }
                     parts.push(self.parse_attribute()?);
                 }
                 Some(':') => match self.parse_pseudo()? {
                     PseudoOut::Element(pe) => {
-                        if saw_pseudo_element {
+                        if let Some(prev) = saw_pseudo_element
+                            && !prev.is_webkit_special()
+                        {
                             return None;
                         }
-                        saw_pseudo_element = true;
+                        saw_pseudo_element = Some(pe);
                         parts.push(SimpleSelector::PseudoElement(pe));
                     }
                     PseudoOut::Class(pc) => {
-                        if saw_pseudo_element {
+                        if let Some(prev) = saw_pseudo_element
+                            && !prev.is_webkit_special()
+                        {
                             return None;
                         }
                         parts.push(SimpleSelector::PseudoClass(pc));
                     }
                 },
                 Some(c) if is_ident_start(c) => {
-                    if saw_pseudo_element {
+                    if saw_pseudo_element.is_some() {
                         return None;
                     }
                     let name = self.parse_name()?;
@@ -5682,6 +6396,30 @@ impl<'a> SelectorParser<'a> {
                 "first-letter" => Some(PseudoOut::Element(PseudoElement::FirstLetter)),
                 "marker" => Some(PseudoOut::Element(PseudoElement::Marker)),
                 "selection" => Some(PseudoOut::Element(PseudoElement::Selection)),
+                // Stage 1B: valid-but-unmatched (see the
+                // `PseudoElement` docs) — recognised so selector
+                // lists mentioning them survive.
+                "placeholder" | "-webkit-input-placeholder" => {
+                    Some(PseudoOut::Element(PseudoElement::Placeholder))
+                }
+                "-webkit-scrollbar" => {
+                    Some(PseudoOut::Element(PseudoElement::WebkitScrollbar))
+                }
+                "-webkit-scrollbar-thumb" => {
+                    Some(PseudoOut::Element(PseudoElement::WebkitScrollbarThumb))
+                }
+                "-webkit-scrollbar-track" => {
+                    Some(PseudoOut::Element(PseudoElement::WebkitScrollbarTrack))
+                }
+                "-webkit-scrollbar-button" => {
+                    Some(PseudoOut::Element(PseudoElement::WebkitScrollbarButton))
+                }
+                "-webkit-scrollbar-corner" => {
+                    Some(PseudoOut::Element(PseudoElement::WebkitScrollbarCorner))
+                }
+                "-webkit-autofill" => {
+                    Some(PseudoOut::Element(PseudoElement::WebkitAutofill))
+                }
                 // `::slotted(<compound>)`: functional, argument
                 // required; stored as a pseudo-class part (see
                 // `PseudoClass::Slotted`).
@@ -5703,6 +6441,15 @@ impl<'a> SelectorParser<'a> {
             "after" => return Some(PseudoOut::Element(PseudoElement::After)),
             "first-line" => return Some(PseudoOut::Element(PseudoElement::FirstLine)),
             "first-letter" => return Some(PseudoOut::Element(PseudoElement::FirstLetter)),
+            // Stage 1B: `:-webkit-autofill` is the canonical
+            // single-colon spelling; the placeholder alias is
+            // also seen single-colon in the wild.
+            "-webkit-autofill" => {
+                return Some(PseudoOut::Element(PseudoElement::WebkitAutofill));
+            }
+            "-webkit-input-placeholder" => {
+                return Some(PseudoOut::Element(PseudoElement::Placeholder));
+            }
             _ => {}
         }
         let pc = match name.as_str() {
@@ -5828,7 +6575,162 @@ fn decl(property: String, value: Value, important: bool) -> Declaration {
     }
 }
 
+/// Stage 1B: translate one old-flexbox (2009) `-webkit-box-*`
+/// declaration to its modern flexbox equivalent, pushing the
+/// translated declaration onto `rule`. Returns `true` when the
+/// declaration was handled (including deliberately emitting
+/// nothing, for a leading `-webkit-box-direction: normal`);
+/// `false` for an invalid or `var()` value, which the caller
+/// retains under its prefixed name for the cascade to drop.
+///
+/// `box_vertical` / `box_reverse` / `box_direction_emitted` carry
+/// the `-webkit-box-orient` + `-webkit-box-direction` pair across
+/// one declaration block: each of the pair re-emits
+/// `flex-direction` for the axis/reverse known so far, so the
+/// later declaration wins in source order exactly as written,
+/// and a standard `flex-direction` written after them (the usual
+/// fallback-stack order) still overrides both.
+fn translate_webkit_box(
+    prop: &str,
+    raw: &str,
+    important: bool,
+    rule: &mut Rule,
+    box_vertical: &mut Option<bool>,
+    box_reverse: &mut bool,
+    box_direction_emitted: &mut bool,
+) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    // A CSS-wide keyword translates to the same keyword on the
+    // modern property, which the cascade already handles.
+    if is_css_wide_keyword(&lower) {
+        let target = match prop {
+            "-webkit-box-orient" | "-webkit-box-direction" => "flex-direction",
+            "-webkit-box-pack" => "justify-content",
+            "-webkit-box-align" => "align-items",
+            "-webkit-box-flex" => "flex-grow",
+            "-webkit-box-lines" => "flex-wrap",
+            "-webkit-box-ordinal-group" => "order",
+            _ => return false,
+        };
+        rule.declarations
+            .push(decl(target.to_string(), Value::Keyword(lower), important));
+        return true;
+    }
+    let keyword = |rule: &mut Rule, target: &str, value: &str| {
+        rule.declarations.push(decl(
+            target.to_string(),
+            Value::Keyword(value.to_string()),
+            important,
+        ));
+    };
+    match prop {
+        "-webkit-box-orient" => {
+            let vertical = match lower.as_str() {
+                "horizontal" | "inline-axis" => false,
+                "vertical" | "block-axis" => true,
+                _ => return false,
+            };
+            *box_vertical = Some(vertical);
+            *box_direction_emitted = true;
+            let value = match (vertical, *box_reverse) {
+                (false, false) => "row",
+                (false, true) => "row-reverse",
+                (true, false) => "column",
+                (true, true) => "column-reverse",
+            };
+            keyword(rule, "flex-direction", value);
+            true
+        }
+        "-webkit-box-direction" => {
+            let reverse = match lower.as_str() {
+                "normal" => false,
+                "reverse" => true,
+                _ => return false,
+            };
+            *box_reverse = reverse;
+            // A leading `normal` is the default axis direction;
+            // emitting `row` for it would clobber an earlier
+            // standard `flex-direction`. Emit only when reversing
+            // or when an earlier orient/direction already did.
+            if reverse || *box_direction_emitted {
+                *box_direction_emitted = true;
+                let value = match (box_vertical.unwrap_or(false), reverse) {
+                    (false, false) => "row",
+                    (false, true) => "row-reverse",
+                    (true, false) => "column",
+                    (true, true) => "column-reverse",
+                };
+                keyword(rule, "flex-direction", value);
+            }
+            true
+        }
+        "-webkit-box-pack" => {
+            let value = match lower.as_str() {
+                "start" => "flex-start",
+                "end" => "flex-end",
+                "center" => "center",
+                "justify" => "space-between",
+                _ => return false,
+            };
+            keyword(rule, "justify-content", value);
+            true
+        }
+        "-webkit-box-align" => {
+            let value = match lower.as_str() {
+                "start" => "flex-start",
+                "end" => "flex-end",
+                "center" => "center",
+                "baseline" => "baseline",
+                "stretch" => "stretch",
+                _ => return false,
+            };
+            keyword(rule, "align-items", value);
+            true
+        }
+        "-webkit-box-flex" => {
+            // The 2009 flex factor distributes extra space over a
+            // content-sized base — `flex-grow` (basis left auto),
+            // not the `flex` shorthand (which zeroes the basis).
+            match lower.parse::<f32>() {
+                Ok(n) if n.is_finite() && n >= 0.0 => {
+                    rule.declarations
+                        .push(decl("flex-grow".to_string(), parse_value(raw), important));
+                    true
+                }
+                _ => false,
+            }
+        }
+        "-webkit-box-lines" => {
+            let value = match lower.as_str() {
+                "single" => "nowrap",
+                "multiple" => "wrap",
+                _ => return false,
+            };
+            keyword(rule, "flex-wrap", value);
+            true
+        }
+        "-webkit-box-ordinal-group" => match lower.parse::<i64>() {
+            // Ordinal groups are 1-based; `order` is 0-based.
+            Ok(n) if n >= 1 => {
+                rule.declarations.push(decl(
+                    "order".to_string(),
+                    parse_value(&(n - 1).to_string()),
+                    important,
+                ));
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
+    // Stage 1B old-flexbox state, per declaration block (see
+    // `translate_webkit_box`).
+    let mut box_vertical: Option<bool> = None;
+    let mut box_reverse = false;
+    let mut box_direction_emitted = false;
     for chunk in split_top_level(block, ';') {
         let chunk = chunk.trim();
         if chunk.is_empty() {
@@ -5861,6 +6763,57 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
             raw = stripped;
             important = true;
         }
+        // Stage 1B: `-webkit-` normalisation, before any
+        // property-specific parsing, so stylesheet rules,
+        // keyframe steps, and inline styles (parsed through a
+        // synthetic rule) all reach the cascade unprefixed.
+        // Old-flexbox `-webkit-box-*` values translate by value;
+        // an untranslatable one is retained under its prefixed
+        // name below and dropped by the cascade, as unknown
+        // declarations always have been.
+        let mut prop = prop;
+        let mut raw_owned: Option<String> = None;
+        if WEBKIT_BOX_PROPERTIES.contains(&prop.as_str())
+            && translate_webkit_box(
+                &prop,
+                raw,
+                important,
+                rule,
+                &mut box_vertical,
+                &mut box_reverse,
+                &mut box_direction_emitted,
+            )
+        {
+            continue;
+        }
+        prop = normalize_property_name(&prop).to_string();
+        if prop == "display" {
+            // `display: -webkit-box` and friends (the 2009/2012
+            // flexbox display values) are flex containers.
+            raw_owned = match raw.trim().to_ascii_lowercase().as_str() {
+                "-webkit-box" | "-webkit-flex" => Some("flex".to_string()),
+                "-webkit-inline-box" | "-webkit-inline-flex" => {
+                    Some("inline-flex".to_string())
+                }
+                _ => None,
+            };
+        } else if prop == "transition-property" || prop == "will-change" {
+            // Property names inside the value normalise too:
+            // `transition-property: -webkit-transform` must name
+            // the property the cascade actually animates.
+            let names: Vec<String> = split_top_level(raw, ',')
+                .iter()
+                .map(|name| {
+                    let name = name.trim().to_ascii_lowercase();
+                    normalize_property_name(&name).to_string()
+                })
+                .collect();
+            let joined = names.join(", ");
+            if joined != raw.trim() {
+                raw_owned = Some(joined);
+            }
+        }
+        let raw: &str = raw_owned.as_deref().unwrap_or(raw);
         match prop.as_str() {
             "margin" | "padding" => match expand_shorthand(&prop, raw, important) {
                 Some(decls) => rule.declarations.extend(decls),
@@ -7055,11 +8008,11 @@ fn parse_border(raw: &str) -> Option<Value> {
     if width.is_none() && style.is_none() && !seen_color {
         return None;
     }
-    Some(Value::Border(Border {
-        widths: [width.unwrap_or(CssLength::Px(3.0)); 4],
-        style: style.unwrap_or(BorderStyle::None),
+    Some(Value::Border(Border::uniform(
+        width.unwrap_or(CssLength::Px(3.0)),
+        style.unwrap_or(BorderStyle::None),
         color,
-    }))
+    )))
 }
 
 /// Expand a 1-4 token list the `border-radius` way
@@ -7084,32 +8037,22 @@ fn parse_border_width(raw: &str) -> Option<Value> {
     Some(Value::BorderWidths(expand_four(vals)?))
 }
 
-/// Parse `border-style: <1-4 styles>`. V1 keeps one uniform
-/// style: a list whose values differ is dropped (`None`).
+/// Parse `border-style: <1-4 styles>`, expanded per side.
 fn parse_border_style(raw: &str) -> Option<Value> {
     let mut vals = Vec::new();
     for tok in split_top_level_ws(raw) {
         vals.push(parse_border_style_keyword(tok)?);
     }
-    let expanded = expand_four(vals)?;
-    if !expanded.iter().all(|s| *s == expanded[0]) {
-        return None;
-    }
-    Some(Value::BorderStyle(expanded[0]))
+    Some(Value::BorderStyle(expand_four(vals)?))
 }
 
-/// Parse `border-color: <1-4 colors>`. V1 keeps one uniform
-/// color: a list whose values differ is dropped (`None`).
+/// Parse `border-color: <1-4 colors>`, expanded per side.
 fn parse_border_color(raw: &str) -> Option<Value> {
     let mut vals = Vec::new();
     for tok in split_top_level_ws(raw) {
         vals.push(parse_border_color_token(tok)?);
     }
-    let expanded = expand_four(vals)?;
-    if !expanded.iter().all(|c| *c == expanded[0]) {
-        return None;
-    }
-    Some(Value::BorderColor(expanded[0]))
+    Some(Value::BorderColor(expand_four(vals)?))
 }
 
 /// Parse `border-top|right|bottom|left: <width> <style> <color>`.
@@ -8186,7 +9129,11 @@ fn parse_transition_shorthand(raw: &str) -> Option<Vec<Transition>> {
                     if let Some(e) = Easing::parse(tok) {
                         t.timing = e;
                     } else if !seen_property {
-                        t.property = tok.to_ascii_lowercase();
+                        // Stage 1B: `-webkit-transition:
+                        // -webkit-transform .3s` animates
+                        // `transform`.
+                        let name = tok.to_ascii_lowercase();
+                        t.property = normalize_property_name(&name).to_string();
                         seen_property = true;
                     }
                 }
@@ -9424,8 +10371,8 @@ impl fmt::Display for Value {
                 } else {
                     write!(f, "{} {} {} {}", w[0], w[1], w[2], w[3])?;
                 }
-                write!(f, " {}", b.style)?;
-                if let Some((r, g, b2, a)) = b.color {
+                write!(f, " {}", b.styles[0])?;
+                if let Some((r, g, b2, a)) = b.colors[0] {
                     if a >= 1.0 {
                         write!(f, " rgb({r}, {g}, {b2})")?;
                     } else {
@@ -9445,17 +10392,56 @@ impl fmt::Display for Value {
                     write!(f, "{} {} {} {}", w[0], w[1], w[2], w[3])
                 }
             }
-            Value::BorderStyle(s) => write!(f, "{s}"),
-            Value::BorderColor(c) => match c {
-                Some((r, g, b, a)) => {
-                    if *a >= 1.0 {
-                        write!(f, "rgb({r}, {g}, {b})")
-                    } else {
-                        write!(f, "rgba({r}, {g}, {b}, {a})")
-                    }
+            Value::BorderStyle(styles) => {
+                // Collapse like border-width (1/2/3/4 values).
+                if styles.iter().all(|x| *x == styles[0]) {
+                    write!(f, "{}", styles[0])
+                } else if styles[0] == styles[2] && styles[1] == styles[3] {
+                    write!(f, "{} {}", styles[0], styles[1])
+                } else if styles[1] == styles[3] {
+                    write!(f, "{} {} {}", styles[0], styles[1], styles[2])
+                } else {
+                    write!(
+                        f,
+                        "{} {} {} {}",
+                        styles[0], styles[1], styles[2], styles[3]
+                    )
                 }
-                None => write!(f, "currentcolor"),
-            },
+            }
+            Value::BorderColor(colors) => {
+                let one = |c: &Option<(u8, u8, u8, f32)>| match c {
+                    Some((r, g, b, a)) => {
+                        if *a >= 1.0 {
+                            format!("rgb({r}, {g}, {b})")
+                        } else {
+                            format!("rgba({r}, {g}, {b}, {a})")
+                        }
+                    }
+                    None => "currentcolor".to_string(),
+                };
+                if colors.iter().all(|x| *x == colors[0]) {
+                    write!(f, "{}", one(&colors[0]))
+                } else if colors[0] == colors[2] && colors[1] == colors[3] {
+                    write!(f, "{} {}", one(&colors[0]), one(&colors[1]))
+                } else if colors[1] == colors[3] {
+                    write!(
+                        f,
+                        "{} {} {}",
+                        one(&colors[0]),
+                        one(&colors[1]),
+                        one(&colors[2])
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{} {} {} {}",
+                        one(&colors[0]),
+                        one(&colors[1]),
+                        one(&colors[2]),
+                        one(&colors[3])
+                    )
+                }
+            }
             Value::BorderSide {
                 side,
                 width,
@@ -11055,6 +12041,31 @@ mod tests {
         assert_eq!(combo.eval(800.0, 800.0, Theme::Dark), Some(false));
     }
 
+    #[test]
+    fn resolution_media_eval_uses_dpr() {
+        let ev = |q: &str, dpr: f32| {
+            MediaCondition::parse(q).eval_with_dpr(800.0, 600.0, Theme::Light, dpr)
+        };
+        assert_eq!(ev("(min-resolution: 2dppx)", 2.0), Some(true));
+        assert_eq!(ev("(min-resolution: 2dppx)", 1.5), Some(false));
+        assert_eq!(ev("(max-resolution: 192dpi)", 2.0), Some(true));
+        assert_eq!(ev("(resolution: 1.5x)", 1.5), Some(true));
+        assert_eq!(ev("(-webkit-min-device-pixel-ratio: 2)", 2.5), Some(true));
+        assert_eq!(ev("(-webkit-max-device-pixel-ratio: 1)", 2.0), Some(false));
+        // Range syntax, strict and inclusive.
+        assert_eq!(ev("(resolution >= 2dppx)", 2.0), Some(true));
+        assert_eq!(ev("(resolution > 2dppx)", 2.0), Some(false));
+        assert_eq!(ev("(width >= 700px)", 1.0), Some(true));
+        // Plain eval is DPR 1; a bogus DPR also reads as 1.
+        assert_eq!(
+            MediaCondition::parse("(min-resolution: 2dppx)")
+                .eval(800.0, 600.0, Theme::Light),
+            Some(false)
+        );
+        assert_eq!(ev("(resolution: 1dppx)", 0.0), Some(true));
+        assert_eq!(ev("(min-resolution: bogus)", 2.0), None);
+    }
+
     // ---- R7: UA stylesheet ----
 
     #[test]
@@ -11333,20 +12344,20 @@ mod tests {
         assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
         assert_eq!(
             decl(&sheet.rules[0], "border"),
-            Some(&Value::Border(Border {
-                widths: [CssLength::Px(1.0); 4],
-                style: BorderStyle::Solid,
-                color: Some((26, 115, 232, 1.0)),
-            }))
+            Some(&Value::Border(Border::uniform(
+                CssLength::Px(1.0),
+                BorderStyle::Solid,
+                Some((26, 115, 232, 1.0)),
+            )))
         );
         // No color in the shorthand: current color.
         assert_eq!(
             decl(&sheet.rules[1], "border"),
-            Some(&Value::Border(Border {
-                widths: [CssLength::Px(1.0); 4],
-                style: BorderStyle::Solid,
-                color: None,
-            }))
+            Some(&Value::Border(Border::uniform(
+                CssLength::Px(1.0),
+                BorderStyle::Solid,
+                None,
+            )))
         );
         assert_eq!(
             decl(&sheet.rules[2], "border-width"),
@@ -11359,11 +12370,11 @@ mod tests {
         );
         assert_eq!(
             decl(&sheet.rules[3], "border-style"),
-            Some(&Value::BorderStyle(BorderStyle::Dashed))
+            Some(&Value::BorderStyle([BorderStyle::Dashed; 4]))
         );
         assert_eq!(
             decl(&sheet.rules[4], "border-color"),
-            Some(&Value::BorderColor(Some((255, 0, 0, 1.0))))
+            Some(&Value::BorderColor([Some((255, 0, 0, 1.0)); 4]))
         );
         assert_eq!(
             decl(&sheet.rules[5], "border-top"),
@@ -11376,7 +12387,8 @@ mod tests {
         );
         // Keywords thin/medium/thick; a percentage width is
         // invalid and falls back to Raw; differing per-side
-        // styles/colors are dropped (v1 uniform-only).
+        // styles/colors expand per side (2 values: vertical /
+        // horizontal).
         let more = Stylesheet::parse(
             "a { border-width: thin medium thick; } \
              b { border-width: 5%; } \
@@ -11394,8 +12406,24 @@ mod tests {
             ]))
         );
         assert!(matches!(decl(&more.rules[1], "border-width"), Some(Value::Raw(_))));
-        assert!(matches!(decl(&more.rules[2], "border-style"), Some(Value::Raw(_))));
-        assert!(matches!(decl(&more.rules[3], "border-color"), Some(Value::Raw(_))));
+        assert_eq!(
+            decl(&more.rules[2], "border-style"),
+            Some(&Value::BorderStyle([
+                BorderStyle::Solid,
+                BorderStyle::Dashed,
+                BorderStyle::Solid,
+                BorderStyle::Dashed,
+            ]))
+        );
+        assert_eq!(
+            decl(&more.rules[3], "border-color"),
+            Some(&Value::BorderColor([
+                Some((255, 0, 0, 1.0)),
+                Some((0, 0, 255, 1.0)),
+                Some((255, 0, 0, 1.0)),
+                Some((0, 0, 255, 1.0)),
+            ]))
+        );
     }
 
     #[test]
@@ -12957,5 +13985,432 @@ mod tests {
                 "falls back to Raw: {source}"
             );
         }
+    }
+
+    #[test]
+    fn stage1b_webkit_aliases_normalize_to_unprefixed() {
+        let sheet = Stylesheet::parse(
+            ".a { -webkit-transform: rotate(45deg); \
+                  -webkit-transition: -webkit-transform .3s ease; \
+                  -webkit-animation: spin 1s linear infinite; \
+                  -webkit-clip-path: circle(50%); \
+                  -webkit-backdrop-filter: blur(5px); \
+                  -webkit-box-sizing: border-box; \
+                  -webkit-border-radius: 4px; \
+                  -webkit-border-top-left-radius: 2px; \
+                  -webkit-box-shadow: 0 2px 4px black; \
+                  -webkit-flex-direction: column; \
+                  -webkit-justify-content: center; \
+                  -webkit-grid-template-columns: 1fr 2fr; \
+                  -webkit-line-clamp: 3; }",
+        );
+        assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
+        let rule = &sheet.rules[0];
+        // Nothing reaches the cascade still prefixed.
+        assert!(
+            rule.declarations
+                .iter()
+                .all(|d| !d.property.starts_with("-webkit-")),
+            "declarations: {:?}",
+            rule.declarations
+        );
+        assert!(matches!(decl(rule, "transform"), Some(Value::Transform(_))));
+        match decl(rule, "transition") {
+            Some(Value::Transitions(list)) => {
+                assert_eq!(list.len(), 1);
+                // The property named inside the shorthand is
+                // normalised too.
+                assert_eq!(list[0].property, "transform");
+            }
+            other => panic!("transition: {other:?}"),
+        }
+        assert!(matches!(decl(rule, "animation"), Some(Value::Animations(_))));
+        assert!(matches!(decl(rule, "clip-path"), Some(Value::ClipPath(_))));
+        assert!(matches!(
+            decl(rule, "backdrop-filter"),
+            Some(Value::BackdropFilter(_))
+        ));
+        assert_eq!(
+            decl(rule, "box-sizing"),
+            Some(&Value::Keyword("border-box".to_string()))
+        );
+        assert!(matches!(
+            decl(rule, "border-radius"),
+            Some(Value::BorderRadius(_))
+        ));
+        assert!(matches!(
+            decl(rule, "border-top-left-radius"),
+            Some(Value::BorderCorner(_))
+        ));
+        assert!(matches!(decl(rule, "box-shadow"), Some(Value::BoxShadow(_))));
+        assert_eq!(
+            decl(rule, "flex-direction"),
+            Some(&Value::Keyword("column".to_string()))
+        );
+        assert!(decl(rule, "grid-template-columns").is_some());
+        assert!(decl(rule, "line-clamp").is_some());
+
+        // A fallback stack keeps both declarations, in order,
+        // under the one unprefixed name.
+        let sheet = Stylesheet::parse(
+            ".a { -webkit-transform: rotate(1deg); transform: rotate(2deg); }",
+        );
+        let props: Vec<&str> = sheet.rules[0]
+            .declarations
+            .iter()
+            .map(|d| d.property.as_str())
+            .collect();
+        assert_eq!(props, ["transform", "transform"]);
+
+        // Keyframe steps go through the same normalisation.
+        let sheet = Stylesheet::parse(
+            "@-webkit-keyframes spin { from { -webkit-transform: rotate(0deg); } \
+             to { -webkit-transform: rotate(360deg); } }",
+        );
+        assert_eq!(sheet.keyframes.len(), 1);
+        assert_eq!(sheet.keyframes[0].steps.len(), 2);
+        assert_eq!(
+            sheet.keyframes[0].steps[0].declarations[0].property,
+            "transform"
+        );
+
+        // Property names inside `transition-property` /
+        // `will-change` values normalise as well.
+        let sheet = Stylesheet::parse(
+            ".a { -webkit-transition-property: -webkit-transform, opacity; \
+                  will-change: -webkit-transform; }",
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "transition-property"),
+            Some(&Value::Raw("transform, opacity".to_string()))
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "will-change"),
+            Some(&Value::Keyword("transform".to_string()))
+        );
+    }
+
+    #[test]
+    fn stage1b_display_webkit_values_and_old_box() {
+        let sheet = Stylesheet::parse(
+            ".a { display: -webkit-box; } .b { display: -webkit-inline-box; } \
+             .c { display: -webkit-flex; } .d { display: -webkit-inline-flex; }",
+        );
+        let displays: Vec<Option<&Value>> = sheet
+            .rules
+            .iter()
+            .map(|rule| decl(rule, "display"))
+            .collect();
+        assert_eq!(
+            displays,
+            [
+                Some(&Value::Keyword("flex".to_string())),
+                Some(&Value::Keyword("inline-flex".to_string())),
+                Some(&Value::Keyword("flex".to_string())),
+                Some(&Value::Keyword("inline-flex".to_string())),
+            ]
+        );
+
+        // The 2009 box properties translate by value.
+        let sheet = Stylesheet::parse(
+            ".a { display: -webkit-box; -webkit-box-orient: vertical; \
+                  -webkit-box-pack: justify; -webkit-box-align: center; \
+                  -webkit-box-lines: multiple; } \
+             .b { -webkit-box-flex: 2; -webkit-box-ordinal-group: 3; }",
+        );
+        let rule = &sheet.rules[0];
+        assert_eq!(
+            decl(rule, "flex-direction"),
+            Some(&Value::Keyword("column".to_string()))
+        );
+        assert_eq!(
+            decl(rule, "justify-content"),
+            Some(&Value::Keyword("space-between".to_string()))
+        );
+        assert_eq!(
+            decl(rule, "align-items"),
+            Some(&Value::Keyword("center".to_string()))
+        );
+        assert_eq!(
+            decl(rule, "flex-wrap"),
+            Some(&Value::Keyword("wrap".to_string()))
+        );
+        let rule = &sheet.rules[1];
+        assert_eq!(decl(rule, "flex-grow"), Some(&Value::Raw("2".to_string())));
+        // Ordinal groups are 1-based, `order` is 0-based.
+        assert_eq!(decl(rule, "order"), Some(&Value::Raw("2".to_string())));
+
+        // Orient + direction combine, in either order.
+        for source in [
+            ".a { -webkit-box-orient: vertical; -webkit-box-direction: reverse; }",
+            ".a { -webkit-box-direction: reverse; -webkit-box-orient: vertical; }",
+        ] {
+            let sheet = Stylesheet::parse(source);
+            let last = sheet.rules[0]
+                .declarations
+                .iter()
+                .rev()
+                .find(|d| d.property == "flex-direction")
+                .map(|d| &d.value);
+            assert_eq!(
+                last,
+                Some(&Value::Keyword("column-reverse".to_string())),
+                "{source}"
+            );
+        }
+        // A leading `normal` direction emits nothing and does not
+        // clobber an earlier standard `flex-direction`.
+        let sheet = Stylesheet::parse(
+            ".a { flex-direction: column; -webkit-box-direction: normal; }",
+        );
+        assert_eq!(sheet.rules[0].declarations.len(), 1);
+        assert_eq!(
+            decl(&sheet.rules[0], "flex-direction"),
+            Some(&Value::Keyword("column".to_string()))
+        );
+        // A standard declaration after the old syntax wins by
+        // source order (the usual fallback-stack shape).
+        let sheet = Stylesheet::parse(
+            ".a { -webkit-box-orient: vertical; flex-direction: row; }",
+        );
+        let last = sheet.rules[0].declarations.last().unwrap();
+        assert_eq!(last.property, "flex-direction");
+        assert_eq!(last.value, Value::Keyword("row".to_string()));
+        // An invalid old-box value is retained prefixed (the
+        // cascade drops it), not mistranslated.
+        let sheet = Stylesheet::parse(".a { -webkit-box-pack: sideways; }");
+        assert!(decl(&sheet.rules[0], "justify-content").is_none());
+        assert!(decl(&sheet.rules[0], "-webkit-box-pack").is_some());
+    }
+
+    #[test]
+    fn stage1b_webkit_pseudos_survive_selector_lists() {
+        let sheet = Stylesheet::parse(
+            ".a, ::-webkit-scrollbar { width: 8px; } \
+             .b::-webkit-scrollbar-thumb:hover, \
+             input:-webkit-autofill:focus, \
+             ::-webkit-input-placeholder, .c { color: red; } \
+             input:-webkit-autofill::first-line { font-size: 16px; } \
+             :-webkit-autofill + label { color: blue; } \
+             ::placeholder { color: gray; } \
+             div::-webkit-scrollbar-track, div::-webkit-scrollbar-button, \
+             div::-webkit-scrollbar-corner { background: transparent; }",
+        );
+        assert!(sheet.errors.is_empty(), "errors: {:?}", sheet.errors);
+        assert_eq!(sheet.rules.len(), 6);
+        // Bare `::-webkit-scrollbar` is a universal compound
+        // carrying the pseudo-element; the list-mate survives.
+        assert_eq!(sheet.rules[0].selectors.len(), 2);
+        assert_eq!(
+            sheet.rules[0].selectors[1].pseudo_element,
+            Some(PseudoElement::WebkitScrollbar)
+        );
+        assert_eq!(sheet.rules[1].selectors.len(), 4);
+        assert_eq!(
+            sheet.rules[1].selectors[0].pseudo_element,
+            Some(PseudoElement::WebkitScrollbarThumb)
+        );
+        assert_eq!(
+            sheet.rules[1].selectors[1].pseudo_element,
+            Some(PseudoElement::WebkitAutofill)
+        );
+        // The placeholder alias maps to the standard pseudo.
+        assert_eq!(
+            sheet.rules[1].selectors[2].pseudo_element,
+            Some(PseudoElement::Placeholder)
+        );
+        assert_eq!(
+            sheet.rules[2].selectors[0].pseudo_element,
+            Some(PseudoElement::FirstLine)
+        );
+        // Non-final autofill: no pseudo-element on the selector,
+        // the part stays in its compound (never matches).
+        assert_eq!(sheet.rules[3].selectors[0].pseudo_element, None);
+        assert_eq!(sheet.rules[3].selectors[0].compounds.len(), 2);
+        assert_eq!(
+            sheet.rules[4].selectors[0].pseudo_element,
+            Some(PseudoElement::Placeholder)
+        );
+        assert_eq!(sheet.rules[5].selectors.len(), 3);
+        // Serialisation keeps the names recognisable.
+        assert!(
+            sheet.rules[0].selectors[1]
+                .to_css()
+                .contains("-webkit-scrollbar")
+        );
+
+        // Genuinely unknown pseudos still poison their list, and
+        // a pseudo-class after a standard pseudo-element is
+        // still invalid.
+        let sheet = Stylesheet::parse(".a, ::-webkit-foo { color: red; }");
+        assert_eq!(sheet.rules.len(), 0);
+        let sheet = Stylesheet::parse("p::before:hover { color: red; }");
+        assert_eq!(sheet.rules.len(), 0);
+        // Bare standard pseudo-elements keep the old rejection.
+        let sheet = Stylesheet::parse("::before { color: red; }");
+        assert_eq!(sheet.rules.len(), 0);
+    }
+
+    #[test]
+    fn stage1b_supports_reflects_aliases_and_noops() {
+        // Aliases of implemented properties report supported,
+        // judged by the real grammar.
+        assert!(supports_declaration("-webkit-transform", "rotate(1deg)"));
+        assert!(!supports_declaration("-webkit-transform", "matrix(1, 2)"));
+        assert_eq!(
+            grammar_checked_value("-webkit-transform", "matrix(1, 2)"),
+            Some(false)
+        );
+        assert!(supports_declaration(
+            "-webkit-transition",
+            "-webkit-transform .3s"
+        ));
+        assert!(supports_declaration("transition", "transform .3s"));
+        assert!(!supports_declaration("-webkit-transition", "bogus!!! .3s"));
+        assert!(supports_declaration("-webkit-animation", "spin 1s"));
+        assert!(supports_declaration("animation", "spin 1s"));
+        assert!(supports_declaration("-webkit-backdrop-filter", "blur(5px)"));
+        assert!(!supports_declaration("-webkit-backdrop-filter", "nonsense"));
+        assert!(supports_declaration("-webkit-clip-path", "circle(50%)"));
+        assert!(supports_declaration(
+            "-webkit-box-shadow",
+            "0 2px 4px black"
+        ));
+        assert!(supports_declaration("-webkit-border-radius", "4px"));
+        assert!(supports_declaration("-webkit-box-sizing", "border-box"));
+        assert!(supports_declaration("-webkit-flex-direction", "column"));
+        assert!(supports_declaration("display", "-webkit-box"));
+        assert!(supports_declaration("display", "-webkit-inline-flex"));
+        assert!(supports_condition("(-webkit-transform: rotate(1deg))"));
+        assert!(supports_condition("(display: -webkit-box)"));
+
+        // Unprefixed properties Pluto does not model stay
+        // unsupported under either spelling.
+        for (prop, value) in [
+            ("-webkit-user-select", "none"),
+            ("user-select", "none"),
+            ("-webkit-appearance", "none"),
+            ("appearance", "none"),
+            ("-webkit-filter", "blur(2px)"),
+            ("filter", "blur(2px)"),
+            ("-webkit-mask", "none"),
+            ("mask", "none"),
+        ] {
+            assert!(!supports_declaration(prop, value), "{prop}: {value}");
+        }
+
+        // Accepted no-ops: valid values supported, junk not.
+        assert!(supports_declaration("-webkit-text-size-adjust", "100%"));
+        assert!(supports_declaration("-webkit-text-size-adjust", "auto"));
+        assert!(!supports_declaration("-webkit-text-size-adjust", "huge"));
+        assert!(supports_declaration(
+            "-webkit-tap-highlight-color",
+            "transparent"
+        ));
+        assert!(supports_declaration(
+            "-webkit-tap-highlight-color",
+            "rgba(0, 0, 0, 0)"
+        ));
+        assert!(!supports_declaration(
+            "-webkit-tap-highlight-color",
+            "banana"
+        ));
+        assert!(supports_declaration("-webkit-font-smoothing", "antialiased"));
+        assert!(!supports_declaration("-webkit-font-smoothing", "chunky"));
+
+        // Old-flexbox properties report their translated values.
+        assert!(supports_declaration("-webkit-box-orient", "vertical"));
+        assert!(!supports_declaration("-webkit-box-orient", "diagonal"));
+        assert!(supports_declaration("-webkit-box-pack", "justify"));
+        assert!(supports_declaration("-webkit-box-flex", "1"));
+        assert!(!supports_declaration("-webkit-box-flex", "-1"));
+
+        // No-op declarations are retained under their own name.
+        let sheet = Stylesheet::parse(
+            ".a { -webkit-font-smoothing: antialiased; \
+                  -webkit-tap-highlight-color: transparent; }",
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "-webkit-font-smoothing"),
+            Some(&Value::Keyword("antialiased".to_string()))
+        );
+        assert!(decl(&sheet.rules[0], "-webkit-tap-highlight-color").is_some());
+    }
+
+    #[test]
+    fn stage1b_alias_table_syncs_with_known_properties() {
+        for (prefixed, unprefixed) in WEBKIT_PROPERTY_ALIASES {
+            assert!(
+                KNOWN_PROPERTIES.contains(prefixed),
+                "{prefixed} missing from KNOWN_PROPERTIES"
+            );
+            assert!(
+                KNOWN_PROPERTIES.contains(unprefixed),
+                "{unprefixed} missing from KNOWN_PROPERTIES"
+            );
+            assert_eq!(normalize_property_name(prefixed), *unprefixed);
+        }
+        for prop in WEBKIT_BOX_PROPERTIES.iter().chain(KNOWN_NOOP_PROPERTIES) {
+            assert!(
+                KNOWN_PROPERTIES.contains(prop),
+                "{prop} missing from KNOWN_PROPERTIES"
+            );
+        }
+        // Non-aliases pass through unchanged.
+        assert_eq!(normalize_property_name("color"), "color");
+        assert_eq!(
+            normalize_property_name("-webkit-user-select"),
+            "-webkit-user-select"
+        );
+    }
+
+    #[test]
+    fn stage3_font_face_descriptors() {
+        let face = FontFace {
+            family: Some("Foo".to_string()),
+            src: Some(
+                "url(foo.woff2) format('woff2'), url(foo.woff) format('woff'),                  url(foo.ttf) format('truetype')"
+                    .to_string(),
+            ),
+            unicode_range: Some("U+0025-00FF, U+4??, U+2019".to_string()),
+            display: Some("swap".to_string()),
+            weight: Some("100 900".to_string()),
+            style: Some("oblique 10deg".to_string()),
+        };
+        // Decodable formats preferred over WOFF2 regardless of order.
+        assert_eq!(
+            face.best_source(),
+            Some(FontFaceSource::Url {
+                url: "foo.ttf".to_string(),
+                format: Some("truetype".to_string())
+            })
+        );
+        assert_eq!(face.weight_range(), (100, 900));
+        assert_eq!(face.style_keyword(), "oblique");
+        assert_eq!(
+            face.unicode_ranges(),
+            vec![(0x25, 0xFF), (0x400, 0x4FF), (0x2019, 0x2019)]
+        );
+        let local = FontFace {
+            src: Some("url(a.woff2) format('woff2'), local('My Font')".to_string()),
+            weight: Some("bold".to_string()),
+            style: Some("italic".to_string()),
+            ..FontFace::default()
+        };
+        assert_eq!(
+            local.best_source(),
+            Some(FontFaceSource::Local("My Font".to_string()))
+        );
+        assert_eq!(local.weight_range(), (700, 700));
+        assert_eq!(local.style_keyword(), "italic");
+        assert!(local.unicode_ranges().is_empty());
+        let woff_only = FontFace {
+            src: Some("url(a.woff2) format('woff2'), url(a.woff) format('woff')".to_string()),
+            ..FontFace::default()
+        };
+        assert!(matches!(
+            woff_only.best_source(),
+            Some(FontFaceSource::Url { ref url, .. }) if url == "a.woff"
+        ));
     }
 }

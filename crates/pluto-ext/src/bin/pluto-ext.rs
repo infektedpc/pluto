@@ -13,11 +13,156 @@
 //!
 //! `run` is the end-to-end proof: load → popup as native
 //! widgets → round-trip. It uses `MemoryTabs` (one tab,
-//! `https://example.com`) as the tab provider.
+//! `https://example.com`) as the tab provider and a fake
+//! in-memory identity provider (the first-party User-Agent
+//! catalog) so identity extensions like the UA Switcher can
+//! be driven from the terminal; every identity state change
+//! the guest makes is printed. Event widget ids may contain
+//! `:` (the switcher's radios are `ua:<key>`), so events are
+//! split on the `:click:` / `:change:` separator, not the
+//! first colon.
 
-use pluto_ext::{ExtensionHost, MemoryTabs};
+use pluto_ext::{
+    DenyArchive, ExtensionHost, IdentityProvider, IdentityState, MemoryTabs, UaProfileInfo,
+};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// The first-party User-Agent catalog (key, label, section),
+/// in popup order. The browser shell owns the real catalog
+/// and the wire strings; this fake exists so `run` can drive
+/// the UA Switcher guest end to end.
+const UA_CATALOG: &[(&str, &str, &str)] = &[
+    ("pluto", "Default", "Default"),
+    ("windows-firefox", "Windows / Firefox 161", "Desktop"),
+    ("linux-firefox", "Linux / Firefox 161", "Desktop"),
+    ("freebsd-firefox", "FreeBSD / Firefox 161", "Desktop"),
+    ("macos-safari", "Mac OS X / Safari 26", "Desktop"),
+    ("windows-edge", "Windows / Edge 145", "Desktop"),
+    ("windows-chrome", "Windows / Chrome 158", "Desktop"),
+    ("windows-firefox-esr", "Windows / Firefox 153 ESR", "Desktop"),
+    ("macos-chrome", "Mac OS X / Chrome 158", "Desktop"),
+    ("linux-chrome", "Linux / Chrome 158", "Desktop"),
+    ("macos-firefox", "Mac OS X / Firefox 161", "Desktop"),
+    ("linux-webkit", "Linux / WebKit", "Desktop"),
+    ("windows-webkit", "Windows / WebKit (legacy Safari)", "Desktop"),
+    ("android-phone-firefox", "Android Phone / Firefox 161", "Mobile"),
+    ("android-phone-chrome", "Android Phone / Chrome 158", "Mobile"),
+    ("android-tablet-firefox", "Android Tablet / Firefox 161", "Mobile"),
+    ("android-tablet-chrome", "Android Tablet / Chrome 158", "Mobile"),
+    ("iphone-safari", "iPhone / Safari 26", "Mobile"),
+    ("ipad-safari", "iPad / Safari 26", "Mobile"),
+    ("iphone-chrome", "iPhone / Chrome 158", "Mobile"),
+    ("iphone-firefox", "iPhone / Firefox 161", "Mobile"),
+];
+
+/// Fake in-memory identity provider for `run`: holds the
+/// switch state, prints every change the guest makes. The
+/// `current_ua` it reports is a labelled fake derived from
+/// the active key — the real wire string is the shell's.
+struct FakeIdentity {
+    state: Mutex<IdentityState>,
+}
+
+impl FakeIdentity {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(IdentityState {
+                active_key: "pluto".to_string(),
+                override_for_domain: false,
+                random_mode: false,
+                current_domain: "example.com".to_string(),
+                current_ua: "Pluto (fake CLI identity)".to_string(),
+            }),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let state = self.state.lock().unwrap();
+        format!(
+            "active={} override-for-domain={} random-mode={} domain={} ua={:?}",
+            state.active_key,
+            state.override_for_domain,
+            state.random_mode,
+            state.current_domain,
+            state.current_ua
+        )
+    }
+}
+
+impl IdentityProvider for FakeIdentity {
+    fn profiles(&self) -> Vec<UaProfileInfo> {
+        let active = self.state.lock().unwrap().active_key.clone();
+        UA_CATALOG
+            .iter()
+            .map(|(key, label, section)| UaProfileInfo {
+                key: key.to_string(),
+                label: label.to_string(),
+                section: section.to_string(),
+                active: *key == active,
+            })
+            .collect()
+    }
+
+    fn state(&self) -> IdentityState {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn set_active(&self, key: &str) -> Result<String, String> {
+        let Some((_, label, _)) = UA_CATALOG.iter().find(|(k, _, _)| *k == key) else {
+            return Err(format!("unknown User-Agent profile {key:?}"));
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            state.active_key = key.to_string();
+            state.current_ua = format!("{label} (fake CLI identity)");
+        }
+        println!("identity: {}", self.describe());
+        Ok(format!("User-Agent set to {label}"))
+    }
+
+    fn set_override_for_domain(&self, enabled: bool) -> Result<String, String> {
+        self.state.lock().unwrap().override_for_domain = enabled;
+        println!("identity: {}", self.describe());
+        Ok(if enabled {
+            "Override for Domain on".to_string()
+        } else {
+            "Override for Domain off".to_string()
+        })
+    }
+
+    fn set_random_mode(&self, enabled: bool) -> Result<String, String> {
+        self.state.lock().unwrap().random_mode = enabled;
+        println!("identity: {}", self.describe());
+        Ok(if enabled {
+            "Random Mode on".to_string()
+        } else {
+            "Random Mode off".to_string()
+        })
+    }
+
+    fn open_preferences(&self) -> Result<String, String> {
+        println!("identity: open-preferences requested (fake CLI provider)");
+        Ok("Preferences requested".to_string())
+    }
+}
+
+/// Split an `id:type:value` event. Widget ids may contain
+/// `:` (UA Switcher radios are `ua:<key>`), so split on the
+/// known `:click:` / `:change:` separator when present.
+fn parse_event(event: &str) -> Option<(&str, &str, &str)> {
+    for sep in [":click:", ":change:"] {
+        if let Some(at) = event.find(sep) {
+            return Some((
+                &event[..at],
+                &sep[1..sep.len() - 1],
+                &event[at + sep.len()..],
+            ));
+        }
+    }
+    let mut parts = event.splitn(3, ':');
+    Some((parts.next()?, parts.next()?, parts.next().unwrap_or("")))
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -122,7 +267,13 @@ fn cmd_run(args: &[String]) -> i32 {
         "https://example.com",
         "Example Domain",
     ));
-    let id = match host.load(&dir, tabs) {
+    let identity = Arc::new(FakeIdentity::new());
+    let id = match host.load_full(
+        &dir,
+        tabs,
+        Arc::new(DenyArchive),
+        identity.clone(),
+    ) {
         Ok(id) => id,
         Err(e) => {
             eprintln!("run: load failed: {e}");
@@ -130,6 +281,7 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     };
     println!("loaded extension {id}");
+    println!("identity: {}", identity.describe());
     match host.popup(&id) {
         Some(Ok(widget)) => println!("popup: {}", widget.summarize()),
         Some(Err(e)) => {
@@ -139,12 +291,10 @@ fn cmd_run(args: &[String]) -> i32 {
         None => println!("popup: (none rendered)"),
     }
     for event in &args[1..] {
-        let parts: Vec<&str> = event.splitn(3, ':').collect();
-        let (Some(widget_id), Some(event_type)) = (parts.first(), parts.get(1)) else {
+        let Some((widget_id, event_type, value)) = parse_event(event) else {
             eprintln!("run: bad event {event:?} — want id:type:value");
             return 1;
         };
-        let value = parts.get(2).copied().unwrap_or("");
         match host.dispatch_ui_event(&id, widget_id, event_type, value) {
             Ok(Some(widget)) => println!("after {event}: {}", widget.summarize()),
             Ok(None) => println!("after {event}: (no re-render)"),

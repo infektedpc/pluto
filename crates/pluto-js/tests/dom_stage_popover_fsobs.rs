@@ -8,9 +8,10 @@
 //! 41/42/43/44/45). Popover stack/light-dismiss/Esc,
 //! modal dialog stack/closedBy/backdrop, invoker
 //! commands, view-transition pseudo styles,
-//! same-realm OPFS observation records, shared
-//! SharedArrayBuffer/Atomics (crossOriginIsolated
-//! false, not shared across realms), structuredClone
+//! same-realm OPFS observation records,
+//! SharedArrayBuffer/Atomics hidden while
+//! !crossOriginIsolated (Stage 1C, Chrome gating),
+//! structuredClone
 //! depth, DevicePosture/Ink/handwriting honest
 //! shape. Wasm SIMD/GC/atomics validate false in
 //! both engines (probe asserted).
@@ -218,17 +219,18 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  var names=["FileSystemObserver","FileSystemChangeRecord","ToggleEvent","CommandEvent","DevicePosture","Ink","InkPresenter","HandwritingRecognizer","HandwritingDrawing","HandwritingStroke","HandwritingRecognizerQueryResult","SharedArrayBuffer","ViewTransition"];
  var out=[];
  for(var i=0;i<names.length;i++){var c=globalThis[names[i]];out.push(names[i]+":"+(typeof c)+"/"+(c&&c.name)+"/"+(c&&c.length));}
- out.push("atomics:"+typeof Atomics+"/"+Object.prototype.toString.call(Atomics)+"/"+Object.getOwnPropertyNames(Atomics).sort().join(","));
+ // Stage 1C: SAB/Atomics hidden while not isolated
+ // (names list above pins SharedArrayBuffer undefined).
+ out.push("atomics:"+typeof Atomics);
  out.push("crossOriginIsolated:"+crossOriginIsolated);
  function keys(o){return Object.getOwnPropertyNames(o).sort().join(",");}
  out.push("fsObsKeys:"+keys(FileSystemObserver.prototype));
  out.push("recordKeys:"+keys(FileSystemChangeRecord.prototype));
- out.push("sabKeys:"+keys(SharedArrayBuffer.prototype));
  out.push("vtKeys:"+keys(ViewTransition.prototype));
  out.push("postureKeys:"+keys(DevicePosture.prototype));
  out.push("inkKeys:"+keys(Ink.prototype)+"/"+keys(InkPresenter.prototype));
  out.push("hwKeys:"+keys(HandwritingStroke.prototype)+"/"+keys(HandwritingRecognizer.prototype));
- out.push("chains:"+(Object.getPrototypeOf(ToggleEvent.prototype)===Event.prototype)+"/"+(Object.getPrototypeOf(CommandEvent.prototype)===Event.prototype)+"/"+(Object.getPrototypeOf(DevicePosture.prototype)===EventTarget.prototype)+"/"+(Object.getPrototypeOf(SharedArrayBuffer.prototype)===Object.prototype));
+ out.push("chains:"+(Object.getPrototypeOf(ToggleEvent.prototype)===Event.prototype)+"/"+(Object.getPrototypeOf(CommandEvent.prototype)===Event.prototype)+"/"+(Object.getPrototypeOf(DevicePosture.prototype)===EventTarget.prototype));
  out.push("nav:"+(navigator.devicePosture instanceof DevicePosture)+"/"+navigator.devicePosture.type+"/"+navigator.devicePosture.onchange+"/"+(navigator.devicePosture===navigator.devicePosture)+"/"+(navigator.ink instanceof Ink)+"/"+(navigator.ink===navigator.ink)+"/"+typeof navigator.queryHandwritingRecognizer+"/"+typeof navigator.createHandwritingRecognizer);
  out.push("navOwn:"+navigator.hasOwnProperty("devicePosture")+"/"+navigator.hasOwnProperty("ink"));
  var gd=Object.getOwnPropertyDescriptor(globalThis,"FileSystemObserver");
@@ -400,29 +402,17 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
 "##,
     ),
     (
-        "sab-atomics",
+        "sab-atomics-hidden",
         r##"
- function t(f){var r;try{r=f();}catch(e){r="throw:"+e.name+":"+e.message;}return r;}
  var out=[];
- var s=new SharedArrayBuffer(8);
- out.push("sab:"+s.byteLength+"/"+s.maxByteLength+"/"+s.growable+"/"+(s instanceof SharedArrayBuffer)+"/"+(s instanceof ArrayBuffer)+"/"+Object.prototype.toString.call(s));
- var v=new Int32Array(s);v[0]=7;
- out.push("view:"+v.length+"/"+v[0]+"/"+(v.buffer===s));
- var g=new SharedArrayBuffer(8,{maxByteLength:16});
- var gv=new Int32Array(g);gv[1]=9;g.grow(16);
- out.push("grow:"+g.byteLength+"/"+g.maxByteLength+"/"+g.growable+"/"+gv[1]);
- out.push("growBad:"+t(function(){g.grow(4);return "ok";})+"|"+t(function(){s.grow(16);return "ok";})+"|"+t(function(){return new SharedArrayBuffer(-1);})+"|"+t(function(){return SharedArrayBuffer(8);}));
- var sl=s.slice(0,4);out.push("slice:"+sl.byteLength+"/"+new Int32Array(sl)[0]+"/"+(sl instanceof SharedArrayBuffer));
- var a=new Int32Array(new SharedArrayBuffer(8));
- out.push("ops:"+[Atomics.store(a,0,3),Atomics.add(a,0,2),Atomics.sub(a,0,1),Atomics.and(a,0,6),Atomics.or(a,0,8),Atomics.xor(a,0,3),Atomics.load(a,0),Atomics.exchange(a,0,20),Atomics.compareExchange(a,0,20,21),Atomics.compareExchange(a,0,20,22),Atomics.load(a,0)].join(","));
- out.push("lockFree:"+Atomics.isLockFree(1)+"/"+Atomics.isLockFree(2)+"/"+Atomics.isLockFree(4)+"/"+Atomics.isLockFree(8)+"/"+Atomics.isLockFree(3));
- out.push("validate:"+t(function(){return Atomics.add(new Float64Array(1),0,1);})+"|"+t(function(){return Atomics.add(a,5,1);})+"|"+t(function(){return Atomics.add(a,0,1n);})+"|"+t(function(){return Atomics.wait(new Int16Array(1),0,0);}));
- out.push("waitMain:"+t(function(){return Atomics.wait(a,0,21,0);}));
- var wa=Atomics.waitAsync(a,0,999,0);
- out.push("waitAsyncNotEqual:"+wa.async+"/"+wa.value);
- var big=new BigInt64Array(new SharedArrayBuffer(8));
- out.push("bigint:"+Atomics.store(big,0,5n)+"/"+Atomics.add(big,0,2n)+"/"+Atomics.load(big,0));
- out.push("notifyNone:"+Atomics.notify(a,0));
+ // Stage 1C: Chrome gating — no COOP/COEP isolation,
+ // so SharedArrayBuffer/Atomics are absent and sites
+ // take their non-shared fallback. (Implementation
+ // stays internal for when isolation lands.)
+ out.push("hidden:"+typeof SharedArrayBuffer+"/"+typeof Atomics+"/"+crossOriginIsolated);
+ out.push("inGlobal:"+("SharedArrayBuffer" in globalThis)+"/"+("Atomics" in globalThis));
+ var buf=new ArrayBuffer(8);new Int32Array(buf)[0]=7;
+ out.push("arrayBuffer:"+buf.byteLength+"/"+new Int32Array(buf)[0]);
  return out.join(";");
 "##,
     ),
@@ -450,11 +440,9 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  var cid=structuredClone(id);
  out.push("imageData:"+(cid instanceof ImageData)+"/"+cid.width+"/"+cid.data[0]+"/"+(cid.data!==id.data));
  out.push("boxed:"+typeof structuredClone(new Number(5))+"/"+structuredClone(new Number(5)).valueOf()+"/"+structuredClone(new String("x")).valueOf()+"/"+structuredClone(new Boolean(true)).valueOf());
- var sab=new SharedArrayBuffer(4);new Int32Array(sab)[0]=42;
- var csab=structuredClone(sab);
- out.push("sabClone:"+(csab instanceof SharedArrayBuffer)+"/"+new Int32Array(csab)[0]);
- new Int32Array(csab)[0]=43;
- out.push("sabShared:"+new Int32Array(sab)[0]);
+ // Stage 1C: SAB unreachable from page JS while
+ // !crossOriginIsolated, so no SAB clone surface.
+ out.push("sabHidden:"+typeof SharedArrayBuffer);
  out.push("errors:"+t(function(){return structuredClone(function(){});})+"|"+t(function(){return structuredClone(document.body);})+"|"+t(function(){return structuredClone(Symbol("x"));})+"|"+t(function(){return structuredClone(new WeakMap());}));
  var sparse=[1,,3];var cs=structuredClone(sparse);
  out.push("sparse:"+cs.length+"/"+(1 in cs)+"/"+cs[1]);
@@ -637,16 +625,9 @@ const DIFF_ASYNC_SCRIPTS: &[(&str, &str)] = &[
 "##,
     ),
     (
-        "atomics-ink-handwriting-async",
+        "ink-handwriting-async",
         r##"
- var a=new Int32Array(new SharedArrayBuffer(8));
- var wa=Atomics.waitAsync(a,0,0,1000);
- out.push("waitAsync:"+wa.async+"/"+typeof wa.value.then);
- wa.value.then(function(r){out.push("waitAsyncResult:"+r);});
- setTimeout(function(){out.push("notify:"+Atomics.notify(a,0,1));},10);
- var b=new Int32Array(new SharedArrayBuffer(8));
- var wb=Atomics.waitAsync(b,0,0,20);
- wb.value.then(function(r){out.push("waitAsyncTimeout:"+r);});
+ out.push("sabHidden:"+typeof SharedArrayBuffer+"/"+typeof Atomics);
  navigator.ink.requestPresenter({presentationArea:document.body}).then(function(){out.push("ink:resolve");},function(e){out.push("ink:reject:"+e.name);});
  navigator.ink.requestPresenter({presentationArea:{}}).then(function(){out.push("inkBad:resolve");},function(e){out.push("inkBad:reject:"+e.name);});
  navigator.queryHandwritingRecognizer({languages:["en"]}).then(function(r){out.push("hwQuery:"+r);},function(e){out.push("hwQuery:reject:"+e.name);});
@@ -705,8 +686,6 @@ onmessage = function (e) {
   out.push("crossOriginIsolated=" + crossOriginIsolated);
   out.push("navPosture=" + typeof navigator.devicePosture);
   out.push("navInk=" + typeof navigator.ink);
-  var a = new Int32Array(new SharedArrayBuffer(8));
-  out.push("atomicsOps=" + Atomics.add(a, 0, 5) + "/" + Atomics.load(a, 0));
   out.push("clone=" + structuredClone({x: [1, 2]}).x[1]);
   navigator.storage.getDirectory().then(function (root) {
     var seen = [];
