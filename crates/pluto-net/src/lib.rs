@@ -68,9 +68,13 @@ pub use jar::CookieJar;
 pub use referrer::{ReferrerContext, ReferrerPolicy};
 pub use service::SharedLoader;
 pub use service::{
-    UserAgentMode, format_ua_overrides, parse_ua_overrides, set_user_agent_mode,
-    set_user_agent_overrides, user_agent_for_url, user_agent_for_url_with, user_agent_mode,
-    user_agent_overrides,
+    ACCEPT_LANGUAGE, ClientHints, LANGUAGE, LANGUAGES, UaProfile, UserAgentMode,
+    client_hints_for_url, client_hints_for_url_with, format_ua_overrides, identity_headers,
+    identity_headers_with, parse_ua_overrides, random_ua_profile, set_user_agent_mode,
+    set_user_agent_overrides, set_user_agent_profile, user_agent_for_url,
+    user_agent_for_url_with, user_agent_mode, user_agent_mode_for_url,
+    user_agent_mode_for_url_with, user_agent_overrides, user_agent_profile,
+    user_agent_profile_for_url, user_agent_profile_for_url_with,
 };
 
 #[derive(Debug, thiserror::Error)]

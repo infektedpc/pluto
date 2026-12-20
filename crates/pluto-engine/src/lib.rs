@@ -45,6 +45,9 @@ pub mod broker;
 pub mod cookies;
 pub mod downloads;
 pub mod frozen;
+/// Nested browsing contexts (Stage 4): iframe child-process
+/// frames — policy, discovery, compositing splice.
+pub mod frames;
 /// Headless tab driver: one renderer worker without a GUI,
 /// implementing `pluto_embed::EmbedView`. The embed factory.
 pub mod headless;

@@ -67,7 +67,7 @@ use pluto_html::NodeId;
 use pluto_ipc::transport::{Transport, recv_browser_message};
 use pluto_ipc::{
     BrowserToRenderer, CommandReceiver, CredentialsMode, CursorKind, DeltaMode, Destination,
-    InputEvent, Origin, PointerKind, Priority, RendererToBrowser, RequestMode, ResourceRequest,
+    FrameContext, InputEvent, Origin, PointerKind, Priority, RendererToBrowser, RequestMode, ResourceEvent, ResourceRequest,
     WheelPhase, origin_of,
 };
 use pluto_js::DomHost;
@@ -75,8 +75,8 @@ use pluto_js::bindings::events::TypedEventKind;
 use pluto_js::{TabEngine, TabEngineKind};
 use pluto_layout::animation::AnimatedValue;
 use pluto_layout::{
-    ElementState, ImageMap, LayoutTree, OverscrollBehavior, RelayoutKind, RelayoutOutcome, Theme,
-    VideoInfo,
+    ElementState, FontStyle, ImageMap, LayoutTree, OverscrollBehavior, RelayoutKind,
+    RelayoutOutcome, Theme, VideoInfo, WebFontFaceInput,
 };
 use pluto_net::{ResourceLoader, SharedLoader};
 use pluto_paint::{
@@ -299,7 +299,7 @@ async fn run_renderer_bridge(
         child_env,
         tab_id,
         scripting,
-        js_engine == TabEngineKind::TokJs,
+        scripting,
     )
     .await
     {
@@ -386,7 +386,7 @@ async fn run_renderer_bridge(
                             child_env,
                             tab_id,
                             scripting,
-                            js_engine == TabEngineKind::TokJs,
+                            scripting,
                         )
                         .await
                         {
@@ -435,7 +435,7 @@ async fn run_renderer_bridge(
                         child_env,
                         tab_id,
                         scripting,
-                        js_engine == TabEngineKind::TokJs,
+                        scripting,
                     )
                     .await
                     {
@@ -682,10 +682,11 @@ pub enum LayoutJob {
         /// before classification, so an animated transform routes
         /// through the CompositingOnly path.
         animation_overrides: Vec<(NodeId, Vec<(String, AnimatedValue)>)>,
-        /// Downloaded `@font-face` bytes waiting to be loaded
-        /// (M6 Phase 3, Rec 12): the actor loads them into the
-        /// retained FontSystem; a new face forces a full rebuild.
-        fonts: Vec<Vec<u8>>,
+        /// Downloaded `@font-face` faces waiting to be loaded
+        /// (M6 Phase 3, Rec 12; Stage 3 descriptors included):
+        /// the actor registers them in the shared webfont
+        /// registry; a new face forces a full rebuild.
+        fonts: Vec<WebFontFaceInput>,
         /// Which path the layout took (Stage 12 Rec 3): the actor
         /// reports the [`RelayoutOutcome`] — `ColdBuild` for a fresh
         /// tree, the incremental outcome, or `FullLayout` when the
@@ -1425,9 +1426,15 @@ pub(crate) fn layout_thread(jobs: std::sync::mpsc::Receiver<LayoutJob>) {
                 let mut fonts_landed = false;
                 if !fonts.is_empty()
                     && let Some(retained) = tree.as_mut()
-                    && retained.load_fonts(&fonts)
                 {
-                    fonts_landed = true;
+                    let (changed, errors) = retained.load_web_fonts(&fonts);
+                    for (i, e) in errors {
+                        eprintln!(
+                            "[pluto] @font-face {} not loaded: {e}",
+                            fonts.get(i).map(|f| f.family.as_str()).unwrap_or("?")
+                        );
+                    }
+                    fonts_landed = changed;
                 }
                 // Stage 8 Rec 6: a dirty tick / resize hands the
                 // actor a snapshot of the same live Dom the
@@ -2890,6 +2897,11 @@ struct TabState {
     /// viewport is `viewport / zoom`, and the display list the
     /// tree builds is scaled by this factor into device px.
     zoom: f32,
+    /// The window's display scale (device px per logical px),
+    /// set by the shell's `SetDisplayScale` (iced `Rescaled`).
+    /// `devicePixelRatio` is `zoom * display_scale`; the CSS
+    /// viewport does not move with it. Default 1.
+    display_scale: f32,
     /// The viewport scroll offset, mirrored from the shell (Stage 8
     /// Rec 10): every viewport scroll flows through
     /// `emit_scroll_viewport`, which updates this with the same
@@ -3017,7 +3029,7 @@ struct TabState {
     /// retained FontSystem, then the layout rebuilds with the new
     /// faces (fallback until they arrive — `font-display: swap`
     /// behaviour falls out of the rebuild).
-    pending_fonts: Vec<Vec<u8>>,
+    pending_fonts: Vec<WebFontFaceInput>,
     /// `@font-face` URLs already fetched or in flight for this
     /// document (dedup — one fetch per URL per navigation).
     font_fetch_urls: HashSet<String>,
@@ -3057,6 +3069,28 @@ struct TabState {
     /// forwarded to the actor on every layout; a change forces a
     /// full rebuild (restyle, never a refetch).
     theme: Theme,
+    // Stage 4 nested browsing contexts.
+    frame_context: Option<FrameContext>,
+    pending_frame_context: Option<FrameContext>,
+    frame_sandbox: crate::frames::SandboxFlags,
+    document_origin: String,
+    document_url: String,
+    frames: HashMap<NodeId, FrameState>,
+    frame_event_tx: tokio::sync::mpsc::UnboundedSender<FrameEvent>,
+    frame_event_rx: Option<tokio::sync::mpsc::UnboundedReceiver<FrameEvent>>,
+    next_frame_id: u64,
+    next_frame_resource_id: u32,
+    focused_frame: Option<NodeId>,
+    hover_frame: Option<NodeId>,
+    staged_parent_messages: Vec<(String,String,String,bool)>,
+    staged_top_navigations: Vec<String>,
+    parent_nav_epoch: Arc<std::sync::atomic::AtomicU64>,
+    frame_download_routes: HashMap<u64, NodeId>,
+    frame_websocket_routes: HashMap<u64, NodeId>,
+    frame_open_routes: HashMap<u64, NodeId>,
+    pending_srcdoc: Option<(String,String)>,
+    frame_allow: String,
+    frame_name: String,
 }
 
 /// One `@font-face` download outcome (M6 Phase 3, Rec 12): the
@@ -3066,12 +3100,41 @@ enum FontOutcome {
     Loaded {
         url: String,
         epoch: u64,
-        bytes: Vec<u8>,
+        /// Descriptor-carrying face (Stage 3): family/weight/
+        /// style/unicode-range ride with the bytes.
+        face: WebFontFaceInput,
     },
     Failed {
         url: String,
         epoch: u64,
     },
+}
+
+/// Build the layout-side face input from a CSS `@font-face`
+/// block's descriptors (Stage 3).
+fn web_font_input(
+    face: &pluto_css::FontFace,
+    local_name: Option<String>,
+    bytes: Vec<u8>,
+) -> WebFontFaceInput {
+    WebFontFaceInput {
+        family: face
+            .family
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_string(),
+        weight: face.weight_range(),
+        style: match face.style_keyword() {
+            "italic" => FontStyle::Italic,
+            "oblique" => FontStyle::Oblique,
+            _ => FontStyle::Normal,
+        },
+        unicode_range: face.unicode_ranges(),
+        local_name,
+        bytes,
+    }
 }
 
 /// One late-stylesheet outcome (site-compat round; Record 154
@@ -3136,6 +3199,14 @@ impl TabState {
         (self.viewport.0 / self.zoom, self.viewport.1 / self.zoom)
     }
 
+    /// `window.devicePixelRatio`: page zoom x display scale,
+    /// sanitized (both factors are clamped on the way in, so
+    /// this is belt-and-braces).
+    fn device_pixel_ratio(&self) -> f32 {
+        let dpr = self.zoom * self.display_scale;
+        if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 }
+    }
+
     /// Record 151: whether this tab may produce frames right
     /// now — its tab is the shell's active one AND the window
     /// is visible. `tab_visible` is the per-tab signal
@@ -3185,6 +3256,7 @@ impl TabState {
         let (font_outcome_tx, font_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         let (stylesheet_outcome_tx, stylesheet_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
         let (script_outcome_tx, script_outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (frame_event_tx, frame_event_rx) = tokio::sync::mpsc::unbounded_channel();
         // Stage 9 Rec 5: the tab's loader starts with the
         // persisted HSTS store + HTTPS-only preference/exceptions
         // from the browser profile (defaults when none exists).
@@ -3304,6 +3376,7 @@ impl TabState {
             last_heartbeat: std::time::Instant::now(),
             viewport: page::DEFAULT_VIEWPORT,
             zoom: 1.0,
+            display_scale: 1.0,
             viewport_scroll: (0.0, 0.0),
             tab_started: std::time::Instant::now(),
             epoch: 0,
@@ -3344,6 +3417,16 @@ impl TabState {
             script_outcome_rx: Some(script_outcome_rx),
             late_script_cancel: None,
             theme: Theme::Light,
+            frame_context: None, pending_frame_context: None,
+            frame_sandbox: crate::frames::SandboxFlags::default(),
+            document_origin: "null".to_string(), document_url: String::new(),
+            frames: HashMap::new(), frame_event_tx, frame_event_rx: Some(frame_event_rx),
+            next_frame_id: 1, next_frame_resource_id: 0x8000_0000,
+            focused_frame: None, hover_frame: None,
+            staged_parent_messages: Vec::new(), staged_top_navigations: Vec::new(),
+            parent_nav_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            frame_download_routes: HashMap::new(), frame_websocket_routes: HashMap::new(), frame_open_routes: HashMap::new(),
+            pending_srcdoc: None, frame_allow: String::new(), frame_name: String::new(),
         }
     }
 
@@ -3376,9 +3459,8 @@ impl TabState {
             // shared cell over, so later navigations keep it).
             let css = self.css_viewport();
             js.set_viewport(css.0, css.1);
-            // Record 155: devicePixelRatio is the zoom factor
-            // (no HiDPI scale plumbing yet).
-            js.set_device_pixel_ratio(self.zoom);
+            // devicePixelRatio = zoom x display scale.
+            js.set_device_pixel_ratio(self.device_pixel_ratio());
             js.set_dom_host_send(Box::new(crate::js_host::SharedHost(Rc::clone(&self.host))));
             let backend = std::sync::Arc::new(crate::js_host::PlutoFetchBackend::new(
                 self.fetch_source.clone(),
@@ -3587,6 +3669,7 @@ async fn tab_main(
         .script_outcome_rx
         .take()
         .expect("script outcome receiver present");
+    let mut frame_event_rx = state.frame_event_rx.take().expect("frame event receiver present");
     let mut tick = tokio::time::interval(TAB_TICK);
     // `finish_page` blocks this loop for up to a second driving
     // the JS loop after a parse; a Burst interval would then fire
@@ -3981,6 +4064,10 @@ async fn tab_main(
                 let Some(outcome) = outcome else { break };
                 handle_script_outcome(&mut state, outcome);
             }
+            frame_event = frame_event_rx.recv() => {
+                let Some(frame_event) = frame_event else { break };
+                handle_frame_event(&mut state, &events, frame_event).await;
+            }
             progress = progress_rx.recv() => {
                 let Some((received, total)) = progress else { break };
                 // Stage 11 Rec 9: document-load progress to the
@@ -3997,6 +4084,7 @@ async fn tab_main(
             }
         }
     }
+    kill_all_frames(&mut state);
     // Stage 9 Rec 4/11: the tab thread is ending (tab close /
     // shutdown) — persist the tab's storage + permissions
     // backends to the profile.
@@ -4111,6 +4199,11 @@ async fn handle_single_command(
                 set_zoom(state, events, factor).await;
             }
         }
+        BrowserToRenderer::SetDisplayScale { scale } => {
+            // Display scale is a window property, not a
+            // document one: no epoch gate, survives navigation.
+            set_display_scale(state, events, scale).await;
+        }
         BrowserToRenderer::SetVisible { visible } => {
             // Stage 8 Rec 1: the shell forwards window
             // visibility. A hidden tab keeps its JS
@@ -4121,9 +4214,8 @@ async fn handle_single_command(
             // skips relayout. No realm is created just to
             // record this — a tab with no JS yet is visible
             // by default.
-            if let Some(js) = state.tab_js.as_mut() {
-                js.set_visible(visible);
-            }
+            if let Some(js) = state.tab_js.as_mut() { js.set_visible(visible); }
+            forward_to_frames(state, BrowserToRenderer::SetVisible { visible });
         }
         BrowserToRenderer::SetTabVisible { visible } => {
             // Record 151 (display-list flood): the shell
@@ -4138,6 +4230,7 @@ async fn handle_single_command(
             // background tab produces no frames and no
             // display lists until active again.
             state.tab_visible = visible;
+            forward_to_frames(state, BrowserToRenderer::SetTabVisible { visible });
         }
         BrowserToRenderer::SetViewportScroll { x, y } => {
             // Record 161 (scrollbar drag): the host moved the
@@ -4161,6 +4254,7 @@ async fn handle_single_command(
             // worker-side half: keyboard input is acted on only
             // while focused.
             state.window_focused = focused;
+            forward_to_frames(state, BrowserToRenderer::SetFocused { focused });
         }
         BrowserToRenderer::SetTheme { dark } => {
             // M6 Phase 3 (Rec 12): the OS / desktop theme
@@ -4169,6 +4263,7 @@ async fn handle_single_command(
             // A tab with no document yet just records it; the
             // first layout uses it.
             state.theme = if dark { Theme::Dark } else { Theme::Light };
+            forward_to_frames(state, BrowserToRenderer::SetTheme { dark });
             if state.has_document {
                 state.render_requested.set(true);
             }
@@ -4194,6 +4289,7 @@ async fn handle_single_command(
             }
         }
         BrowserToRenderer::WebSocketEvent { socket_id, event } => {
+            if route_frame_websocket_event(state, socket_id, &event) { return true; }
             // Stage 16 Phase 3, Rec 11 (finisher): a broker-pump
             // event for one socket — convert to the tab's
             // `WsEvent` (the `socket_id` rides in both, so the
@@ -4233,6 +4329,7 @@ async fn handle_single_command(
             }
         }
         BrowserToRenderer::DownloadAccepted { download_id } => {
+            if route_frame_download(state, download_id, true) { return true; }
             // Record 138 (M10 Rec 4): the user saved the offered
             // download — stream the pending body to the shell in
             // `DOWNLOAD_IPC_CHUNK_BYTES` pieces, then the end
@@ -4285,6 +4382,7 @@ async fn handle_single_command(
             }
         }
         BrowserToRenderer::DownloadCancelled { download_id } => {
+            if route_frame_download(state, download_id, false) { return true; }
             // Record 138 (M10 Rec 4): the user cancelled the
             // offered download (or the tab navigated away while
             // the prompt was open) — drop the pending body.
@@ -4380,6 +4478,7 @@ async fn handle_single_command(
                 .set_opener(opener_tab_id, noopener);
         }
         BrowserToRenderer::WindowOpened { open_id, tab_id } => {
+            if route_frame_window_opened(state, open_id, tab_id) { return true; }
             // Record 107: the shell's answer to a `window.open`
             // from this tab — resolve the opener's `WindowProxy`
             // against the real tab id. Anything the page did on
@@ -4745,6 +4844,19 @@ async fn handle_single_command(
                 restyle(state, events, &[id]).await;
             }
         }
+        BrowserToRenderer::SetFrameContext { context } => {
+            state.pending_frame_context = Some(context.clone());
+            if state.document_epoch.is_none() && state.nav_epoch == 0 {
+                apply_frame_context(state, context);
+            }
+        }
+        BrowserToRenderer::CommitSrcdoc { html, base_url } => {
+            state.pending_srcdoc = Some((html, base_url));
+            start_navigation_with_body(state, "about:srcdoc".to_string(), None, false, None, false, (0.0,0.0), false);
+        }
+        BrowserToRenderer::FramePostMessage { data_json, target_origin, source_origin, source_is_parent } => {
+            handle_incoming_frame_message(state, data_json, target_origin, source_origin, source_is_parent);
+        }
         BrowserToRenderer::InputEvent(event) => {
             handle_input(state, events, event).await;
         }
@@ -5008,6 +5120,7 @@ fn drain_host_requests(state: &mut TabState) {
         state.staged_window_name = Some(name);
     }
     state.staged_cross_tab.extend(cross_tab);
+    drain_frame_host_requests(state);
     // Stage 16 Phase 3, Rec 8 (finisher): the sync drain has no
     // event sender, so history requests stage here and the async
     // drain forwards them to the shell.
@@ -5141,6 +5254,7 @@ async fn drain_host_requests_async(
     // name / cross-tab requests to the shell, in page order per
     // kind. A failed send means the tab is dead; stop.
     for req in std::mem::take(&mut state.staged_window_opens) {
+        if !frame_window_open_allowed(state, &req) { continue; }
         if !emit_tab(
             events,
             RendererToBrowser::WindowOpen {
@@ -5183,6 +5297,7 @@ async fn drain_host_requests_async(
             return;
         }
     }
+    drain_staged_frame_requests(state, events).await;
     // Record 182: BroadcastChannel posts awaiting shell
     // fan-out to other tabs (local contexts already heard
     // them through the process bus).
@@ -6145,9 +6260,10 @@ async fn submit_form(
     // Only `_self` (or no target) navigates this tab; other
     // targets (`_blank`, named frames) are not opened in M5.
     if !target.is_empty() && target != "_self" {
-        eprintln!("[pluto] form target {target} not supported in M5 — submission dropped");
+        if !handle_frame_form_target(state, events, &target, form, submitter).await { return; }
         return;
     }
+    if !state.frame_sandbox.forms_allowed() { eprintln!("[pluto] form blocked by sandbox"); return; }
     // Record 106: a form's action resolves against the effective
     // base (the `<base>` URL); an empty action submits to the
     // effective base itself.
@@ -6491,7 +6607,12 @@ fn start_navigation_with_body(
     // `handle_single_command`), so the shell never waits on a
     // stream that will never come.
     state.pending_download = None;
+    kill_all_frames(state);
+    if let Some(context) = state.pending_frame_context.take() { apply_frame_context(state, context); }
+    state.document_url = url.clone();
+    state.document_origin = compute_document_origin(state, &url);
     state.nav_epoch += 1;
+    state.parent_nav_epoch.store(state.nav_epoch, std::sync::atomic::Ordering::SeqCst);
     let epoch = state.nav_epoch;
     // Record 166: the service worker manager learns the
     // client URL + controller before the load starts (so
@@ -6604,11 +6725,11 @@ fn start_navigation_with_body(
     state.host.lock().unwrap().clear_animations();
     if let Some(backend) = &state.fetch_backend {
         backend.set_epoch(epoch);
-        backend.set_base_url(&url);
+        set_fetch_backend_for_navigation(state, backend, &url);
     }
     if let Some(backend) = &state.sw_bypass_backend {
         backend.set_epoch(epoch);
-        backend.set_base_url(&url);
+        set_fetch_backend_for_navigation(state, backend, &url);
     }
     // Fresh realm per navigation (fresh globals, fresh wrapper
     // cache, cleared queues, bumped epoch). A failed recreation
@@ -6631,10 +6752,10 @@ fn start_navigation_with_body(
         }
     }
     if let Some(backend) = &state.fetch_backend {
-        backend.set_base_url(&url);
+        set_fetch_backend_for_navigation(state, backend, &url);
     }
     if let Some(backend) = &state.sw_bypass_backend {
-        backend.set_base_url(&url);
+        set_fetch_backend_for_navigation(state, backend, &url);
     }
     eprintln!("[pluto] worker fetching {url} (epoch {epoch})");
     // The host's viewport / element state for this navigation; the
@@ -6646,6 +6767,11 @@ fn start_navigation_with_body(
         let mut host = state.host.lock().unwrap();
         host.set_viewport(state.css_viewport());
         host.begin_navigation(&url);
+        host.set_document_origin_override(Some(state.document_origin.clone()));
+        host.set_resolution_base(resolution_base_for_navigation(state, &url));
+        host.set_frame_sandbox_tokens(state.frame_sandbox.present, state.frame_sandbox.tokens());
+        host.set_frame_tree_info(state.frame_context.as_ref().map(|c| pluto_js::host::FrameTreeInfo { parent_origin: c.parent_origin.clone(), top_origin: c.top_origin.clone(), depth: c.depth }));
+        if let Some(context) = &state.frame_context { host.set_window_name_from_frame(&context.name); }
         host.set_element_state(state.element_state.clone());
     }
     let fetch_source = state.fetch_source.clone();
@@ -6674,6 +6800,7 @@ fn start_navigation_with_body(
         // Record 150: the load sends a first-paint partial
         // document here when `<body>` is created, mid-stream.
         partial_tx: Some(outcome_tx.clone()),
+        frame: frame_load_context(state, &url),
     };
     let tab_id = state.tab_id;
     let scripting = state.scripting;
@@ -6686,9 +6813,12 @@ fn start_navigation_with_body(
         .as_ref()
         .map(|doc| doc.base_url().to_string())
         .unwrap_or_default();
+    let srcdoc = if url == "about:srcdoc" { state.pending_srcdoc.take() } else { None };
     let handle = tokio::task::spawn_local(async move {
         let hooks = crate::js_host::LoadHooks::with_scripting(epoch, exec_tx, host, scripting);
-        let outcome = page::load_page_cancellable_with_hooks(
+        let outcome = if let Some((html, base_url)) = srcdoc {
+            page::load_html_document(&fetch_source, html, "about:srcdoc".to_string(), base_url, token, Some(Box::new(hooks)), sinks, tab_id, epoch, viewport).await
+        } else { page::load_page_cancellable_with_hooks(
             &fetch_source,
             url.clone(),
             token,
@@ -6701,7 +6831,7 @@ fn start_navigation_with_body(
             &referrer,
             no_referrer,
         )
-        .await;
+        .await };
         let outcome = match outcome {
             Ok(page::PageLoad::Document(document, final_url)) => LoadOutcome::Loaded {
                 epoch,
@@ -6883,6 +7013,8 @@ async fn handle_nav_outcome(
                 std::time::Instant::now(),
             )
             .await;
+            emit_frame_loaded(state, events, &final_url, epoch).await;
+            sync_frames(state, events).await;
             // Stage 16 Phase 3, Rec 8 (finisher): a traversal's
             // `popstate` fires after the commit — the state was
             // restored into the fresh realm at navigation start.
@@ -6959,6 +7091,7 @@ async fn handle_nav_outcome(
                 std::time::Instant::now(),
             )
             .await;
+            emit_frame_loaded(state, events, &url, epoch).await;
             let _ = emit_tab(events, RendererToBrowser::LoadFailed { url, reason, epoch }).await;
         }
         LoadOutcome::Partial { .. } => {
@@ -7093,69 +7226,85 @@ fn maybe_request_font_faces(state: &mut TabState) {
         if count >= 16 {
             break;
         }
-        let Some(src) = face.src.as_ref() else {
+        // Stage 3: choose by decodability, not author order —
+        // local first, then TTF/OTF, WOFF1, unknown, WOFF2 last
+        // (no offline WOFF2 decoder; a WOFF2-only face is fetched
+        // and then reported errored by the registry, honestly).
+        let Some(source) = face.best_source() else {
             continue;
         };
-        let Some(raw) = parse_font_src_url(src) else {
-            continue;
-        };
-        let Ok(url) = resolve_font_url(&base_url, &raw) else {
-            continue;
-        };
-        if !state.font_fetch_urls.insert(url.clone()) {
-            continue;
-        }
-        count += 1;
-        // Record 176: `document.fonts` tracks the face from
-        // request to outcome.
-        state.font_inflight += 1;
-        state.font_face_status.push((
-            url.clone(),
-            face.family.clone().unwrap_or_default(),
-            "loading".to_string(),
-        ));
-        let request = page::font_resource_request(&url, &origin_url, state.tab_id, state.nav_epoch);
-        let fetch = state.fetch_source.clone();
-        let cancel = state.nav_cancel.clone().unwrap_or_default();
-        let epoch = state.nav_epoch;
-        let tx = state.font_outcome_tx.clone();
-        tokio::task::spawn(async move {
-            let outcome = match fetch.fetch_with(request, cancel).await {
-                Ok(response) => {
-                    if response.body.len() > 10 * 1024 * 1024 {
-                        FontOutcome::Failed { url, epoch }
-                    } else {
-                        FontOutcome::Loaded {
-                            url,
-                            epoch,
-                            bytes: response.body,
-                        }
-                    }
+        match source {
+            pluto_css::FontFaceSource::Local(local_name) => {
+                // No fetch: the descriptor family aliases an
+                // installed family. Dedup by a local: key.
+                let key = format!(
+                    "local:{local_name}|{:?}|{:?}|{:?}|{:?}",
+                    face.family, face.weight, face.style, face.unicode_range
+                );
+                if !state.font_fetch_urls.insert(key.clone()) {
+                    continue;
                 }
-                Err(_) => FontOutcome::Failed { url, epoch },
-            };
-            let _ = tx.send(outcome);
-        });
+                count += 1;
+                state.font_face_status.push((
+                    key,
+                    face.family.clone().unwrap_or_default(),
+                    "loaded".to_string(),
+                ));
+                state
+                    .pending_fonts
+                    .push(web_font_input(face, Some(local_name), Vec::new()));
+                state.resource_layout_pending = true;
+            }
+            pluto_css::FontFaceSource::Url { url: raw, .. } => {
+                let Ok(url) = resolve_font_url(&base_url, &raw) else {
+                    continue;
+                };
+                // Dedup by URL + descriptors: one file can back
+                // several faces (weights/subsets).
+                let dedup_key = format!(
+                    "{url}|{:?}|{:?}|{:?}|{:?}",
+                    face.family, face.weight, face.style, face.unicode_range
+                );
+                if !state.font_fetch_urls.insert(dedup_key) {
+                    continue;
+                }
+                count += 1;
+                // Record 176: `document.fonts` tracks the face from
+                // request to outcome.
+                state.font_inflight += 1;
+                state.font_face_status.push((
+                    url.clone(),
+                    face.family.clone().unwrap_or_default(),
+                    "loading".to_string(),
+                ));
+                let request =
+                    page::font_resource_request(&url, &origin_url, state.tab_id, state.nav_epoch);
+                let fetch = state.fetch_source.clone();
+                let cancel = state.nav_cancel.clone().unwrap_or_default();
+                let epoch = state.nav_epoch;
+                let tx = state.font_outcome_tx.clone();
+                let face = face.clone();
+                tokio::task::spawn(async move {
+                    let outcome = match fetch.fetch_with(request, cancel).await {
+                        Ok(response) => {
+                            if response.body.len() > 10 * 1024 * 1024 {
+                                FontOutcome::Failed { url, epoch }
+                            } else {
+                                FontOutcome::Loaded {
+                                    url,
+                                    epoch,
+                                    face: web_font_input(&face, None, response.body),
+                                }
+                            }
+                        }
+                        Err(_) => FontOutcome::Failed { url, epoch },
+                    };
+                    let _ = tx.send(outcome);
+                });
+            }
+        }
     }
     publish_fonts_state(state);
-}
-
-/// First `url(...)` in a `@font-face` `src` list. `local(...)`
-/// sources are never fetched — the loop looks for `url(` only —
-/// and an empty `url()` is skipped.
-fn parse_font_src_url(src: &str) -> Option<String> {
-    let mut rest = src;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let pos = lower.find("url(")?;
-        let after = &rest[pos + 4..];
-        let end = after.find(')')?;
-        let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
-        if !inner.is_empty() {
-            return Some(inner.to_string());
-        }
-        rest = &after[end + 1..];
-    }
 }
 
 /// Resolve a font URL against the document base. Absolute URLs
@@ -7175,8 +7324,22 @@ fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
     // Record 176: the outcome settles one in-flight face for
     // `document.fonts` (only in its own epoch — a stale
     // outcome was already zeroed by the navigation reset).
+    // Stage 3: a face whose bytes cannot be decoded (WOFF2-only,
+    // malformed) is an error for `document.fonts`, not a load —
+    // check before reporting status. Registration itself happens
+    // in the layout actor via `load_web_fonts`.
+    let decode_error = match &outcome {
+        FontOutcome::Loaded { face, .. } if face.local_name.is_none() => {
+            pluto_layout::decode_font_bytes(&face.bytes).err()
+        }
+        _ => None,
+    };
     let (url, epoch, status) = match &outcome {
-        FontOutcome::Loaded { url, epoch, .. } => (url.clone(), *epoch, "loaded"),
+        FontOutcome::Loaded { url, epoch, .. } => (
+            url.clone(),
+            *epoch,
+            if decode_error.is_some() { "error" } else { "loaded" },
+        ),
         FontOutcome::Failed { url, epoch } => (url.clone(), *epoch, "error"),
     };
     if epoch == state.nav_epoch {
@@ -7188,12 +7351,17 @@ fn handle_font_outcome(state: &mut TabState, outcome: FontOutcome) {
         }
     }
     match outcome {
-        FontOutcome::Loaded { url, epoch, bytes } => {
+        FontOutcome::Loaded { url, epoch, face } => {
             if epoch != state.nav_epoch {
                 return;
             }
+            if let Some(e) = &decode_error {
+                eprintln!("[pluto] font not loaded ({url}): {e}");
+                publish_fonts_state(state);
+                return;
+            }
             eprintln!("[pluto] font loaded: {url}");
-            state.pending_fonts.push(bytes);
+            state.pending_fonts.push(face);
             // Record 153: resource-triggered — the tick
             // coalesces a burst of landed faces into one
             // relayout instead of one full rebuild per face.
@@ -8443,7 +8611,7 @@ async fn submit(
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     display: Arc<DisplayList>,
 ) -> bool {
-    // Perf (Stage 8 Rec 5): the postcard encode is the IPC cost.
+    let display = composite_frames(state, events, display).await;
     let started = std::time::Instant::now();
     let bytes = display.to_bytes();
     perf::record_span(
@@ -8512,6 +8680,7 @@ async fn submit_layout(
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     display: Arc<DisplayList>,
 ) -> bool {
+    let display = composite_frames(state, events, display).await;
     let bytes = display.to_bytes();
     let hash = display_bytes_hash(&bytes);
     let identical = state.last_submitted_hash == Some((state.nav_epoch, hash));
@@ -8564,7 +8733,9 @@ async fn submit_if_changed(
     display: Arc<DisplayList>,
 ) -> bool {
     let nav_epoch = state.nav_epoch;
-    if let Some((epoch, last)) = &state.last_submitted_display
+    let display = composite_frames(state, events, display).await;
+    if !has_live_frame_display(state)
+        && let Some((epoch, last)) = &state.last_submitted_display
         && *epoch == nav_epoch
         && Arc::ptr_eq(last, &display)
     {
@@ -8600,7 +8771,7 @@ async fn submit_if_changed(
         }
         return true;
     }
-    submit(state, events, display).await
+    submit_encoded(state, events, display, bytes, hash).await
 }
 
 /// Re-collect the display list from the retained tree and submit
@@ -9099,6 +9270,7 @@ async fn layout_and_submit(
             }
             let submit_started = std::time::Instant::now();
             let submitted = submit_layout(state, events, display).await;
+            if submitted { sync_frames(state, events).await; }
             // Stage 11 Rec 8: the title is emitted here, after
             // the submit, coalesced to one event per frame at
             // most — only when it changed since the last submit.
@@ -9592,6 +9764,7 @@ async fn handle_input(
     events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
     event: InputEvent,
 ) {
+    if forward_input_to_frame(state, &event) { return; }
     match event {
         InputEvent::Pointer {
             kind,
@@ -10257,7 +10430,7 @@ async fn handle_pointer_up(
                 .to_ascii_lowercase()
                 .starts_with("javascript:")
         {
-            start_navigation(state, url);
+            if !handle_frame_link_target(state, events, target, &url).await { start_navigation(state, url); }
         }
     } else if let Some(js) = state.tab_js.as_mut() {
         // Stage 12 Rec 7: a typed mouse event, so the click
@@ -10787,6 +10960,7 @@ fn walk_focusable(dom: &pluto_html::Dom, id: NodeId, out: &mut Vec<NodeId>) {
 }
 
 fn is_focusable(dom: &pluto_html::Dom, id: NodeId) -> bool {
+    if dom.tag(id) == Some("iframe") { return true; }
     // Stage 13 Rec 3: disabled controls are never focusable —
     // not by click, not by Tab, not by `focus()`.
     if dom.is_control_disabled(id) {
@@ -10988,18 +11162,742 @@ async fn set_zoom(
         return;
     }
     state.zoom = factor;
+    state.element_state.device_pixel_ratio = state.device_pixel_ratio();
     let css = state.css_viewport();
     state.host.lock().unwrap().set_viewport(css);
+    let dpr = state.device_pixel_ratio();
     if let Some(js) = state.tab_js.as_mut() {
         js.set_viewport(css.0, css.1);
-        // Record 155: devicePixelRatio tracks zoom.
-        js.set_device_pixel_ratio(factor);
+        // devicePixelRatio = zoom x display scale.
+        js.set_device_pixel_ratio(dpr);
     }
     state.host.lock().unwrap().set_animation_viewport(css);
+    for frame in state.frames.values() {
+        let _ = frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetZoom { factor, epoch: 0 }));
+        let _ = frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::Resize { width: frame.size.0 * factor, height: frame.size.1 * factor }));
+    }
     if state.has_document {
         eprintln!("[pluto] worker zoom set to {factor}, re-layout");
         layout_and_submit(state, events, None, false, std::time::Instant::now()).await;
     }
+}
+
+/// Apply a display scale (device px per logical px): clamp,
+/// record, re-point JS + style state at the new
+/// devicePixelRatio (zoom x scale), forward to child frames,
+/// and re-lay out so resolution media queries re-evaluate.
+/// The CSS viewport does not move. A no-op when unchanged.
+async fn set_display_scale(
+    state: &mut TabState,
+    events: &tokio::sync::mpsc::Sender<RendererToBrowser>,
+    scale: f32,
+) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.1, 16.0)
+    } else {
+        1.0
+    };
+    if scale == state.display_scale {
+        return;
+    }
+    state.display_scale = scale;
+    state.element_state.device_pixel_ratio = state.device_pixel_ratio();
+    let dpr = state.device_pixel_ratio();
+    if let Some(js) = state.tab_js.as_mut() {
+        js.set_device_pixel_ratio(dpr);
+    }
+    forward_to_frames(state, BrowserToRenderer::SetDisplayScale { scale });
+    if state.has_document {
+        eprintln!("[pluto] worker display scale set to {scale}, re-layout");
+        layout_and_submit(state, events, None, false, std::time::Instant::now()).await;
+    }
+}
+
+
+// ---- Stage 4 nested browsing contexts ----
+struct FrameState {
+    spec: crate::frames::FrameSpec,
+    last_spec_key: String,
+    override_source: bool,
+    context: FrameContext,
+    effective_sandbox: crate::frames::SandboxFlags,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<FrameCmd>,
+    generation: u64,
+    rect: Option<[f32;4]>,
+    size: (f32,f32),
+    display: Option<DisplayList>,
+    remap: HashMap<ResourceId, ResourceId>,
+    pending_resources: Vec<(ResourceId, Resource)>,
+    scroll: (f32,f32),
+    url: String,
+    origin: String,
+    loaded: bool,
+    name: String,
+    alive: bool,
+    scripting: bool,
+}
+enum FrameCmd { Browser(BrowserToRenderer), Shutdown }
+struct FrameEvent { node: NodeId, generation: u64, event: Option<RendererToBrowser>, closed: Option<String> }
+fn frame_event(node: NodeId, generation: u64, event: RendererToBrowser) -> FrameEvent { FrameEvent{node,generation,event:Some(event),closed:None} }
+fn apply_frame_context(state: &mut TabState, context: FrameContext) {
+    state.frame_sandbox = crate::frames::SandboxFlags::from_context(&context);
+    state.frame_allow = context.allow.clone();
+    state.frame_name = context.name.clone();
+    {
+        let mut host = state.host.lock().unwrap();
+        host.set_frame_tree_info(Some(pluto_js::host::FrameTreeInfo{parent_origin:context.parent_origin.clone(),top_origin:context.top_origin.clone(),depth:context.depth}));
+        host.set_frame_sandbox_tokens(state.frame_sandbox.present, state.frame_sandbox.tokens());
+        host.set_window_name_from_frame(&context.name);
+    }
+    state.frame_context = Some(context);
+}
+fn compute_document_origin(state: &TabState, url: &str) -> String {
+    if let Some(context) = &state.frame_context {
+        if !state.frame_sandbox.same_origin_allowed() { return "null".to_string(); }
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("data:") { return "null".to_string(); }
+        if url.eq_ignore_ascii_case("about:blank") || url.eq_ignore_ascii_case("about:srcdoc") {
+            if state.document_url.is_empty() || state.nav_epoch == 0 { return context.parent_origin.clone(); }
+            return state.document_origin.clone();
+        }
+        return origin_of(url);
+    }
+    Origin::for_document(url, None, false).serialize()
+}
+fn resolution_base_for_navigation(state: &TabState, url: &str) -> Option<String> {
+    let context = state.frame_context.as_ref()?;
+    if url.eq_ignore_ascii_case("about:blank") || url.eq_ignore_ascii_case("about:srcdoc") {
+        if let Some(doc) = &state.document { return Some(doc.effective_base_url().to_string()); }
+        return Some(context.parent_base_url.clone());
+    }
+    None
+}
+fn frame_load_context(state: &TabState, url: &str) -> Option<page::FrameLoadContext> {
+    let context = state.frame_context.as_ref()?;
+    Some(page::FrameLoadContext{
+        ancestor_origins: context.ancestor_origins.clone(),
+        resolution_base_url: resolution_base_for_navigation(state,url),
+        document_origin: Some(state.document_origin.clone()),
+        allow_downloads: !state.frame_sandbox.present || state.frame_sandbox.allow_downloads,
+    })
+}
+fn set_fetch_backend_for_navigation(state: &TabState, backend: &crate::js_host::PlutoFetchBackend, url: &str) {
+    let effective = resolution_base_for_navigation(state,url).unwrap_or_else(|| url.to_string());
+    backend.set_document_origin_serialized(url,&effective,&state.document_origin);
+}
+async fn emit_frame_loaded(state: &TabState, events: &tokio::sync::mpsc::Sender<RendererToBrowser>, url: &str, epoch: u64) {
+    if state.frame_context.is_some() { let _ = emit_tab(events, RendererToBrowser::FrameLoaded{url:url.to_string(),epoch}).await; }
+}
+fn kill_all_frames(state: &mut TabState) {
+    for (_,frame) in state.frames.drain() { let _ = frame.cmd_tx.send(FrameCmd::Shutdown); }
+    state.focused_frame=None; state.hover_frame=None;
+    state.frame_download_routes.clear(); state.frame_websocket_routes.clear(); state.frame_open_routes.clear();
+}
+fn forward_to_frames(state: &TabState, cmd: BrowserToRenderer) {
+    for frame in state.frames.values() { let _ = frame.cmd_tx.send(FrameCmd::Browser(cmd.clone())); }
+}
+fn namespace_frame_id(frame_id: u64, original: u64) -> u64 { (frame_id<<32) | (original & 0xffff_ffff) }
+fn denamespace_frame_id(id: u64) -> u64 { id & 0xffff_ffff }
+fn route_frame_websocket_event(state: &TabState, socket_id: u64, event: &pluto_ipc::WebSocketEvent) -> bool {
+    let Some(node)=state.frame_websocket_routes.get(&socket_id) else {return false};
+    if let Some(frame)=state.frames.get(node) { let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::WebSocketEvent{socket_id:denamespace_frame_id(socket_id),event:event.clone()})); }
+    true
+}
+fn route_frame_download(state: &TabState, download_id: u64, accepted: bool) -> bool {
+    let Some(node)=state.frame_download_routes.get(&download_id) else {return false};
+    if let Some(frame)=state.frames.get(node) {
+        let cmd=if accepted{BrowserToRenderer::DownloadAccepted{download_id:denamespace_frame_id(download_id)}}else{BrowserToRenderer::DownloadCancelled{download_id:denamespace_frame_id(download_id)}};
+        let _=frame.cmd_tx.send(FrameCmd::Browser(cmd));
+    } true
+}
+fn route_frame_window_opened(state: &TabState, open_id: u64, tab_id: u64) -> bool {
+    let Some(node)=state.frame_open_routes.get(&open_id) else {return false};
+    if let Some(frame)=state.frames.get(node) { let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::WindowOpened{open_id:denamespace_frame_id(open_id),tab_id})); }
+    true
+}
+fn user_activated(state: &TabState) -> bool { state.tab_js.as_ref().is_some_and(|js| js.user_activation_is_active() || js.user_activation_has_been_active()) }
+fn frame_window_open_allowed(state: &TabState, req: &pluto_js::host::WindowOpenRequest) -> bool {
+    if state.frame_context.is_none() { return true; }
+    let target=req.target.to_ascii_lowercase();
+    if target=="_top" || target=="_parent" {
+        if !state.frame_sandbox.top_navigation_allowed(user_activated(state)) { eprintln!("[pluto] top navigation blocked by sandbox"); return false; }
+        return true;
+    }
+    if !state.frame_sandbox.popups_allowed() { eprintln!("[pluto] popup blocked by sandbox"); return false; }
+    true
+}
+fn drain_frame_host_requests(state: &mut TabState) {
+    let (messages,parent_messages,navigations,top_navigations) = {
+        let mut host=state.host.lock().unwrap();
+        (host.take_pending_frame_messages(),host.take_pending_parent_messages(),host.take_pending_frame_navigations(),host.take_pending_top_navigations())
+    };
+    for (node,data_json,target_origin,source_origin) in messages {
+        if let Some(frame)=state.frames.get(&node) { let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::FramePostMessage{data_json,target_origin,source_origin,source_is_parent:true})); }
+    }
+    for (node,url) in navigations { navigate_frame(state,node,url,true); }
+    state.staged_parent_messages.extend(parent_messages);
+    state.staged_top_navigations.extend(top_navigations);
+}
+async fn drain_staged_frame_requests(state: &mut TabState, events: &tokio::sync::mpsc::Sender<RendererToBrowser>) {
+    for (data_json,target_origin,source_origin,to_top) in std::mem::take(&mut state.staged_parent_messages) {
+        if state.frame_context.is_some() {
+            let _=emit_tab(events,RendererToBrowser::FramePostMessage{data_json,target_origin,source_origin,to_top}).await;
+        } else { eprintln!("[pluto] parent postMessage at top level dropped"); }
+    }
+    for url in std::mem::take(&mut state.staged_top_navigations) {
+        if state.frame_context.is_some() {
+            if !state.frame_sandbox.top_navigation_allowed(user_activated(state)) { eprintln!("[pluto] top navigation blocked by sandbox: {url}"); continue; }
+            let _=emit_tab(events,RendererToBrowser::WindowOpen{open_id:0,url,target:"_top".to_string(),noopener:false,noreferrer:false}).await;
+        } else { start_navigation(state,url); }
+    }
+}
+fn handle_incoming_frame_message(state: &mut TabState, data_json: String, target_origin: String, source_origin: String, _source_is_parent: bool) {
+    if !crate::frames::target_origin_allows(&target_origin,&state.document_origin) { return; }
+    if let Some(js)=state.tab_js.as_mut() {
+        let source=format!("typeof globalThis.__pluto_dispatch_parent_message + \":\" + (globalThis.__pluto_dispatch_parent_message && globalThis.__pluto_dispatch_parent_message({},{}))",serde_json::to_string(&data_json).unwrap_or_else(|_|"\"null\"".into()),serde_json::to_string(&source_origin).unwrap_or_else(|_|"\"null\"".into()));
+        let _=js.eval_value(&source);
+    }
+    drain_host_requests(state);
+}
+fn navigate_frame(state: &mut TabState, node: NodeId, url: String, override_source: bool) {
+    let Some(frame)=state.frames.get_mut(&node) else {return};
+    if override_source { frame.override_source=true; }
+    frame.loaded=false; frame.url=url.clone();
+    frame.origin=crate::frames::frame_document_origin(&crate::frames::FrameSource::Url(url.clone()),&state.document_origin,&frame.effective_sandbox);
+    update_frame_window_info(state,node);
+    if let Some(frame)=state.frames.get(&node) {
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::CommitNavigation{url,state_json:None,traversal:false,scroll:(0.0,0.0),no_referrer:false}));
+    }
+}
+fn update_frame_window_info(state: &TabState, node: NodeId) {
+    let info=state.frames.get(&node).map(|frame| pluto_js::host::FrameWindowInfo{
+        origin:frame.origin.clone(),url:frame.url.clone(),loaded:frame.loaded,
+        same_origin: frame.origin!="null" && frame.origin==state.document_origin && state.document_origin!="null",
+        name:frame.name.clone(),
+    });
+    state.host.lock().unwrap().set_frame_window_info(node,info);
+}
+fn has_live_frame_display(state: &TabState) -> bool { state.frames.values().any(|f| f.alive && f.display.is_some() && f.rect.is_some()) }
+async fn composite_frames(state: &mut TabState, events: &tokio::sync::mpsc::Sender<RendererToBrowser>, display: Arc<DisplayList>) -> Arc<DisplayList> {
+    if state.frames.is_empty() { return display; }
+    // Announce pending child resources first.
+    let mut pending=Vec::new();
+    for frame in state.frames.values_mut() { pending.append(&mut frame.pending_resources); }
+    for (id,resource) in pending {
+        let _=emit_tab(events,RendererToBrowser::ResourceReady{epoch:state.nav_epoch,resource_id:id,resource}).await;
+    }
+    if !has_live_frame_display(state) { return display; }
+    let mut out=(*display).clone();
+    let zoom=state.zoom;
+    for (node,frame) in state.frames.iter() {
+        let (Some(child),Some(rect))=(frame.display.as_ref(),frame.rect) else {continue};
+        if !frame.alive {continue;}
+        let clip=[rect[0]*zoom,rect[1]*zoom,rect[2]*zoom,rect[3]*zoom];
+        let origin=((rect[0]-frame.scroll.0)*zoom,(rect[1]-frame.scroll.1)*zoom);
+        // Splice at the iframe's paint-order marker so later
+        // siblings paint over the frame. No marker = hidden /
+        // display:none iframe: do not composite (appending
+        // would paint a hidden frame over the page).
+        crate::frames::splice_frame_list_at_marker(
+            &mut out,child,clip,origin,&frame.remap,
+            pluto_layout::LayoutTree::dom_key(*node),
+        );
+    }
+    Arc::new(out)
+}
+
+
+async fn sync_frames(state: &mut TabState, events: &tokio::sync::mpsc::Sender<RendererToBrowser>) {
+    if state.document_epoch != Some(state.nav_epoch) { return; }
+    let (dom, base_url) = {
+        let host=state.host.lock().unwrap();
+        (host.dom_snapshot(), host.effective_base_url().unwrap_or_else(|| state.document_url.clone()))
+    };
+    let specs=crate::frames::discover_frames(&dom,&base_url);
+    let depth=state.frame_context.as_ref().map(|c|c.depth).unwrap_or(0);
+    let mut seen=HashSet::new();
+    for spec in specs {
+        seen.insert(spec.node);
+        // Rect query (layout actor retained tree).
+        let rect={
+            let (tx,rx)=oneshot::channel();
+            if state.layout_tx.send(LayoutJob::NodeRect{id:spec.node,reply:tx}).is_ok() {
+                rx.await.ok().flatten().map(|g|[g.x as f32,g.y as f32,g.width as f32,g.height as f32])
+            } else {None}
+        };
+        if depth+1>crate::frames::MAX_FRAME_DEPTH {
+            eprintln!("[pluto] iframe depth cap {} reached; frame not spawned",crate::frames::MAX_FRAME_DEPTH);
+            state.host.lock().unwrap().set_frame_window_info(spec.node,None);
+            continue;
+        }
+        if spec.loading_lazy {
+            if let Some(rect)=rect {
+                let (vx,vy)=state.viewport_scroll; let (vw,vh)=state.css_viewport();
+                let near=rect[0]+rect[2]>vx-200.0 && rect[0]<vx+vw+200.0 && rect[1]+rect[3]>vy-200.0 && rect[1]<vy+vh+200.0;
+                if !near && !state.frames.contains_key(&spec.node) { continue; }
+            }
+        }
+        let effective=crate::frames::SandboxFlags::inherit(&state.frame_sandbox,&spec.sandbox);
+        let scripting=state.scripting && effective.scripts_allowed();
+        let load_key=spec.load_key();
+        let existing=state.frames.get(&spec.node).map(|f|(f.last_spec_key.clone(),f.override_source,f.scripting,f.size,f.rect));
+        match existing {
+            None => {
+                spawn_frame(state,spec,rect,effective,scripting,base_url.clone());
+            }
+            Some((last_key,override_source,old_scripting,old_size,old_rect)) => {
+                let size=rect.map(|r|(r[2].max(1.0),r[3].max(1.0))).unwrap_or(spec.initial_size());
+                let mut respawn=false;
+                if let Some(frame)=state.frames.get_mut(&spec.node) {
+                    frame.rect=rect.or(frame.rect);
+                    if size!=old_size { frame.size=size; let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::Resize{width:size.0*state.zoom,height:size.1*state.zoom})); }
+                    frame.spec=spec.clone();
+                }
+                if scripting!=old_scripting { respawn=true; }
+                if load_key!=last_key {
+                    if let Some(frame)=state.frames.get_mut(&spec.node) { frame.last_spec_key=load_key.clone(); frame.override_source=false; }
+                    if respawn {
+                        kill_frame(state,spec.node);
+                        spawn_frame(state,spec,rect,effective,scripting,base_url.clone());
+                    } else {
+                        send_frame_context(state,spec.node,&spec,&effective);
+                        navigate_frame_source(state,spec.node,&spec);
+                    }
+                } else if respawn {
+                    kill_frame(state,spec.node);
+                    spawn_frame(state,spec,rect,effective,scripting,base_url.clone());
+                } else {
+                    // Name/allow updates without reload.
+                    if let Some(frame)=state.frames.get_mut(&spec.node) { frame.name=spec.name.clone(); }
+                    update_frame_window_info(state,spec.node);
+                }
+                let _=(override_source,old_rect);
+            }
+        }
+    }
+    let removed:Vec<NodeId>=state.frames.keys().copied().filter(|n|!seen.contains(n)).collect();
+    for node in removed { kill_frame(state,node); state.host.lock().unwrap().set_frame_window_info(node,None); }
+    if !state.frames.is_empty() {
+        if let Some(display)=state.last_display.clone() { submit_if_changed(state,events,display).await; }
+    }
+}
+fn kill_frame(state: &mut TabState, node: NodeId) {
+    if let Some(frame)=state.frames.remove(&node) { let _=frame.cmd_tx.send(FrameCmd::Shutdown); }
+    if state.focused_frame==Some(node){state.focused_frame=None;}
+    if state.hover_frame==Some(node){state.hover_frame=None;}
+}
+fn make_frame_context(state: &mut TabState, spec: &crate::frames::FrameSpec, effective: &crate::frames::SandboxFlags, base_url: &str) -> FrameContext {
+    let frame_id=state.next_frame_id; state.next_frame_id+=1;
+    let depth=state.frame_context.as_ref().map(|c|c.depth).unwrap_or(0)+1;
+    let mut ancestors=vec![state.document_origin.clone()];
+    if let Some(parent)=&state.frame_context { ancestors.extend(parent.ancestor_origins.clone()); }
+    let top_origin=state.frame_context.as_ref().map(|c|c.top_origin.clone()).unwrap_or_else(||state.document_origin.clone());
+    let mut allow=spec.allow.clone();
+    if spec.allowfullscreen { if !allow.is_empty(){allow.push_str("; ");} allow.push_str("fullscreen"); }
+    FrameContext{frame_id,depth,parent_origin:state.document_origin.clone(),top_origin,ancestor_origins:ancestors,sandbox_tokens:effective.tokens(),sandboxed:effective.present,allow,name:spec.name.clone(),parent_base_url:base_url.to_string()}
+}
+fn send_frame_context(state: &mut TabState, node: NodeId, spec: &crate::frames::FrameSpec, effective: &crate::frames::SandboxFlags) {
+    let base=state.host.lock().unwrap().effective_base_url().unwrap_or_else(||state.document_url.clone());
+    let mut context=make_frame_context(state,spec,effective,&base);
+    if let Some(frame)=state.frames.get_mut(&node) {
+        context.frame_id=frame.context.frame_id;
+        frame.context=context.clone(); frame.effective_sandbox=effective.clone();
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetFrameContext{context}));
+    }
+}
+fn navigate_frame_source(state: &mut TabState, node: NodeId, spec: &crate::frames::FrameSpec) {
+    let (url,origin,loaded) = match &spec.source {
+        crate::frames::FrameSource::Url(url)=>(url.clone(),crate::frames::frame_document_origin(&spec.source,&state.document_origin,&state.frames.get(&node).map(|f|f.effective_sandbox.clone()).unwrap_or_default()),false),
+        crate::frames::FrameSource::Srcdoc(_)=>("about:srcdoc".to_string(),crate::frames::frame_document_origin(&spec.source,&state.document_origin,&state.frames.get(&node).map(|f|f.effective_sandbox.clone()).unwrap_or_default()),false),
+        crate::frames::FrameSource::Blank=>("about:blank".to_string(),crate::frames::frame_document_origin(&spec.source,&state.document_origin,&state.frames.get(&node).map(|f|f.effective_sandbox.clone()).unwrap_or_default()),false),
+    };
+    if let Some(frame)=state.frames.get_mut(&node) { frame.url=url; frame.origin=origin; frame.loaded=loaded; frame.scroll=(0.0,0.0); frame.display=None; }
+    update_frame_window_info(state,node);
+    let base=state.host.lock().unwrap().effective_base_url().unwrap_or_else(||state.document_url.clone());
+    if let Some(frame)=state.frames.get(&node) {
+        let cmd=match &spec.source {
+            crate::frames::FrameSource::Srcdoc(html)=>BrowserToRenderer::CommitSrcdoc{html:html.clone(),base_url:base},
+            crate::frames::FrameSource::Url(url)=>BrowserToRenderer::CommitNavigation{url:url.clone(),state_json:None,traversal:false,scroll:(0.0,0.0),no_referrer:!spec.referrer_policy.is_empty() && spec.referrer_policy.eq_ignore_ascii_case("no-referrer")},
+            crate::frames::FrameSource::Blank=>BrowserToRenderer::CommitNavigation{url:"about:blank".to_string(),state_json:None,traversal:false,scroll:(0.0,0.0),no_referrer:false},
+        };
+        let _=frame.cmd_tx.send(FrameCmd::Browser(cmd));
+    }
+}
+fn spawn_frame(state: &mut TabState, spec: crate::frames::FrameSpec, rect: Option<[f32;4]>, effective: crate::frames::SandboxFlags, scripting: bool, base_url: String) {
+    let context=make_frame_context(state,&spec,&effective,&base_url);
+    let size=rect.map(|r|(r[2].max(1.0),r[3].max(1.0))).unwrap_or(spec.initial_size());
+    let (cmd_tx,cmd_rx)=tokio::sync::mpsc::unbounded_channel();
+    let generation=context.frame_id;
+    let origin=crate::frames::frame_document_origin(&spec.source,&state.document_origin,&effective);
+    let url=match &spec.source{crate::frames::FrameSource::Url(u)=>u.clone(),crate::frames::FrameSource::Srcdoc(_)=>"about:srcdoc".into(),crate::frames::FrameSource::Blank=>"about:blank".into()};
+    let frame=FrameState{spec:spec.clone(),last_spec_key:spec.load_key(),override_source:false,context:context.clone(),effective_sandbox:effective,cmd_tx,generation,rect,size,display:None,remap:HashMap::new(),pending_resources:Vec::new(),scroll:(0.0,0.0),url,origin,loaded:false,name:spec.name.clone(),alive:true,scripting};
+    state.frames.insert(spec.node,frame);
+    update_frame_window_info(state,spec.node);
+    let driver=FrameDriverConfig{
+        node:spec.node,generation,context:context.clone(),scripting,size,zoom:state.zoom,theme_dark:state.theme==Theme::Dark,
+        visible:state.is_visible(),tab_visible:state.tab_visible,focused:state.window_focused,
+        fetch_source:state.fetch_source.clone(),parent_tab_id:state.tab_id,parent_epoch:Arc::clone(&state.parent_nav_epoch),
+        top_origin:context.top_origin.clone(),event_tx:state.frame_event_tx.clone(),
+    };
+    tokio::task::spawn_local(frame_driver(driver,cmd_rx));
+    // Initial commands queue in order behind spawn in driver.
+    if let Some(frame)=state.frames.get(&spec.node) {
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetFrameContext{context}));
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::Resize{width:size.0*state.zoom,height:size.1*state.zoom}));
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetZoom{factor:state.zoom,epoch:0}));
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetDisplayScale{scale:state.display_scale}));
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetVisible{visible:state.is_visible()}));
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetTabVisible{visible:state.tab_visible}));
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetFocused{focused:state.window_focused}));
+        let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetTheme{dark:state.theme==Theme::Dark}));
+    }
+    navigate_frame_source(state,spec.node,&spec);
+}
+#[allow(dead_code)]
+struct FrameDriverConfig{
+    node:NodeId,generation:u64,context:FrameContext,scripting:bool,size:(f32,f32),zoom:f32,theme_dark:bool,visible:bool,tab_visible:bool,focused:bool,
+    fetch_source:crate::broker::FetchSource,parent_tab_id:u64,parent_epoch:Arc<std::sync::atomic::AtomicU64>,top_origin:String,
+    event_tx:tokio::sync::mpsc::UnboundedSender<FrameEvent>,
+}
+async fn spawn_frame_process(config:&FrameDriverConfig) -> Result<crate::renderer_process::RendererProcess,String> {
+    #[cfg(feature="tok-js")]
+    {
+        use pluto_js::tok_worker::RendererSpawnMode;
+        match pluto_js::tok_worker::renderer_spawn_mode() {
+            RendererSpawnMode::Helper=>{
+                let tab_id=config.context.frame_id;
+                let scripting=config.scripting;
+                // Helper spawn blocks on socket; run on blocking thread.
+                let transport=tokio::task::spawn_blocking(move||pluto_js::tok_worker::spawn_renderer_transport(tab_id,scripting)).await.map_err(|e|e.to_string())??;
+                return crate::renderer_process::RendererProcess::from_stream(transport.stream,transport.terminate).await.map_err(|e|e.to_string());
+            }
+            RendererSpawnMode::Unavailable=>return Err("frame spawn unavailable: sandboxed renderer has no spawn helper".to_string()),
+            RendererSpawnMode::Direct=>{}
+        }
+    }
+    let exe=std::env::var_os("PLUTO_RENDERER_EXE").map(std::path::PathBuf::from).or_else(||std::env::current_exe().ok()).ok_or_else(||"cannot find renderer executable".to_string())?;
+    let mut envs:Vec<(String,String)>=Vec::new();
+    for key in ["HOME","PLUTO_JS_ENGINE","PLUTO_TOK_SNAPSHOT_FILE","PLUTO_RENDERER_EXE","PLUTO_TOK_WORKER_EXE","TZ","LANG","LC_ALL","LC_CTYPE"] {
+        if let Ok(value)=std::env::var(key){envs.push((key.to_string(),value));}
+    }
+    let env_refs:Vec<(&str,&str)>=envs.iter().map(|(k,v)|(k.as_str(),v.as_str())).collect();
+    crate::renderer_process::RendererProcess::spawn_with_engine(&exe,&env_refs,config.context.frame_id,config.scripting,true).await.map_err(|e|e.to_string())
+}
+async fn frame_driver(config:FrameDriverConfig, mut cmd_rx:tokio::sync::mpsc::UnboundedReceiver<FrameCmd>) {
+    let mut child=match spawn_frame_process(&config).await {
+        Ok(child)=>child,
+        Err(reason)=>{ let _=config.event_tx.send(FrameEvent{node:config.node,generation:config.generation,event:None,closed:Some(reason)}); return; }
+    };
+    let (fetch_tx,mut fetch_rx)=tokio::sync::mpsc::unbounded_channel::<ResourceEvent>();
+    let mut cancels:HashMap<u64,CancellationToken>=HashMap::new();
+    loop {
+        tokio::select!{
+            cmd=cmd_rx.recv()=>{
+                match cmd{
+                    Some(FrameCmd::Browser(message))=>{
+                        if child.send(&message).await.is_err(){break;}
+                    }
+                    Some(FrameCmd::Shutdown)|None=>{
+                        let _=child.send(&BrowserToRenderer::Shutdown).await;
+                        child.close().await;
+                        return;
+                    }
+                }
+            }
+            event=fetch_rx.recv()=>{
+                if let Some(event)=event {
+                    let terminal=matches!(event,ResourceEvent::Done{..}|ResourceEvent::Error{..}|ResourceEvent::Cancelled{..});
+                    let rid=event.request_id();
+                    if child.send(&BrowserToRenderer::ResourceEvent(event)).await.is_err(){break;}
+                    if terminal { cancels.remove(&rid); }
+                }
+            }
+            message=child.recv()=>{
+                match message{
+                    Ok(Some(RendererToBrowser::RequestResource(request)))=>{
+                        serve_frame_resource(&config,request,fetch_tx.clone(),&mut cancels);
+                    }
+                    Ok(Some(RendererToBrowser::CancelResource{request_id}))=>{
+                        if let Some(token)=cancels.remove(&request_id){token.cancel();}
+                    }
+                    Ok(Some(event))=>{
+                        let _=config.event_tx.send(frame_event(config.node,config.generation,event));
+                    }
+                    Ok(None)=>break,
+                    Err(e)=>{ let _=config.event_tx.send(FrameEvent{node:config.node,generation:config.generation,event:None,closed:Some(e.to_string())}); return; }
+                }
+            }
+        }
+    }
+    let _=config.event_tx.send(FrameEvent{node:config.node,generation:config.generation,event:None,closed:Some("frame renderer exited".to_string())});
+}
+fn serve_frame_resource(config:&FrameDriverConfig, mut request:ResourceRequest, fetch_tx:tokio::sync::mpsc::UnboundedSender<ResourceEvent>, cancels:&mut HashMap<u64,CancellationToken>) {
+    let child_request_id=request.request_id;
+    // Namespace into parent loader/broker key space: child ids restart per frame and collide with parent favicon/document ids.
+    request.request_id=0x8000_0000_0000_0000 | ((config.context.frame_id & 0x7fff_ffff) << 32) | (child_request_id & 0xffff_ffff);
+    request.tab_id=config.parent_tab_id;
+    request.epoch=config.parent_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    if request.destination==Destination::Document { request.destination=Destination::Iframe; }
+    request.top_level_site=config.top_origin.clone();
+    // Origin: keep child's stamped origin, except document navigation origin is target URL origin from navigate(); for srcdoc/blank/opaque subresources child fetch backend stamps document origin. Document request origin should be embedder for frame-src/CORS-ish checks.
+    if request.destination==Destination::Iframe { request.origin=config.context.parent_origin.clone(); }
+    let token=CancellationToken::new();
+    cancels.insert(child_request_id,token.clone());
+    let fetch=config.fetch_source.clone();
+    tokio::task::spawn_local(async move{
+        let (mut stream,stream_cancel)=fetch.fetch_stream(request,token.clone()).await;
+        loop{
+            tokio::select!{
+                _=token.cancelled()=>{ stream_cancel.cancel().await; let _=fetch_tx.send(ResourceEvent::Cancelled{request_id:child_request_id}); break; }
+                event=stream.recv()=>{
+                    let Some(event)=event else {break};
+                    let terminal=matches!(event,ResourceEvent::Done{..}|ResourceEvent::Error{..}|ResourceEvent::Cancelled{..});
+                    let _=fetch_tx.send(event.with_request_id(child_request_id));
+                    if terminal { stream_cancel.finish().await; break; }
+                }
+            }
+        }
+    });
+}
+
+
+async fn handle_frame_event(state:&mut TabState, events:&tokio::sync::mpsc::Sender<RendererToBrowser>, frame_event:FrameEvent) {
+    let node=frame_event.node;
+    let Some(frame)=state.frames.get(&node) else {return};
+    if frame.generation!=frame_event.generation {return;}
+    if let Some(reason)=frame_event.closed {
+        eprintln!("[pluto] iframe renderer closed: {reason}");
+        if let Some(frame)=state.frames.get_mut(&node){frame.alive=false;frame.display=None;frame.loaded=true;}
+        update_frame_window_info(state,node);
+        if let Some(js)=state.tab_js.as_mut(){js.dispatch_event(node,"load",false);}
+        if let Some(display)=state.last_display.clone(){submit_if_changed(state,events,display).await;}
+        return;
+    }
+    let Some(event)=frame_event.event else {return};
+    match event {
+        RendererToBrowser::DidCommit{url,..}=>{
+            if let Some(frame)=state.frames.get_mut(&node){
+                frame.url=url.clone(); frame.scroll=(0.0,0.0);
+                frame.origin=if !frame.effective_sandbox.same_origin_allowed(){"null".into()}else if url.eq_ignore_ascii_case("about:blank")||url.eq_ignore_ascii_case("about:srcdoc"){state.document_origin.clone()}else if url.to_ascii_lowercase().starts_with("data:"){"null".into()}else{origin_of(&url)};
+            }
+            update_frame_window_info(state,node);
+        }
+        RendererToBrowser::LoadFailed{url,reason,..}=>{
+            eprintln!("[pluto] iframe load failed {url}: {reason}");
+            if let Some(frame)=state.frames.get_mut(&node){frame.url=url;frame.display=None;}
+            update_frame_window_info(state,node);
+        }
+        RendererToBrowser::FrameLoaded{url,..}=>{
+            if let Some(frame)=state.frames.get_mut(&node){frame.loaded=true;frame.url=url;}
+            update_frame_window_info(state,node);
+            if let Some(js)=state.tab_js.as_mut(){js.dispatch_event(node,"load",false);}
+            drain_host_requests(state);
+        }
+        RendererToBrowser::SubmitDisplayList{bytes,..}=>{
+            match DisplayList::from_bytes(&bytes){
+                Ok(list)=>{ if let Some(frame)=state.frames.get_mut(&node){frame.display=Some(list);} }
+                Err(e)=>eprintln!("[pluto] iframe display list decode failed: {e:?}"),
+            }
+            if let Some(display)=state.last_display.clone(){submit_if_changed(state,events,display).await;}
+        }
+        RendererToBrowser::ResourceReady{resource_id,resource,..}=>{
+            let remapped={
+                let frame=state.frames.get_mut(&node).unwrap();
+                if let Some(id)=frame.remap.get(&resource_id){*id}else{
+                    let id=ResourceId(state.next_frame_resource_id); state.next_frame_resource_id=state.next_frame_resource_id.wrapping_add(1).max(0x8000_0000);
+                    frame.remap.insert(resource_id,id); id
+                }
+            };
+            if let Some(frame)=state.frames.get_mut(&node){frame.pending_resources.push((remapped,resource));}
+            if let Some(display)=state.last_display.clone(){submit_if_changed(state,events,display).await;}
+        }
+        RendererToBrowser::FramePostMessage{data_json,target_origin,source_origin,to_top}=>{
+            if to_top && state.frame_context.is_some() {
+                let _=emit_tab(events,RendererToBrowser::FramePostMessage{data_json,target_origin,source_origin,to_top:true}).await;
+            } else if crate::frames::target_origin_allows(&target_origin,&state.document_origin) {
+                if let Some(js)=state.tab_js.as_mut(){
+                    let handle=node.data().as_ffi().to_string();
+                    let source=format!("globalThis.__pluto_dispatch_frame_message && globalThis.__pluto_dispatch_frame_message({},{},{})",
+                        serde_json::to_string(&data_json).unwrap_or_else(|_|"\"null\"".into()),
+                        serde_json::to_string(&source_origin).unwrap_or_else(|_|"\"null\"".into()),
+                        serde_json::to_string(&handle).unwrap_or_else(|_|"\"0\"".into()));
+                    let _=js.eval_value(&source);
+                }
+                drain_host_requests(state);
+            }
+        }
+        RendererToBrowser::WindowOpen{open_id,url,target,noopener,noreferrer}=>{
+            handle_frame_window_open(state,events,node,open_id,url,target,noopener,noreferrer).await;
+        }
+        RendererToBrowser::WindowClose{..}=>{ eprintln!("[pluto] iframe window.close ignored"); }
+        RendererToBrowser::WindowName{name}=>{
+            if let Some(frame)=state.frames.get_mut(&node){frame.name=name;}
+            update_frame_window_info(state,node);
+        }
+        RendererToBrowser::HistoryPush{url,..}|RendererToBrowser::HistoryReplace{url,..}=>{
+            if let Some(frame)=state.frames.get_mut(&node){frame.url=url;}
+            update_frame_window_info(state,node);
+        }
+        RendererToBrowser::HistoryGo{delta}=>eprintln!("[pluto] iframe history.go({delta}) not implemented"),
+        RendererToBrowser::ConsoleLines{lines}=>{
+            let lines=lines.into_iter().map(|(level,line)|(level,format!("[iframe] {line}"))).collect();
+            let _=emit_tab(events,RendererToBrowser::ConsoleLines{lines}).await;
+        }
+        RendererToBrowser::ScrollViewport{dx,dy}=>{
+            if let Some(frame)=state.frames.get_mut(&node){frame.scroll.0=(frame.scroll.0+dx).max(0.0);frame.scroll.1=(frame.scroll.1+dy).max(0.0);}
+            if let Some(display)=state.last_display.clone(){submit_if_changed(state,events,display).await;}
+        }
+        RendererToBrowser::CompositingUpdate{updates,..}=>{
+            // Apply salted ids into cached child list items where possible by resubmit; detailed transform mutation is in display items.
+            let _=updates;
+            if let Some(display)=state.last_display.clone(){submit_if_changed(state,events,display).await;}
+        }
+        RendererToBrowser::CursorChanged{kind}=>{
+            if state.hover_frame==Some(node)||state.focused_frame==Some(node){let _=emit_tab(events,RendererToBrowser::CursorChanged{kind}).await;}
+        }
+        RendererToBrowser::WebSocketOpen{socket_id,url,protocols,origin}=>{
+            let frame_id=state.frames.get(&node).map(|f|f.context.frame_id).unwrap_or(0);
+            let namespaced=namespace_frame_id(frame_id,socket_id);
+            state.frame_websocket_routes.insert(namespaced,node);
+            let _=emit_tab(events,RendererToBrowser::WebSocketOpen{socket_id:namespaced,url,protocols,origin}).await;
+        }
+        RendererToBrowser::WebSocketSend{socket_id,data,is_binary}=>{
+            let frame_id=state.frames.get(&node).map(|f|f.context.frame_id).unwrap_or(0);
+            let _=emit_tab(events,RendererToBrowser::WebSocketSend{socket_id:namespace_frame_id(frame_id,socket_id),data,is_binary}).await;
+        }
+        RendererToBrowser::WebSocketClose{socket_id,code,reason}=>{
+            let frame_id=state.frames.get(&node).map(|f|f.context.frame_id).unwrap_or(0);
+            let _=emit_tab(events,RendererToBrowser::WebSocketClose{socket_id:namespace_frame_id(frame_id,socket_id),code,reason}).await;
+        }
+        RendererToBrowser::DownloadOffered{download_id,url,filename,origin,size,needs_keep_confirmation,epoch}=>{
+            let allowed=state.frames.get(&node).is_some_and(|f|!f.effective_sandbox.present||f.effective_sandbox.allow_downloads);
+            if !allowed { eprintln!("[pluto] iframe download blocked by sandbox"); return; }
+            let frame_id=state.frames.get(&node).map(|f|f.context.frame_id).unwrap_or(0);
+            let namespaced=namespace_frame_id(frame_id,download_id);
+            state.frame_download_routes.insert(namespaced,node);
+            let _=emit_tab(events,RendererToBrowser::DownloadOffered{download_id:namespaced,url,filename,origin,size,needs_keep_confirmation,epoch:state.nav_epoch}).await;
+            let _=epoch;
+        }
+        RendererToBrowser::DownloadChunk{download_id,bytes}=>{
+            let frame_id=state.frames.get(&node).map(|f|f.context.frame_id).unwrap_or(0);
+            let _=emit_tab(events,RendererToBrowser::DownloadChunk{download_id:namespace_frame_id(frame_id,download_id),bytes}).await;
+        }
+        RendererToBrowser::DownloadStreamEnd{download_id}=>{
+            let frame_id=state.frames.get(&node).map(|f|f.context.frame_id).unwrap_or(0);
+            let _=emit_tab(events,RendererToBrowser::DownloadStreamEnd{download_id:namespace_frame_id(frame_id,download_id)}).await;
+        }
+        RendererToBrowser::DownloadGone{download_id}=>{
+            let frame_id=state.frames.get(&node).map(|f|f.context.frame_id).unwrap_or(0);
+            let _=emit_tab(events,RendererToBrowser::DownloadGone{download_id:namespace_frame_id(frame_id,download_id)}).await;
+        }
+        RendererToBrowser::CrossTabMessage{target_tab_id,data_json,target_origin,source_origin}=>{
+            let _=emit_tab(events,RendererToBrowser::CrossTabMessage{target_tab_id,data_json,target_origin,source_origin}).await;
+        }
+        RendererToBrowser::BroadcastMessage{..}=>eprintln!("[pluto] iframe BroadcastChannel shell fan-out dropped (gap)"),
+        RendererToBrowser::MetaCsp{..}|RendererToBrowser::CspViolation{..}=>eprintln!("[pluto] iframe CSP report dropped to avoid polluting parent broker state (gap)"),
+        RendererToBrowser::VideoFrame{..}=>eprintln!("[pluto] iframe video frame dropped (gap)"),
+        RendererToBrowser::TitleChanged{..}|RendererToBrowser::FaviconChanged{..}|RendererToBrowser::LoadProgress{..}|RendererToBrowser::Heartbeat|RendererToBrowser::SandboxReport{..}|RendererToBrowser::RendererMode{..}|RendererToBrowser::DevToolsEvalResult{..}|RendererToBrowser::DevToolsChildren{..}|RendererToBrowser::DevToolsNode{..}|RendererToBrowser::DevToolsPicked{..}|RendererToBrowser::FindResults{..}|RendererToBrowser::SnapshotCaptured{..}=>{}
+        RendererToBrowser::RendererCrashed{reason}=>{
+            eprintln!("[pluto] iframe renderer crashed: {reason}");
+            if let Some(frame)=state.frames.get_mut(&node){frame.alive=false;frame.display=None;frame.loaded=true;}
+            update_frame_window_info(state,node);
+            if let Some(js)=state.tab_js.as_mut(){js.dispatch_event(node,"load",false);}
+        }
+        RendererToBrowser::RequestResource(_)|RendererToBrowser::CancelResource{..}=>{}
+    }
+}
+async fn handle_frame_window_open(state:&mut TabState,events:&tokio::sync::mpsc::Sender<RendererToBrowser>,node:NodeId,open_id:u64,url:String,target:String,noopener:bool,noreferrer:bool){
+    let Some(frame)=state.frames.get(&node) else {return};
+    let sandbox=frame.effective_sandbox.clone(); let frame_id=frame.context.frame_id;
+    let lower=target.to_ascii_lowercase();
+    if lower=="_top"||lower=="_parent" {
+        if !sandbox.top_navigation_allowed(user_activated(state)){eprintln!("[pluto] iframe top navigation blocked by sandbox");return;}
+        if state.frame_context.is_some(){
+            let _=emit_tab(events,RendererToBrowser::WindowOpen{open_id:0,url,target:"_top".into(),noopener,noreferrer}).await;
+        } else { start_navigation(state,url); }
+        return;
+    }
+    if !sandbox.popups_allowed(){eprintln!("[pluto] iframe popup blocked by sandbox");return;}
+    let namespaced=namespace_frame_id(frame_id,open_id);
+    state.frame_open_routes.insert(namespaced,node);
+    let _=emit_tab(events,RendererToBrowser::WindowOpen{open_id:namespaced,url,target,noopener,noreferrer}).await;
+}
+fn frame_at_point(state:&TabState,x:f32,y:f32)->Option<(NodeId,[f32;4],(f32,f32))>{
+    // Last discovered wins approximately; proper stacking is layout gap.
+    state.frames.iter().filter(|(_,f)|f.alive).filter_map(|(node,f)|f.rect.map(|r|(*node,r,f.scroll))).filter(|(_,r,_)|x>=r[0]&&y>=r[1]&&x<r[0]+r[2]&&y<r[1]+r[3]).last()
+}
+fn forward_input_to_frame(state:&mut TabState,event:&InputEvent)->bool{
+    match event{
+        InputEvent::Pointer{kind,x,y,button,buttons,modifiers,timestamp_ms,pointer_id}=>{
+            let Some((node,rect,scroll))=frame_at_point(state,*x,*y) else {
+                if matches!(kind,PointerKind::Down){state.focused_frame=None;}
+                return false;
+            };
+            state.hover_frame=Some(node);
+            if matches!(kind,PointerKind::Down){state.focused_frame=Some(node);state.focused=Some(node);}
+            let translated=InputEvent::Pointer{kind:*kind,x:x-rect[0]+scroll.0,y:y-rect[1]+scroll.1,button:*button,buttons:*buttons,modifiers:*modifiers,timestamp_ms:*timestamp_ms,pointer_id:*pointer_id};
+            if let Some(frame)=state.frames.get(&node){let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::InputEvent(translated)));}
+            true
+        }
+        InputEvent::Wheel{x,y,dx,dy,delta_mode,phase,modifiers,timestamp_ms}=>{
+            let Some((node,rect,scroll))=frame_at_point(state,*x,*y) else {return false};
+            state.hover_frame=Some(node);
+            let translated=InputEvent::Wheel{x:x-rect[0]+scroll.0,y:y-rect[1]+scroll.1,dx:*dx,dy:*dy,delta_mode:*delta_mode,phase:*phase,modifiers:*modifiers,timestamp_ms:*timestamp_ms};
+            if let Some(frame)=state.frames.get(&node){let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::InputEvent(translated)));}
+            true
+        }
+        InputEvent::Key{..}=>{
+            let Some(node)=state.focused_frame else {return false};
+            if let Some(frame)=state.frames.get(&node){let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::InputEvent(event.clone())));true}else{false}
+        }
+    }
+}
+async fn handle_frame_form_target(state:&mut TabState,events:&tokio::sync::mpsc::Sender<RendererToBrowser>,target:&str,_form:NodeId,_submitter:Option<NodeId>)->bool{
+    // Form action/entries are computed in submit_form only for _self; for frame targets we currently gate and log POST/body gap.
+    let lower=target.to_ascii_lowercase();
+    if state.frame_context.is_some() && (lower=="_top"||lower=="_parent"){
+        if !state.frame_sandbox.forms_allowed()||!state.frame_sandbox.top_navigation_allowed(user_activated(state)){eprintln!("[pluto] form top navigation blocked by sandbox");return true;}
+        eprintln!("[pluto] form target {target} body relay not implemented (gap)");
+        return true;
+    }
+    if lower=="_blank"{
+        if state.frame_context.is_some()&&!state.frame_sandbox.popups_allowed(){eprintln!("[pluto] form popup blocked by sandbox");return true;}
+        eprintln!("[pluto] form target _blank not implemented (gap)");
+        return true;
+    }
+    let _=events; false
+}
+async fn handle_frame_link_target(state:&mut TabState,events:&tokio::sync::mpsc::Sender<RendererToBrowser>,target:NodeId,url:&str)->bool{
+    let target_attr={
+        let host=state.host.lock().unwrap();
+        let dom=host.dom_snapshot();
+        // Walk ancestors for <a target>.
+        let mut cur=Some(target); let mut found=None;
+        while let Some(id)=cur{
+            if dom.tag(id)==Some("a"){found=dom.attr(id,"target").map(|s|s.to_string());break;}
+            cur=dom.get(id).and_then(|n|n.parent);
+        } found
+    };
+    let Some(target_attr)=target_attr else {return false};
+    let lower=target_attr.to_ascii_lowercase();
+    if lower.is_empty()||lower=="_self"{return false;}
+    if lower=="_top"||lower=="_parent"{
+        if state.frame_context.is_some(){
+            if !state.frame_sandbox.top_navigation_allowed(user_activated(state)){eprintln!("[pluto] link top navigation blocked by sandbox");return true;}
+            let _=emit_tab(events,RendererToBrowser::WindowOpen{open_id:0,url:url.to_string(),target:"_top".into(),noopener:false,noreferrer:false}).await;
+            return true;
+        }
+        return false;
+    }
+    if lower=="_blank"{
+        if state.frame_context.is_some()&&!state.frame_sandbox.popups_allowed(){eprintln!("[pluto] link popup blocked by sandbox");return true;}
+        let _=emit_tab(events,RendererToBrowser::WindowOpen{open_id:0,url:url.to_string(),target:"_blank".into(),noopener:false,noreferrer:false}).await;
+        return true;
+    }
+    // Named frame target: find iframe name in this document.
+    let named=state.frames.iter().find(|(_,f)|f.name==target_attr).map(|(n,_)|*n);
+    if let Some(node)=named{navigate_frame(state,node,url.to_string(),true);return true;}
+    false
 }
 
 #[cfg(test)]
@@ -19489,30 +20387,37 @@ setTimeout(function() {
             .expect("bridge task joins");
     }
 
-    // M6 Phase 3 (Rec 12): `@font-face` source parsing — the first
-    // `url(...)` wins, `local(...)` is never fetched, empty urls
-    // are skipped.
+    // Stage 3: `@font-face` source choice prefers decodable
+    // formats over an earlier WOFF2, local over fetch, and
+    // descriptors ride into the layout face input.
     #[test]
-    fn font_src_url_parsing() {
+    fn font_face_source_preference_and_descriptors() {
+        let face = pluto_css::FontFace {
+            family: Some("'My Face'".to_string()),
+            src: Some(
+                "url(a.woff2) format('woff2'), url(a.woff) format('woff')".to_string(),
+            ),
+            unicode_range: Some("U+0041-005A".to_string()),
+            display: None,
+            weight: Some("700".to_string()),
+            style: Some("italic".to_string()),
+        };
+        assert!(matches!(
+            face.best_source(),
+            Some(pluto_css::FontFaceSource::Url { ref url, .. }) if url == "a.woff"
+        ));
+        let input = web_font_input(&face, None, vec![1, 2, 3]);
+        assert_eq!(input.family, "My Face");
+        assert_eq!(input.weight, (700, 700));
+        assert_eq!(input.style, FontStyle::Italic);
+        assert_eq!(input.unicode_range, vec![(0x41, 0x5A)]);
+        let local = pluto_css::FontFace {
+            src: Some("url(a.ttf), local('Installed')".to_string()),
+            ..pluto_css::FontFace::default()
+        };
         assert_eq!(
-            parse_font_src_url("url(fonts/body.woff2) format('woff2')"),
-            Some("fonts/body.woff2".to_string())
-        );
-        assert_eq!(
-            parse_font_src_url(r#"url("fonts/body.woff2")"#),
-            Some("fonts/body.woff2".to_string())
-        );
-        assert_eq!(
-            parse_font_src_url("local('My Font'), url(fallback.woff2)"),
-            Some("fallback.woff2".to_string())
-        );
-        assert_eq!(parse_font_src_url("local('My Font')"), None);
-        assert_eq!(parse_font_src_url("url()"), None);
-        assert_eq!(parse_font_src_url("url(  ) format('woff2')"), None);
-        // An empty first url is skipped, not returned.
-        assert_eq!(
-            parse_font_src_url("url(), url(second.woff2)"),
-            Some("second.woff2".to_string())
+            local.best_source(),
+            Some(pluto_css::FontFaceSource::Local("Installed".to_string()))
         );
     }
 

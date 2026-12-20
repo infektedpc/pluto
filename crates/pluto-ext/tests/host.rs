@@ -14,8 +14,9 @@
 use pluto_ext::host::ui::{UiNode, WidgetKind};
 use pluto_ext::manifest::ManifestError;
 use pluto_ext::{
-    ArchiveProvider, CapturedAsset, ExtensionHost, MemoryTabs, NativeWidget, PageSnapshot,
-    TabProvider, map_popup, post_json_loopback,
+    ArchiveProvider, CapturedAsset, ExtensionHost, IdentityProvider, IdentityState,
+    MemoryTabs, NativeWidget, PageSnapshot, TabProvider, UaProfileInfo, map_popup,
+    post_json_loopback,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -482,4 +483,280 @@ fn post_json_loopback_round_trip() {
         "{request}"
     );
     assert!(request.contains("{\"x\":1}"), "{request}");
+}
+
+/// The first-party User-Agent catalog (key, label, section),
+/// exactly as the shell / pluto-net implement it. The fake
+/// provider below serves it so the UA Switcher guest runs its
+/// real popup against the real host.
+const UA_CATALOG: &[(&str, &str, &str)] = &[
+    ("pluto", "Default", "Default"),
+    ("windows-firefox", "Windows / Firefox 161", "Desktop"),
+    ("linux-firefox", "Linux / Firefox 161", "Desktop"),
+    ("freebsd-firefox", "FreeBSD / Firefox 161", "Desktop"),
+    ("macos-safari", "Mac OS X / Safari 26", "Desktop"),
+    ("windows-edge", "Windows / Edge 145", "Desktop"),
+    ("windows-chrome", "Windows / Chrome 158", "Desktop"),
+    ("windows-firefox-esr", "Windows / Firefox 153 ESR", "Desktop"),
+    ("macos-chrome", "Mac OS X / Chrome 158", "Desktop"),
+    ("linux-chrome", "Linux / Chrome 158", "Desktop"),
+    ("macos-firefox", "Mac OS X / Firefox 161", "Desktop"),
+    ("linux-webkit", "Linux / WebKit", "Desktop"),
+    ("windows-webkit", "Windows / WebKit (legacy Safari)", "Desktop"),
+    ("android-phone-firefox", "Android Phone / Firefox 161", "Mobile"),
+    ("android-phone-chrome", "Android Phone / Chrome 158", "Mobile"),
+    ("android-tablet-firefox", "Android Tablet / Firefox 161", "Mobile"),
+    ("android-tablet-chrome", "Android Tablet / Chrome 158", "Mobile"),
+    ("iphone-safari", "iPhone / Safari 26", "Mobile"),
+    ("ipad-safari", "iPad / Safari 26", "Mobile"),
+    ("iphone-chrome", "iPhone / Chrome 158", "Mobile"),
+    ("iphone-firefox", "iPhone / Firefox 161", "Mobile"),
+];
+
+/// In-memory identity provider: holds the switch state, counts
+/// preferences requests, rejects unknown keys honestly.
+struct FakeIdentity {
+    state: std::sync::Mutex<IdentityState>,
+    preferences_opened: std::sync::Mutex<usize>,
+}
+
+impl FakeIdentity {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(IdentityState {
+                active_key: "pluto".to_string(),
+                override_for_domain: false,
+                random_mode: false,
+                current_domain: "example.com".to_string(),
+                current_ua: "Pluto/test".to_string(),
+            }),
+            preferences_opened: std::sync::Mutex::new(0),
+        }
+    }
+}
+
+impl IdentityProvider for FakeIdentity {
+    fn profiles(&self) -> Vec<UaProfileInfo> {
+        let active = self.state.lock().unwrap().active_key.clone();
+        UA_CATALOG
+            .iter()
+            .map(|(key, label, section)| UaProfileInfo {
+                key: key.to_string(),
+                label: label.to_string(),
+                section: section.to_string(),
+                active: *key == active,
+            })
+            .collect()
+    }
+
+    fn state(&self) -> IdentityState {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn set_active(&self, key: &str) -> Result<String, String> {
+        let Some((_, label, _)) = UA_CATALOG.iter().find(|(k, _, _)| *k == key) else {
+            return Err(format!("unknown User-Agent profile {key:?}"));
+        };
+        let mut state = self.state.lock().unwrap();
+        state.active_key = key.to_string();
+        state.current_ua = format!("{label} (test)");
+        Ok(format!("User-Agent set to {label}"))
+    }
+
+    fn set_override_for_domain(&self, enabled: bool) -> Result<String, String> {
+        self.state.lock().unwrap().override_for_domain = enabled;
+        Ok(format!("Override for Domain {enabled}"))
+    }
+
+    fn set_random_mode(&self, enabled: bool) -> Result<String, String> {
+        self.state.lock().unwrap().random_mode = enabled;
+        Ok(format!("Random Mode {enabled}"))
+    }
+
+    fn open_preferences(&self) -> Result<String, String> {
+        *self.preferences_opened.lock().unwrap() += 1;
+        Ok("Preferences requested".to_string())
+    }
+}
+
+fn load_ua_switcher() -> (ExtensionHost, String, Arc<FakeIdentity>) {
+    let dir = copy_named_fixture_to_temp("ua-switcher");
+    let mut host = ExtensionHost::new().expect("host");
+    let tabs = Arc::new(MemoryTabs::new(
+        "https://example.com",
+        "Example Domain",
+    ));
+    let identity = Arc::new(FakeIdentity::new());
+    let id = host
+        .load_with_identity(dir.path(), tabs, identity.clone())
+        .expect("load ua-switcher");
+    assert_eq!(id, "ua-switcher");
+    (host, id, identity)
+}
+
+#[test]
+fn ua_switcher_popup_lists_the_catalog() {
+    let (host, id, _identity) = load_ua_switcher();
+    let popup = host.popup(&id).expect("popup").expect("popup maps");
+    let summary = popup.summarize();
+    for needle in [
+        "Preferences…",
+        "Override for Domain",
+        "Enable Random Mode",
+        "◉ Default",
+        "Desktop ▾",
+        "Mobile ▾",
+        "○ Windows / Firefox 161",
+        "○ Windows / Chrome 158",
+        "○ Windows / WebKit (legacy Safari)",
+        "○ Android Phone / Firefox 161",
+        "○ iPhone / Safari 26",
+        "○ iPad / Safari 26",
+        "Current UA: Pluto/test",
+    ] {
+        assert!(summary.contains(needle), "popup missing {needle:?}: {summary}");
+    }
+    // Every catalog entry is a radio button ua:<key>.
+    for (key, label, _) in UA_CATALOG {
+        assert!(
+            summary.contains(&format!("button(\"ua:{key}\"")),
+            "popup missing radio for {key} ({label}): {summary}"
+        );
+    }
+}
+
+#[test]
+fn ua_switcher_click_switches_the_provider() {
+    let (mut host, id, identity) = load_ua_switcher();
+    let after = host
+        .dispatch_ui_event(&id, "ua:windows-chrome", "click", "")
+        .expect("dispatch radio")
+        .expect("re-rendered");
+    assert_eq!(identity.state().active_key, "windows-chrome");
+    let summary = after.summarize();
+    assert!(
+        summary.contains(
+            "button(\"ua:windows-chrome\", \"◉ Windows / Chrome 158\", active=true)"
+        ),
+        "selected radio is filled + active: {summary}"
+    );
+    assert!(
+        summary.contains("○ Default"),
+        "Default radio unselected: {summary}"
+    );
+    assert!(
+        summary.contains("Current UA: Windows / Chrome 158 (test)"),
+        "current UA line follows the switch: {summary}"
+    );
+}
+
+#[test]
+fn ua_switcher_toggles_and_preferences_reach_the_provider() {
+    let (mut host, id, identity) = load_ua_switcher();
+    let after = host
+        .dispatch_ui_event(&id, "random", "change", "true")
+        .expect("dispatch random on")
+        .expect("re-rendered");
+    assert!(identity.state().random_mode);
+    assert!(
+        after
+            .summarize()
+            .contains("toggle(\"random\", \"Enable Random Mode\", checked=true)"),
+        "{}",
+        after.summarize()
+    );
+
+    let after = host
+        .dispatch_ui_event(&id, "override", "change", "true")
+        .expect("dispatch override on")
+        .expect("re-rendered");
+    assert!(identity.state().override_for_domain);
+    assert!(
+        after.summarize().contains("Domain: example.com"),
+        "override on shows the domain: {}",
+        after.summarize()
+    );
+
+    host.dispatch_ui_event(&id, "override", "change", "false")
+        .expect("dispatch override off");
+    assert!(!identity.state().override_for_domain);
+
+    host.dispatch_ui_event(&id, "preferences", "click", "")
+        .expect("dispatch preferences");
+    assert_eq!(*identity.preferences_opened.lock().unwrap(), 1);
+}
+
+#[test]
+fn ua_switcher_collapsing_desktop_hides_its_entries() {
+    let (mut host, id, _identity) = load_ua_switcher();
+    let after = host
+        .dispatch_ui_event(&id, "toggle-desktop", "click", "")
+        .expect("dispatch collapse desktop")
+        .expect("re-rendered");
+    let summary = after.summarize();
+    assert!(summary.contains("Desktop ▸"), "{summary}");
+    assert!(
+        !summary.contains("Windows / Chrome 158"),
+        "desktop entries hidden: {summary}"
+    );
+    assert!(
+        summary.contains("iPhone / Safari 26"),
+        "mobile entries still shown: {summary}"
+    );
+
+    let after = host
+        .dispatch_ui_event(&id, "toggle-desktop", "click", "")
+        .expect("dispatch expand desktop")
+        .expect("re-rendered");
+    assert!(after.summarize().contains("Windows / Chrome 158"));
+}
+
+#[test]
+fn ua_switcher_unknown_key_error_is_shown_not_silent() {
+    let (mut host, id, identity) = load_ua_switcher();
+    let after = host
+        .dispatch_ui_event(&id, "ua:nope", "click", "")
+        .expect("dispatch bad radio")
+        .expect("re-rendered");
+    assert_eq!(identity.state().active_key, "pluto", "no switch happened");
+    assert!(
+        after.summarize().contains("Error: unknown User-Agent profile"),
+        "error line shown: {}",
+        after.summarize()
+    );
+}
+
+#[test]
+fn ua_switcher_without_identity_permission_cannot_instantiate() {
+    // Same component (it imports identity), manifest re-signed
+    // for ui only: the linker never links identity, so
+    // instantiation fails — switching is permission-gated at
+    // load, not at first use.
+    let dir = copy_named_fixture_to_temp("ua-switcher");
+    let manifest_path = dir.path().join("manifest.toml");
+    let text = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    let text = text.replace(
+        "permissions = [\"ui\", \"identity\"]",
+        "permissions = [\"ui\"]",
+    );
+    std::fs::write(&manifest_path, text).expect("write manifest");
+    let seed: [u8; 32] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+        24, 25, 26, 27, 28, 29, 30, 31, 32,
+    ];
+    pluto_ext::sign_extension(dir.path(), &seed).expect("re-sign ui-only");
+    let mut host = ExtensionHost::new().expect("host");
+    let tabs = Arc::new(MemoryTabs::new(
+        "https://example.com",
+        "Example Domain",
+    ));
+    let identity = Arc::new(FakeIdentity::new());
+    let err = host
+        .load_with_identity(dir.path(), tabs, identity)
+        .expect_err("identity-less load must fail");
+    let err = err.to_string();
+    assert!(
+        err.contains("identity") || err.contains("import"),
+        "instantiation should fail on the missing identity import: {err}"
+    );
 }

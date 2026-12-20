@@ -346,6 +346,26 @@ pub struct BrowserDomHost {
     /// 107): `(target_tab_id, data_json, target_origin,
     /// source_origin)`. Drained per tick.
     pending_cross_tab: Vec<(u64, String, String, String)>,
+    /// Stage 4 frame queues: `contentWindow.postMessage`
+    /// asks `(iframe key, data_json, target_origin,
+    /// source_origin)`, `window.parent/top.postMessage`
+    /// asks, and `contentWindow.location` navigations.
+    /// The tab thread drains all three per tick.
+    pending_frame_messages: Vec<(DomKey, String, String, String)>,
+    pending_parent_messages: Vec<(String, String, String, bool)>,
+    pending_frame_navigations: Vec<(DomKey, String)>,
+    pending_top_navigations: Vec<String>,
+    /// Live frame state by iframe element, refreshed by
+    /// the tab thread's frame manager.
+    frame_windows:
+        std::collections::HashMap<DomKey, pluto_js::host::FrameWindowInfo>,
+    /// This context's frame-tree place when it is itself
+    /// a frame (Stage 4).
+    frame_tree: Option<pluto_js::host::FrameTreeInfo>,
+    document_origin_override: Option<String>,
+    resolution_base_url: Option<String>,
+    frame_sandboxed: bool,
+    frame_sandbox_tokens: Vec<String>,
     /// Next worker-local open id for `request_window_open`
     /// (record 107).
     next_open_id: u64,
@@ -409,6 +429,13 @@ pub struct BrowserDomHost {
     canvas_gradients: std::collections::HashMap<u64, pluto_paint::canvas::CanvasGradient>,
     /// Next canvas gradient id.
     next_canvas_gradient_id: u64,
+    /// Canvas patterns by host id (allocated by
+    /// `CreatePattern`, Stage 5a2): the pattern + whether its
+    /// source was origin-clean (a dirty source taints a canvas
+    /// the pattern is set on).
+    canvas_patterns: std::collections::HashMap<u64, (pluto_paint::canvas::CanvasPattern, bool)>,
+    /// Next canvas pattern id.
+    next_canvas_pattern_id: u64,
     /// Decoded pixels for `<img>` elements, by element
     /// (`(width, height, rgba, origin_clean)`): the tab thread
     /// feeds these when an image load lands (see
@@ -535,6 +562,16 @@ impl BrowserDomHost {
             pending_window_closes: Vec::new(),
             pending_window_name: None,
             pending_cross_tab: Vec::new(),
+            pending_frame_messages: Vec::new(),
+            pending_parent_messages: Vec::new(),
+            pending_frame_navigations: Vec::new(),
+            pending_top_navigations: Vec::new(),
+            frame_windows: std::collections::HashMap::new(),
+            frame_tree: None,
+            document_origin_override: None,
+            resolution_base_url: None,
+            frame_sandboxed: false,
+            frame_sandbox_tokens: Vec::new(),
             next_open_id: 1,
             open_resolutions: std::collections::HashMap::new(),
             open_close_pending: std::collections::HashSet::new(),
@@ -552,6 +589,8 @@ impl BrowserDomHost {
             webgl: std::collections::HashMap::new(),
             canvas_gradients: std::collections::HashMap::new(),
             next_canvas_gradient_id: 1,
+            canvas_patterns: std::collections::HashMap::new(),
+            next_canvas_pattern_id: 1,
             canvas_image_pixels: std::collections::HashMap::new(),
             pending_scrolls: Vec::new(),
             pending_viewport_scroll: None,
@@ -605,6 +644,10 @@ impl BrowserDomHost {
         self.trusted_scripts.clear();
         self.executing_scripts.clear();
         self.force_untrusted_scripts.clear();
+        self.pending_frame_messages.clear(); self.pending_parent_messages.clear();
+        self.pending_frame_navigations.clear(); self.pending_top_navigations.clear();
+        self.frame_windows.clear();
+        // Document origin/resolution base are navigation state set before parser creation; set_dom must not clear them (srcdoc/blank creator origin).
     }
 
     /// Update the viewport the forced-flush rebuilds use.
@@ -940,6 +983,9 @@ impl BrowserDomHost {
                 .get(id)
                 .cloned()
                 .map(CanvasPaint::Gradient),
+            // Patterns ride beside the paint in the raster;
+            // the `SetFill` / `SetStroke` arms resolve them.
+            CanvasPaintSpec::Pattern(_) => None,
         }
     }
 
@@ -959,6 +1005,42 @@ impl BrowserDomHost {
                 CanvasPaintSpec::Gradient(id)
             }
         }
+    }
+
+    /// The effective `fillStyle` spec for `key`: a set pattern
+    /// overrides the solid/gradient paint (Stage 5a2). The
+    /// pattern resolves back to its host id by value, like
+    /// gradients in [`Self::paint_to_spec`].
+    fn canvas_fill_spec(&mut self, key: DomKey) -> CanvasPaintSpec {
+        let pattern = self.canvas_ensure(key).fill_pattern().cloned();
+        if let Some(pattern) = pattern {
+            let id = self
+                .canvas_patterns
+                .iter()
+                .find(|(_, (p, _))| *p == pattern)
+                .map(|(id, _)| *id)
+                .unwrap_or(0);
+            return CanvasPaintSpec::Pattern(id);
+        }
+        let paint = self.canvas_ensure(key).fill_paint().clone();
+        self.paint_to_spec(&paint)
+    }
+
+    /// The effective `strokeStyle` spec for `key` (see
+    /// [`Self::canvas_fill_spec`]).
+    fn canvas_stroke_spec(&mut self, key: DomKey) -> CanvasPaintSpec {
+        let pattern = self.canvas_ensure(key).stroke_pattern().cloned();
+        if let Some(pattern) = pattern {
+            let id = self
+                .canvas_patterns
+                .iter()
+                .find(|(_, (p, _))| *p == pattern)
+                .map(|(id, _)| *id)
+                .unwrap_or(0);
+            return CanvasPaintSpec::Pattern(id);
+        }
+        let paint = self.canvas_ensure(key).stroke_paint().clone();
+        self.paint_to_spec(&paint)
     }
 
     /// Take a JS-queued focus change for the tab thread to apply
@@ -1665,9 +1747,18 @@ impl BrowserDomHost {
     /// The document base URL (final URL after redirects): an
     /// inline module's imports resolve against this (Stage 12
     /// Rec 1 — "inline.js" is not a URL).
-    pub fn base_url(&self) -> &str {
-        &self.base_url
+    pub fn base_url(&self) -> &str { &self.base_url }
+    pub fn origin(&self) -> Origin {
+        match &self.document_origin_override {
+            Some(o) if o == "null" || o.is_empty() => Origin::opaque(),
+            Some(o) => Origin::from_url(o),
+            None => Origin::from_url(&self.base_url),
+        }
     }
+    pub fn set_document_origin_override(&mut self, origin: Option<String>) { self.document_origin_override = origin; }
+    pub fn set_resolution_base(&mut self, url: Option<String>) { self.resolution_base_url = url; }
+    pub fn set_window_name_from_frame(&mut self, name: &str) { self.window_name = name.to_string(); self.pending_window_name = None; }
+    pub fn set_frame_sandbox_tokens(&mut self, sandboxed: bool, tokens: Vec<String>) { self.frame_sandboxed = sandboxed; self.frame_sandbox_tokens = tokens; }
 
     /// The inline source text of a `<script>` element in the live
     /// `Dom` (its child text nodes concatenated).
@@ -1703,7 +1794,7 @@ impl BrowserDomHost {
                 &self.base_url,
             ));
         }
-        let origin = Origin::from_url(&self.base_url);
+        let origin = self.origin();
         let csp = self.csp.lock().unwrap();
         let dom = self.dom.lock().unwrap();
         let template = self.document_template.as_mut().unwrap();
@@ -1725,7 +1816,7 @@ impl BrowserDomHost {
             Some(template) => template.with_dom(snapshot),
             None => Document::from_parts(snapshot, Stylesheet::default(), &self.base_url),
         };
-        let origin = Origin::from_url(&self.base_url);
+        let origin = self.origin();
         let csp = self.csp.lock().unwrap();
         document.refresh_style_sources(Some((&csp, &origin)));
         document
@@ -3436,8 +3527,9 @@ impl DomHost for BrowserDomHost {
         if self.base_url.is_empty() {
             return None;
         }
+        let fallback = self.resolution_base_url.as_deref().unwrap_or(&self.base_url);
         let dom = self.dom.lock().unwrap();
-        Some(pluto_html::effective_base_url(&dom, &self.base_url))
+        Some(pluto_html::effective_base_url(&dom, fallback))
     }
 
     fn request_navigation(&mut self, url: &str, replace: bool) {
@@ -3456,6 +3548,11 @@ impl DomHost for BrowserDomHost {
         // `HistoryPush` / `HistoryReplace` on the next tick drain.
         self.base_url = url.to_string();
     }
+    fn document_origin(&self) -> Option<String> { Some(self.origin().serialize()) }
+    fn set_document_origin(&mut self, origin: Option<String>) { self.document_origin_override = origin; }
+    fn set_resolution_base_url(&mut self, url: Option<String>) { self.resolution_base_url = url; }
+    fn set_frame_sandbox(&mut self, sandboxed: bool, tokens: Vec<String>) { self.set_frame_sandbox_tokens(sandboxed, tokens); }
+    fn frame_sandbox_allows(&self, token: &str) -> bool { !self.frame_sandboxed || self.frame_sandbox_tokens.iter().any(|t| t == token) }
 
     fn request_history_push(&mut self, url: &str, state_json: Option<&str>) {
         self.pending_history_push
@@ -3620,6 +3717,91 @@ impl DomHost for BrowserDomHost {
     fn take_pending_cross_tab_messages(&mut self) -> Vec<(u64, String, String, String)> {
         std::mem::take(&mut self.pending_cross_tab)
     }
+    // --- Stage 4: nested browsing contexts ---
+
+    fn request_frame_message(
+        &mut self,
+        key: DomKey,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        self.pending_frame_messages
+            .push((key, data_json, target_origin, source_origin));
+    }
+
+    fn take_pending_frame_messages(
+        &mut self,
+    ) -> Vec<(DomKey, String, String, String)> {
+        std::mem::take(&mut self.pending_frame_messages)
+    }
+
+    fn request_parent_message(
+        &mut self,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+        to_top: bool,
+    ) {
+        self.pending_parent_messages
+            .push((data_json, target_origin, source_origin, to_top));
+    }
+
+    fn take_pending_parent_messages(
+        &mut self,
+    ) -> Vec<(String, String, String, bool)> {
+        std::mem::take(&mut self.pending_parent_messages)
+    }
+
+    fn frame_window_info(
+        &self,
+        key: DomKey,
+    ) -> Option<pluto_js::host::FrameWindowInfo> {
+        self.frame_windows.get(&key).cloned()
+    }
+
+    fn set_frame_window_info(
+        &mut self,
+        key: DomKey,
+        info: Option<pluto_js::host::FrameWindowInfo>,
+    ) {
+        match info {
+            Some(info) => {
+                self.frame_windows.insert(key, info);
+            }
+            None => {
+                self.frame_windows.remove(&key);
+            }
+        }
+    }
+
+    fn request_frame_navigate(&mut self, key: DomKey, url: String) {
+        self.pending_frame_navigations.push((key, url));
+    }
+
+    fn take_pending_frame_navigations(&mut self) -> Vec<(DomKey, String)> {
+        std::mem::take(&mut self.pending_frame_navigations)
+    }
+
+    fn frame_tree_info(&self) -> Option<pluto_js::host::FrameTreeInfo> {
+        self.frame_tree.clone()
+    }
+
+    fn set_frame_tree_info(
+        &mut self,
+        info: Option<pluto_js::host::FrameTreeInfo>,
+    ) {
+        self.frame_tree = info;
+    }
+
+    fn request_top_navigation(&mut self, url: String) {
+        self.pending_top_navigations.push(url);
+    }
+
+    fn take_pending_top_navigations(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_top_navigations)
+    }
+
 
     fn own_tab_id(&self) -> Option<u64> {
         Some(self.tab_id)
@@ -3654,6 +3836,15 @@ impl DomHost for BrowserDomHost {
             is_imageset: false,
             integrity: None,
         });
+    }
+
+    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        // Stage 5b createImageBitmap: same decoder as the
+        // <img> pipeline (pluto-paint: image crate formats +
+        // Pluto SVG rasteriser + EXIF orientation).
+        pluto_paint::decode_image(bytes)
+            .ok()
+            .map(|img| (img.width, img.height, img.rgba))
     }
 
     fn request_media(&mut self, key: DomKey, url: &str, base_url: &str, mime_hint: &str) {
@@ -4143,7 +4334,7 @@ impl DomHost for BrowserDomHost {
 
     fn document_cookie(&self) -> Option<String> {
         let jar = self.cookie_jar.as_ref()?;
-        let origin = Origin::from_url(&self.base_url);
+        let origin = self.origin();
         if origin.is_opaque() {
             return None;
         }
@@ -4162,7 +4353,7 @@ impl DomHost for BrowserDomHost {
         let Some(jar) = self.cookie_jar.as_ref() else {
             return false;
         };
-        let origin = Origin::from_url(&self.base_url);
+        let origin = self.origin();
         if origin.is_opaque() {
             return false;
         }
@@ -4198,7 +4389,8 @@ impl DomHost for BrowserDomHost {
     fn canvas_call(&mut self, key: DomKey, call: CanvasCall) -> CanvasOutcome {
         use pluto_paint::DecodedImage;
         use pluto_paint::canvas::{
-            Canvas2d, CanvasGradient, CanvasGradientKind, CanvasPaint, parse_canvas_color,
+            Canvas2d, CanvasGradient, CanvasGradientKind, CanvasPaint, CanvasPattern,
+            PatternRepetition, format_canvas_color, parse_canvas_color,
         };
         match call {
             CanvasCall::Ensure => {
@@ -4247,15 +4439,22 @@ impl DomHost for BrowserDomHost {
                 CanvasOutcome::Bool(ok)
             }
             CanvasCall::SetFill(spec) => {
-                if let Some(paint) = self.paint_spec_to_paint(&spec) {
+                if let CanvasPaintSpec::Pattern(id) = spec {
+                    if let Some((pattern, clean)) =
+                        self.canvas_patterns.get(&id).cloned()
+                    {
+                        let canvas = self.canvas_ensure(key);
+                        canvas.set_fill_pattern(Some(pattern));
+                        if !clean {
+                            canvas.taint();
+                        }
+                    }
+                } else if let Some(paint) = self.paint_spec_to_paint(&spec) {
                     self.canvas_ensure(key).set_fill(paint);
                 }
                 CanvasOutcome::None
             }
-            CanvasCall::FillStyle => {
-                let paint = self.canvas_ensure(key).fill_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
-            }
+            CanvasCall::FillStyle => CanvasOutcome::Paint(self.canvas_fill_spec(key)),
             CanvasCall::SetFillText(text) => {
                 // An unparseable colour leaves the paint
                 // unchanged, per spec, and the getter then reads
@@ -4263,26 +4462,33 @@ impl DomHost for BrowserDomHost {
                 if let Some(color) = parse_canvas_color(&text) {
                     self.canvas_ensure(key).set_fill(CanvasPaint::Solid(color));
                 }
-                let paint = self.canvas_ensure(key).fill_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
+                CanvasOutcome::Paint(self.canvas_fill_spec(key))
             }
             CanvasCall::SetStroke(spec) => {
-                if let Some(paint) = self.paint_spec_to_paint(&spec) {
+                if let CanvasPaintSpec::Pattern(id) = spec {
+                    if let Some((pattern, clean)) =
+                        self.canvas_patterns.get(&id).cloned()
+                    {
+                        let canvas = self.canvas_ensure(key);
+                        canvas.set_stroke_pattern(Some(pattern));
+                        if !clean {
+                            canvas.taint();
+                        }
+                    }
+                } else if let Some(paint) = self.paint_spec_to_paint(&spec) {
                     self.canvas_ensure(key).set_stroke(paint);
                 }
                 CanvasOutcome::None
             }
             CanvasCall::StrokeStyle => {
-                let paint = self.canvas_ensure(key).stroke_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
+                CanvasOutcome::Paint(self.canvas_stroke_spec(key))
             }
             CanvasCall::SetStrokeText(text) => {
                 if let Some(color) = parse_canvas_color(&text) {
                     self.canvas_ensure(key)
                         .set_stroke(CanvasPaint::Solid(color));
                 }
-                let paint = self.canvas_ensure(key).stroke_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
+                CanvasOutcome::Paint(self.canvas_stroke_spec(key))
             }
             CanvasCall::SetLineWidth(w) => {
                 self.canvas_ensure(key).set_line_width(w as f32);
@@ -4331,6 +4537,123 @@ impl DomHost for BrowserDomHost {
             CanvasCall::TextBaseline => {
                 let baseline = self.canvas_ensure(key).text_baseline().to_string();
                 CanvasOutcome::Text(baseline)
+            }
+            // --- Stage 5a2 drawing state ---
+            CanvasCall::SetGlobalAlpha(alpha) => {
+                self.canvas_ensure(key).set_global_alpha(alpha as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::GlobalAlpha => {
+                let alpha = self.canvas_ensure(key).global_alpha();
+                CanvasOutcome::Number(alpha as f64)
+            }
+            CanvasCall::SetGlobalCompositeOperation(op) => {
+                let ok = self
+                    .canvas_ensure(key)
+                    .set_composite_operation_text(&op);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::GlobalCompositeOperation => {
+                let op = self
+                    .canvas_ensure(key)
+                    .composite_operation()
+                    .as_str()
+                    .to_string();
+                CanvasOutcome::Text(op)
+            }
+            CanvasCall::SetShadowColorText(text) => {
+                let ok = self.canvas_ensure(key).set_shadow_color_text(&text);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::ShadowColor => {
+                let color = self.canvas_ensure(key).shadow_color();
+                CanvasOutcome::Text(format_canvas_color(color))
+            }
+            CanvasCall::SetShadowBlur(blur) => {
+                self.canvas_ensure(key).set_shadow_blur(blur as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::ShadowBlur => {
+                let blur = self.canvas_ensure(key).shadow_blur();
+                CanvasOutcome::Number(blur as f64)
+            }
+            CanvasCall::SetShadowOffsetX(x) => {
+                self.canvas_ensure(key).set_shadow_offset_x(x as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::ShadowOffsetX => {
+                let x = self.canvas_ensure(key).shadow_offset_x();
+                CanvasOutcome::Number(x as f64)
+            }
+            CanvasCall::SetShadowOffsetY(y) => {
+                self.canvas_ensure(key).set_shadow_offset_y(y as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::ShadowOffsetY => {
+                let y = self.canvas_ensure(key).shadow_offset_y();
+                CanvasOutcome::Number(y as f64)
+            }
+            CanvasCall::SetLineDash(segments) => {
+                let segments: Vec<f32> =
+                    segments.iter().map(|v| *v as f32).collect();
+                let ok = self.canvas_ensure(key).set_line_dash(segments);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::LineDash => {
+                let dash: Vec<f64> = self
+                    .canvas_ensure(key)
+                    .line_dash()
+                    .iter()
+                    .map(|v| *v as f64)
+                    .collect();
+                CanvasOutcome::Numbers(dash)
+            }
+            CanvasCall::SetLineDashOffset(offset) => {
+                self.canvas_ensure(key)
+                    .set_line_dash_offset(offset as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::LineDashOffset => {
+                let offset = self.canvas_ensure(key).line_dash_offset();
+                CanvasOutcome::Number(offset as f64)
+            }
+            CanvasCall::SetMiterLimit(limit) => {
+                self.canvas_ensure(key).set_miter_limit(limit as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::MiterLimit => {
+                let limit = self.canvas_ensure(key).miter_limit();
+                CanvasOutcome::Number(limit as f64)
+            }
+            CanvasCall::SetFilter(text) => {
+                let ok = self.canvas_ensure(key).set_filter(&text);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::Filter => {
+                let filter = self.canvas_ensure(key).filter().to_string();
+                CanvasOutcome::Text(filter)
+            }
+            CanvasCall::SetImageSmoothingEnabled(enabled) => {
+                self.canvas_ensure(key)
+                    .set_image_smoothing_enabled(enabled);
+                CanvasOutcome::None
+            }
+            CanvasCall::ImageSmoothingEnabled => {
+                let enabled = self.canvas_ensure(key).image_smoothing_enabled();
+                CanvasOutcome::Bool(enabled)
+            }
+            CanvasCall::SetImageSmoothingQuality(quality) => {
+                let ok = self
+                    .canvas_ensure(key)
+                    .set_image_smoothing_quality(&quality);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::ImageSmoothingQuality => {
+                let quality = self
+                    .canvas_ensure(key)
+                    .image_smoothing_quality()
+                    .to_string();
+                CanvasOutcome::Text(quality)
             }
             CanvasCall::FillRect(x, y, w, h) => {
                 self.canvas_ensure(key)
@@ -4466,6 +4789,13 @@ impl DomHost for BrowserDomHost {
                             r2: r2 as f32,
                         }
                     }
+                    CanvasGradientKindSpec::Conic(start_angle, x, y) => {
+                        CanvasGradientKind::Conic {
+                            start_angle: start_angle as f32,
+                            x: x as f32,
+                            y: y as f32,
+                        }
+                    }
                 };
                 let mut gradient = CanvasGradient::new(kind);
                 for (offset, color) in spec.stops {
@@ -4477,14 +4807,106 @@ impl DomHost for BrowserDomHost {
                 CanvasOutcome::GradientId(id)
             }
             CanvasCall::AddColorStop(id, offset, color) => {
-                let parsed = parse_canvas_color(&color);
-                match (parsed, self.canvas_gradients.get_mut(&id)) {
-                    (Some(c), Some(g)) => {
-                        g.add_stop(offset, c);
+                let updated = {
+                    let old = self.canvas_gradients.get(&id).cloned();
+                    match (parse_canvas_color(&color), self.canvas_gradients.get_mut(&id)) {
+                        (Some(c), Some(g)) => {
+                            g.add_stop(offset, c);
+                            Some((old, g.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+                match updated {
+                    Some((Some(old), new)) => {
+                        // Live gradient: a canvas already painting
+                        // with it (fillStyle assigned before the
+                        // stop was added) sees the new stop.
+                        if old != new {
+                            for canvas in self.canvases.values_mut() {
+                                if canvas.fill_paint()
+                                    == &CanvasPaint::Gradient(old.clone())
+                                {
+                                    let pattern =
+                                        canvas.fill_pattern().cloned();
+                                    canvas.set_fill(CanvasPaint::Gradient(
+                                        new.clone(),
+                                    ));
+                                    canvas.set_fill_pattern(pattern);
+                                }
+                                if canvas.stroke_paint()
+                                    == &CanvasPaint::Gradient(old.clone())
+                                {
+                                    let pattern =
+                                        canvas.stroke_pattern().cloned();
+                                    canvas.set_stroke(CanvasPaint::Gradient(
+                                        new.clone(),
+                                    ));
+                                    canvas.set_stroke_pattern(pattern);
+                                }
+                            }
+                        }
                         CanvasOutcome::Bool(true)
                     }
-                    _ => CanvasOutcome::Bool(false),
+                    Some(_) => CanvasOutcome::Bool(true),
+                    None => CanvasOutcome::Bool(false),
                 }
+            }
+            CanvasCall::CreatePattern { src, repetition } => {
+                let Some(repetition) = PatternRepetition::parse(&repetition)
+                else {
+                    return CanvasOutcome::Bool(false);
+                };
+                let Some((width, height, rgba, origin_clean)) =
+                    self.webgl_source_pixels(src)
+                else {
+                    return CanvasOutcome::Bool(false);
+                };
+                if width == 0 || height == 0 {
+                    return CanvasOutcome::Bool(false);
+                }
+                let pattern = CanvasPattern::new(
+                    DecodedImage {
+                        width,
+                        height,
+                        rgba,
+                    },
+                    repetition,
+                );
+                let id = self.next_canvas_pattern_id;
+                self.next_canvas_pattern_id += 1;
+                self.canvas_patterns.insert(id, (pattern, origin_clean));
+                CanvasOutcome::PatternId(id)
+            }
+            CanvasCall::SetPatternTransform(id, m) => {
+                let transform = pluto_css::Affine {
+                    a: m[0] as f32,
+                    b: m[1] as f32,
+                    c: m[2] as f32,
+                    d: m[3] as f32,
+                    e: m[4] as f32,
+                    f: m[5] as f32,
+                };
+                let updated = self.canvas_patterns.get_mut(&id).map(|(p, _)| {
+                    let old = p.clone();
+                    p.set_transform(transform);
+                    (old, p.clone())
+                });
+                if let Some((old, new)) = updated
+                    && old != new
+                {
+                    // Live pattern: canvases already painting
+                    // with it see the new transform.
+                    for canvas in self.canvases.values_mut() {
+                        if canvas.fill_pattern() == Some(&old) {
+                            canvas.set_fill_pattern(Some(new.clone()));
+                        }
+                        if canvas.stroke_pattern() == Some(&old) {
+                            canvas.set_stroke_pattern(Some(new.clone()));
+                        }
+                    }
+                }
+                CanvasOutcome::None
             }
             CanvasCall::FillText(text, x, y, _max_width) => {
                 self.canvas_ensure(key)
@@ -4720,9 +5142,8 @@ impl BrowserDomHost {
     /// (the intersection across enforced policies). Used for
     /// `allow-scripts`, `allow-forms`, and `eval()`.
     pub fn sandbox_allows(&self, token: &str) -> bool {
-        let Some(tokens) = self.csp.lock().unwrap().sandbox_tokens() else {
-            return true;
-        };
+        if self.frame_sandboxed && !self.frame_sandbox_tokens.iter().any(|t| t == token) { return false; }
+        let Some(tokens) = self.csp.lock().unwrap().sandbox_tokens() else { return true; };
         tokens.contains(token)
     }
 
@@ -5263,6 +5684,83 @@ impl DomHost for SharedHost {
     fn take_pending_cross_tab_messages(&mut self) -> Vec<(u64, String, String, String)> {
         self.0.lock().unwrap().take_pending_cross_tab_messages()
     }
+    fn request_frame_message(
+        &mut self,
+        key: DomKey,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+    ) {
+        self.0.lock().unwrap().request_frame_message(
+            key,
+            data_json,
+            target_origin,
+            source_origin,
+        )
+    }
+    fn take_pending_frame_messages(
+        &mut self,
+    ) -> Vec<(DomKey, String, String, String)> {
+        self.0.lock().unwrap().take_pending_frame_messages()
+    }
+    fn request_parent_message(
+        &mut self,
+        data_json: String,
+        target_origin: String,
+        source_origin: String,
+        to_top: bool,
+    ) {
+        self.0.lock().unwrap().request_parent_message(
+            data_json,
+            target_origin,
+            source_origin,
+            to_top,
+        )
+    }
+    fn take_pending_parent_messages(
+        &mut self,
+    ) -> Vec<(String, String, String, bool)> {
+        self.0.lock().unwrap().take_pending_parent_messages()
+    }
+    fn frame_window_info(
+        &self,
+        key: DomKey,
+    ) -> Option<pluto_js::host::FrameWindowInfo> {
+        self.0.lock().unwrap().frame_window_info(key)
+    }
+    fn set_frame_window_info(
+        &mut self,
+        key: DomKey,
+        info: Option<pluto_js::host::FrameWindowInfo>,
+    ) {
+        self.0.lock().unwrap().set_frame_window_info(key, info)
+    }
+    fn request_frame_navigate(&mut self, key: DomKey, url: String) {
+        self.0.lock().unwrap().request_frame_navigate(key, url)
+    }
+    fn take_pending_frame_navigations(&mut self) -> Vec<(DomKey, String)> {
+        self.0.lock().unwrap().take_pending_frame_navigations()
+    }
+    fn frame_tree_info(&self) -> Option<pluto_js::host::FrameTreeInfo> {
+        self.0.lock().unwrap().frame_tree_info()
+    }
+    fn set_frame_tree_info(
+        &mut self,
+        info: Option<pluto_js::host::FrameTreeInfo>,
+    ) {
+        self.0.lock().unwrap().set_frame_tree_info(info)
+    }
+    fn request_top_navigation(&mut self, url: String) {
+        self.0.lock().unwrap().request_top_navigation(url)
+    }
+    fn take_pending_top_navigations(&mut self) -> Vec<String> {
+        self.0.lock().unwrap().take_pending_top_navigations()
+    }
+    fn document_origin(&self) -> Option<String> { self.0.lock().unwrap().document_origin() }
+    fn set_document_origin(&mut self, origin: Option<String>) { self.0.lock().unwrap().set_document_origin(origin) }
+    fn set_resolution_base_url(&mut self, url: Option<String>) { self.0.lock().unwrap().set_resolution_base_url(url) }
+    fn set_frame_sandbox(&mut self, sandboxed: bool, tokens: Vec<String>) { self.0.lock().unwrap().set_frame_sandbox(sandboxed, tokens) }
+    fn frame_sandbox_allows(&self, token: &str) -> bool { self.0.lock().unwrap().frame_sandbox_allows(token) }
     fn own_tab_id(&self) -> Option<u64> {
         self.0.lock().unwrap().own_tab_id()
     }
@@ -5274,6 +5772,9 @@ impl DomHost for SharedHost {
     }
     fn request_image(&mut self, url: &str, base_url: &str) {
         self.0.lock().unwrap().request_image(url, base_url)
+    }
+    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        self.0.lock().unwrap().decode_image_rgba(bytes)
     }
     fn request_media(&mut self, key: DomKey, url: &str, base_url: &str, mime_hint: &str) {
         self.0
@@ -5672,6 +6173,11 @@ impl PlutoFetchBackend {
         *self.origin.lock().unwrap() = Origin::for_document(url, creator, sandboxed);
     }
 
+    pub fn set_document_origin_serialized(&self, url: &str, effective_base: &str, origin: &str) {
+        *self.base_url.lock().unwrap() = url.to_string();
+        *self.effective_base_url.lock().unwrap() = effective_base.to_string();
+        *self.origin.lock().unwrap() = if origin == "null" { Origin::opaque() } else { Origin::from_url(origin) };
+    }
     /// The document origin the gate checks against.
     #[allow(dead_code)]
     pub fn document_origin(&self) -> Origin {

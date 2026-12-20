@@ -64,7 +64,9 @@ use crate::audio::DecodedAudio;
 use crate::canplay::{unsupported_codec_error, webm_codec_supported};
 use crate::demux::{Mp4Demux, Mp4VideoTrack, WebmDemux, WebmTrackKind, avcc_to_annexb};
 use crate::mse::{MseCodec, MseReadyState, MseState, MseTrackKind, vorbis_extra_data};
-use crate::sink::{AudioSink, CpalSink, FrameDue, MediaClock, NullSink, frame_presentation};
+use crate::sink::{
+    AudioSink, CpalSink, FrameDue, MediaClock, NullSink, frame_presentation, resample_linear,
+};
 use crate::video::H264Decoder;
 use crate::{MediaError, TextTrack};
 use pluto_ipc::VideoFrame;
@@ -187,6 +189,9 @@ pub struct MediaSession {
     volume: f32,
     muted: bool,
     loop_: bool,
+    /// Effective playback rate (Stage 5b): scales the media
+    /// clock and the pushed-PCM resample. Clamped 0..=16.
+    playback_rate: f64,
     origin_clean: bool,
     error: Option<(u32, String)>,
     tracks: Vec<TextTrack>,
@@ -594,6 +599,7 @@ impl MediaSession {
             volume: 1.0,
             muted: false,
             loop_: false,
+            playback_rate: 1.0,
             origin_clean: true,
             error: None,
             tracks: Vec::new(),
@@ -1158,11 +1164,62 @@ impl MediaSession {
         language: String,
         vtt: &str,
     ) -> Result<(), String> {
+        self.add_track_vtt_with_mode(kind, label, language, vtt, "disabled")
+    }
+
+    /// [`MediaSession::add_track_vtt`] with the track's
+    /// initial mode (`default` attribute => "showing").
+    pub fn add_track_vtt_with_mode(
+        &mut self,
+        kind: crate::webvtt::TrackKind,
+        label: String,
+        language: String,
+        vtt: &str,
+        mode: &str,
+    ) -> Result<(), String> {
         let cues = crate::webvtt::parse_webvtt(vtt)?;
         let mut track = TextTrack::new(kind, label, language);
         track.cues = cues;
+        if matches!(mode, "disabled" | "hidden" | "showing") {
+            track.mode = mode.to_string();
+        }
         self.tracks.push(track);
         Ok(())
+    }
+
+    /// Set a track's mode from the JS `TextTrack.mode`
+    /// setter, so showing tracks actually paint (Stage 5b).
+    pub fn set_track_mode(&mut self, index: usize, mode: &str) -> bool {
+        if !matches!(mode, "disabled" | "hidden" | "showing") {
+            return false;
+        }
+        match self.tracks.get_mut(index) {
+            Some(track) => {
+                track.mode = mode.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Plain text of the cues active at `now` on showing
+    /// caption/subtitle tracks — what `advance()` paints
+    /// into the presented frame.
+    pub fn active_caption_texts(&self, now: f64) -> Vec<String> {
+        self.tracks
+            .iter()
+            .filter(|t| {
+                t.mode == "showing"
+                    && matches!(
+                        t.kind,
+                        crate::webvtt::TrackKind::Captions
+                            | crate::webvtt::TrackKind::Subtitles
+                    )
+            })
+            .flat_map(|t| t.active_cues(now))
+            .map(|cue| crate::caption::cue_plain_text(&cue.text))
+            .filter(|text| !text.trim().is_empty())
+            .collect()
     }
 
     // --- transport controls ---
@@ -1358,6 +1415,72 @@ impl MediaSession {
         self.loop_ = loop_;
     }
 
+    pub fn playback_rate(&self) -> f64 {
+        self.playback_rate
+    }
+
+    /// Set the effective playback rate (Stage 5b): the media
+    /// clock scales by it and pushed PCM is resampled by
+    /// 1/rate, so video presentation, `currentTime`, cue
+    /// timing and audio all move at the new rate. Clamped to
+    /// 0..=16 (0 freezes media time while still "playing",
+    /// matching Chrome; negative rates are not honoured by
+    /// any shipping browser and clamp to 0). Returns the
+    /// effective rate.
+    pub fn set_playback_rate(&mut self, rate: f64) -> f64 {
+        let effective = if rate.is_nan() {
+            self.playback_rate
+        } else {
+            rate.clamp(0.0, 16.0)
+        };
+        if (effective - self.playback_rate).abs() < f64::EPSILON {
+            return effective;
+        }
+        let now = self.current_time();
+        self.playback_rate = effective;
+        self.clock.set_rate(effective);
+        if self.paused {
+            self.clock.pause_at(now);
+            self.paused_time = now;
+        } else {
+            // Re-anchor at the current playhead and reposition
+            // the audio cursor: restart_at resets the sink
+            // queue, so already-pushed PCM would otherwise
+            // leave a gap (the seek discipline).
+            self.reposition_audio(now);
+            if let Some(sink) = self.sink.as_mut() {
+                self.clock.restart_at(now, Some(sink.as_mut()));
+                sink.play();
+            } else {
+                self.clock.restart_at(now, None);
+            }
+        }
+        effective
+    }
+
+    fn reposition_audio(&mut self, now: f64) {
+        match self.source.as_mut() {
+            Some(Source::Mp4Video { audio, .. }) => {
+                if let Some(audio) = audio {
+                    audio.seek(now);
+                }
+            }
+            Some(Source::AudioOnly { audio }) => {
+                audio.seek(now);
+            }
+            Some(Source::Mse(mse)) => {
+                mse.audio_cursor_pts = now;
+                if let Some(audio) = &mut mse.audio {
+                    audio.decoder.reset();
+                    audio.pcm.clear();
+                    audio.pcm_start_time = now;
+                    audio.pushed = 0;
+                }
+            }
+            None => {}
+        }
+    }
+
     // --- the tick driver ---
 
     /// Advance playback to the wall-clock now: decode ahead
@@ -1428,7 +1551,13 @@ impl MediaSession {
             let duration_ms = frame.duration_ms.max(1.0);
             match frame_presentation(frame.pts_ms, duration_ms, now_ms, duration_ms) {
                 FrameDue::Present => {
-                    let frame = self.decoded.pop_front().expect("front frame");
+                    let mut frame = self.decoded.pop_front().expect("front frame");
+                    // Stage 5b: paint active showing captions
+                    // into the presented frame (caption.rs).
+                    let captions = self.active_caption_texts(now);
+                    if !captions.is_empty() {
+                        crate::caption::paint_captions(&mut frame, &captions);
+                    }
                     let changed = self
                         .current_frame
                         .as_ref()
@@ -1515,7 +1644,7 @@ impl MediaSession {
     /// what was decoded because late frames are dropped,
     /// never queued.
     fn decode_ahead(&mut self, now: f64) {
-        let horizon = now + DECODE_AHEAD_SECS;
+        let horizon = now + DECODE_AHEAD_SECS * self.playback_rate.max(1.0);
         // Starved (nothing to present): spend the tick catching
         // up instead of idling — see CATCH_UP_BUDGET.
         let budget = if self.decoded.is_empty() {
@@ -1841,10 +1970,30 @@ impl MediaSession {
 
     /// Push decoded PCM ahead of the clock to the sink.
     fn push_audio(&mut self, now: f64) {
+        let rate = self.playback_rate;
+        if rate <= 0.0 {
+            return;
+        }
         let Some(sink) = self.sink.as_mut() else {
             return;
         };
-        let horizon = now + DECODE_AHEAD_SECS;
+        let horizon = now + DECODE_AHEAD_SECS * rate.max(1.0);
+        // Stage 5b: PCM is resampled by 1/rate before the
+        // sink, so at 2x half as many device samples carry
+        // each media second (pitch shifts, like a tape deck;
+        // no time-stretch DSP exists in this tree).
+        let write = |sink: &mut Box<dyn AudioSink>,
+                     samples: &[i16],
+                     sample_rate: u32,
+                     channels: u16| {
+            if (rate - 1.0).abs() < f64::EPSILON {
+                sink.write_pcm(samples);
+            } else {
+                let to_rate = ((sample_rate as f64 / rate).round() as u32).max(1);
+                let scaled = resample_linear(samples, channels, sample_rate, to_rate);
+                sink.write_pcm(&scaled);
+            }
+        };
         let push = |audio: &mut AudioStream, sink: &mut Box<dyn AudioSink>| {
             if audio.sample_rate == 0 || audio.channels == 0 {
                 return;
@@ -1854,7 +2003,12 @@ impl MediaSession {
                 * audio.channels as f64) as usize;
             let end = horizon_samples.min(audio.pcm.len());
             if end > audio.pushed {
-                sink.write_pcm(&audio.pcm[audio.pushed..end]);
+                write(
+                    sink,
+                    &audio.pcm[audio.pushed..end],
+                    audio.sample_rate,
+                    audio.channels,
+                );
                 audio.pushed = end;
             }
         };
@@ -1873,7 +2027,12 @@ impl MediaSession {
                         * audio.channels as f64) as usize;
                     let end = horizon_samples.min(audio.pcm.len());
                     if end > audio.pushed {
-                        sink.write_pcm(&audio.pcm[audio.pushed..end]);
+                        write(
+                            sink,
+                            &audio.pcm[audio.pushed..end],
+                            audio.sample_rate,
+                            audio.channels,
+                        );
                         audio.pushed = end;
                     }
                 }
@@ -2127,6 +2286,69 @@ mod tests {
         }
         assert!(s.current_time() > 0.0);
         assert!(s.drain_events().contains(&MediaEvent::Playing));
+    }
+
+    #[test]
+    fn playback_rate_scales_the_host_clock() {
+        let mut s = MediaSession::new();
+        s.load(mp3_bytes(), "audio/mpeg", true);
+        s.use_manual_clock();
+        assert!(s.play());
+        assert_eq!(s.set_playback_rate(2.0), 2.0);
+        s.advance_manual_clock(0.5); // 0.5 wall s at 2x
+        let _ = s.advance();
+        assert!(
+            (s.current_time() - 1.0).abs() < 0.05,
+            "2x: 0.5s wall = 1s media, got {}",
+            s.current_time()
+        );
+        assert_eq!(s.set_playback_rate(0.5), 0.5);
+        s.advance_manual_clock(0.5);
+        assert!((s.current_time() - 1.25).abs() < 0.05);
+        assert_eq!(s.set_playback_rate(-3.0), 0.0, "negative clamps");
+        assert_eq!(s.set_playback_rate(100.0), 16.0, "huge clamps");
+        s.pause();
+    }
+
+    #[test]
+    fn showing_captions_paint_into_presented_frames() {
+        let mut s = MediaSession::new();
+        s.load(mp4_bytes(), "video/mp4", true);
+        s.add_track_vtt_with_mode(
+            crate::webvtt::TrackKind::Captions,
+            "English".to_string(),
+            "en".to_string(),
+            "WEBVTT\n\n00:00.000 --> 00:05.000\nHello captions\n",
+            "showing",
+        )
+        .expect("vtt parses");
+        assert_eq!(s.active_caption_texts(1.0), vec!["Hello captions"]);
+        assert!(s.active_caption_texts(6.0).is_empty());
+        s.use_manual_clock();
+        assert!(s.play());
+        let mut painted = false;
+        for _ in 0..60 {
+            if let Some(frame) = s.advance().presented_frame {
+                // Caption box: near-black luma rows near the
+                // bottom with white glyph pixels.
+                let w = frame.width as usize;
+                let h = frame.height as usize;
+                let stride = frame.y_stride as usize;
+                let bottom = &frame.y[(h - 40) * stride..h * stride];
+                if bottom.iter().any(|&p| p == 16)
+                    && bottom.iter().any(|&p| p == 235)
+                {
+                    painted = true;
+                    break;
+                }
+                let _ = w;
+            }
+            s.advance_manual_clock(0.016);
+        }
+        assert!(painted, "caption box+glyphs in presented frame");
+        // Hidden tracks do not paint.
+        assert!(s.set_track_mode(0, "hidden"));
+        assert!(s.active_caption_texts(1.0).is_empty());
     }
 
     #[test]

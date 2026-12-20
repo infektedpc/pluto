@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.55"
+version = "0.10.56"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -77,6 +77,11 @@ tokio = { version = "1", features = ["full"] }
 winnow = "0.7"
 taffy = "0.15"
 cosmic-text = "0.19"
+# Stage 3 text: unicode-linebreak 0.1.5 is already in Cargo.lock as a
+# cosmic-text transitive dep (and in the offline registry cache);
+# pluto-layout names it directly so preshape break opportunities are
+# the same UAX #14 set the shaper wraps with.
+unicode-linebreak = "0.1.5"
 wgpu = "28"
 # NOTE: no `bindgen` feature. It regenerates the QuickJS bindings at build
 # time, but this VM's llvm18 sysroot ships libclang without the C headers

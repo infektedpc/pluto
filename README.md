@@ -9,7 +9,7 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.55** (tok-wasm JIT). Pluto is under active
+Current version: **0.10.56** (web-compat + UA switcher). Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 
@@ -136,8 +136,11 @@ directory (`~/.config/pluto/`).
   rules; CONNECT tunnels for https/wss, absolute-form for
   http, basic auth; record 174), `SSL_CERT_FILE` CA bundles
   added to the compiled-in Mozilla roots, and a switchable
-  User-Agent (Settings: Pluto/Chrome/Firefox plus per-site
-  overrides; wire and `navigator.userAgent` agree).
+  User-Agent (toolbar User Agent Switcher extension:
+  Chrome/WebKit/Firefox/Safari/Edge profiles per OS, Desktop
+  and Mobile menus, per-domain override, random mode;
+  `navigator.userAgent`, the wire header and `Sec-CH-UA`
+  client hints always move together).
 - **Spatial canvas mode**: first slice — the mode switch only (menu
   entry, `canvas open|close`, Escape to leave). Nodes and dragging are
   not built yet.
@@ -224,6 +227,7 @@ Settings → JavaScript, applying to new tabs.
 | `pluto-ext` | Native-Wasm extension host (wasmtime, signed manifests). |
 | `pluto-ext-sdk` | Guest SDK extension authors build against. |
 | `pluto-ext-sample` | TabCounter sample extension (built separately, not a workspace member). |
+| `pluto-ext-ua-switcher` | User Agent Switcher extension guest (bundled signed component in `extensions/ua-switcher/`). |
 | `pluto-wpt` | Web Platform Tests runner over a checked-in subset (see `WPT-RUNNER.md`). |
 | `pluto-cli` / `pluto-cli-core` | External `pluto` command and the shared command parser. |
 

@@ -298,6 +298,19 @@ pub enum DisplayItem {
         radii: Option<ResolvedCorners>,
         filters: Vec<FilterFunction>,
     },
+    /// Paint-order marker for an `<iframe>` box: the exact
+    /// position in the list where the child frame's display
+    /// list splices in (the engine replaces this item with
+    /// the child's items, clipped to the iframe box), so
+    /// content painting after the iframe paints over the
+    /// frame and content before it paints under. `id` is the
+    /// iframe element's compositing key
+    /// (`LayoutTree::dom_key`). The renderer paints nothing
+    /// for a marker that reaches it (a frame with no live
+    /// child yet). Appended last, so the earlier postcard
+    /// discriminants never move -- the wire bump is
+    /// `PROTOCOL_VERSION` 33->34.
+    FrameMarker { id: u64 },
 }
 
 /// The DevTools inspector's highlight colour (Stage 18, M9
@@ -338,7 +351,7 @@ pub struct CompositedUpdate {
 /// position into quarters (0 / 0.25 / 0.5 / 0.75). After a zoom
 /// scale the fractional part moves, so the bin is recomputed
 /// from the scaled position instead of carried over.
-fn subpixel_bin(position: f32) -> u8 {
+pub(crate) fn subpixel_bin(position: f32) -> u8 {
     ((position.rem_euclid(1.0) * 4.0) as u8).min(3)
 }
 
@@ -452,7 +465,8 @@ impl DisplayItem {
             | DisplayItem::PushOpacity { .. }
             | DisplayItem::PopOpacity
             | DisplayItem::PushFixed
-            | DisplayItem::PopFixed => None,
+            | DisplayItem::PopFixed
+            | DisplayItem::FrameMarker { .. } => None,
         }
     }
 
@@ -703,7 +717,8 @@ impl DisplayItem {
             | DisplayItem::PushOpacity { .. }
             | DisplayItem::PopOpacity
             | DisplayItem::PushFixed
-            | DisplayItem::PopFixed => {}
+            | DisplayItem::PopFixed
+            | DisplayItem::FrameMarker { .. } => {}
         }
     }
 }
@@ -1227,6 +1242,7 @@ impl DisplayList {
                 }
                 DisplayItem::PopOpacity => {}
                 DisplayItem::PushFixed | DisplayItem::PopFixed => {}
+                DisplayItem::FrameMarker { .. } => {}
                 DisplayItem::BackdropFilter {
                     x,
                     y,
@@ -1827,59 +1843,19 @@ impl DisplayList {
                         }
                     }
                 }
-                // The border ring: after the background (it paints
-                // over the background's edge), before inset shadows
-                // and content. Widths resolve like the shadow
-                // lengths (a percentage width is invalid and
-                // resolves to zero); the color is the border color
-                // or the element's `color` (currentColor). Boxes
-                // with no border paint nothing here.
+                // The border: after the background (it paints
+                // over the background's edge), before inset
+                // shadows and content. Per-side style/color;
+                // a uniform solid border is one `Border` ring
+                // item, anything else decomposes into segment
+                // fills (see `emit_border`).
                 if !bx.style.border.is_empty() {
-                    let b = &bx.style.border;
-                    let widths = [
-                        b.widths[0].resolve_px(
-                            bx.style.font_size,
-                            layout.root_font_size,
-                            layout.viewport,
-                            0.0,
-                        ),
-                        b.widths[1].resolve_px(
-                            bx.style.font_size,
-                            layout.root_font_size,
-                            layout.viewport,
-                            0.0,
-                        ),
-                        b.widths[2].resolve_px(
-                            bx.style.font_size,
-                            layout.root_font_size,
-                            layout.viewport,
-                            0.0,
-                        ),
-                        b.widths[3].resolve_px(
-                            bx.style.font_size,
-                            layout.root_font_size,
-                            layout.viewport,
-                            0.0,
-                        ),
-                    ];
-                    let color = match b.color {
-                        Some((r, g, bl, a)) => [
-                            r as f32 / 255.0,
-                            g as f32 / 255.0,
-                            bl as f32 / 255.0,
-                            a,
-                        ],
-                        None => rgba(bx.style.color),
-                    };
-                    list.0.push(DisplayItem::Border {
-                        x: bx.x,
-                        y: bx.y,
-                        width: bx.width,
-                        height: bx.height,
-                        widths,
-                        radii: bx.radii,
-                        color,
-                    });
+                    emit_border(
+                        &mut list,
+                        bx,
+                        layout.root_font_size,
+                        layout.viewport,
+                    );
                 }
                 for shadow in shadows.iter().rev().filter(|s| s.inset) {
                     list.0.push(shadow_item(bx, *shadow));
@@ -2149,6 +2125,20 @@ impl DisplayList {
                         color: [0.0, 0.0, 0.0, 1.0],
                     });
                 }
+            }
+            // Iframe paint-order marker: at the content phase
+            // of the iframe box (after its background/border),
+            // so the engine splices the child frame exactly
+            // where the replaced content paints. A hidden
+            // iframe emits no marker and its frame does not
+            // composite.
+            if !hidden
+                && bx.svg_canvas == Some(SvgCanvasKind::Iframe)
+                && let Some(dom_id) = bx.dom
+            {
+                list.0.push(DisplayItem::FrameMarker {
+                    id: LayoutTree::dom_key(dom_id),
+                });
             }
             if !hidden && !bx.glyphs.is_empty() {
                 // Text selection (highlight round): this leaf's
@@ -2926,11 +2916,271 @@ fn check_clip_shape(shape: &ResolvedClipShape) -> Result<(), ValidationError> {
 /// * `double` — two bars of `w/3` each, `w/3` apart (CSS
 ///   splits the width in thirds).
 ///
-/// `groove` / `ridge` / `inset` / `outset` are 3D shading the
-/// flat fills cannot express, so they paint nothing rather than
-/// a fake solid bar. `none` / `hidden` paint nothing. A zero
+/// `groove` / `ridge` split into two half-width shaded bars;
+/// `inset` / `outset` are one shaded bar (the left/top tone
+/// convention of `border_3d_tones`). `none` / `hidden` paint
+/// nothing. A zero
 /// width paints nothing. The color is the rule color, or the
 /// element's `color` (currentColor) when unset.
+/// Darken (`f < 1`, multiply) or lighten (`f > 1`, mix toward
+/// white by `f - 1`) a border color for the 3D styles. Alpha
+/// is preserved.
+fn shade_border_color(color: [f32; 4], f: f32) -> [f32; 4] {
+    let mut out = color;
+    for c in out.iter_mut().take(3) {
+        *c = if f <= 1.0 {
+            *c * f
+        } else {
+            *c + (1.0 - *c) * (f - 1.0)
+        };
+    }
+    out
+}
+
+/// The two tones of a 3D border style on one side:
+/// `(outer, inner)` shade factors. `inset`/`groove` read as
+/// carved in (top/left dark, bottom/right light); `outset`/
+/// `ridge` as raised (the reverse). Groove/ridge split the
+/// width: the outer half takes one tone, the inner half the
+/// opposite. Factors are the common-engine approximation
+/// (dark = 55% of the color, light = 45% toward white).
+fn border_3d_tones(style: BorderStyle, side: usize) -> (f32, f32) {
+    const DARK: f32 = 0.55;
+    const LIGHT: f32 = 1.45;
+    // Top/left are the "shadow" sides for inset/groove.
+    let shadow_side = side == 0 || side == 3;
+    match style {
+        BorderStyle::Inset => {
+            if shadow_side { (DARK, DARK) } else { (LIGHT, LIGHT) }
+        }
+        BorderStyle::Outset => {
+            if shadow_side { (LIGHT, LIGHT) } else { (DARK, DARK) }
+        }
+        BorderStyle::Groove => {
+            if shadow_side { (DARK, LIGHT) } else { (LIGHT, DARK) }
+        }
+        BorderStyle::Ridge => {
+            if shadow_side { (LIGHT, DARK) } else { (DARK, LIGHT) }
+        }
+        _ => (1.0, 1.0),
+    }
+}
+
+/// Emit one box's border. A uniform solid border (every
+/// visible side solid, one color) is the single `Border`
+/// ring item (rounded corners in the shader). Anything else
+/// -- per-side colors, dashed/dotted/double patterns, the
+/// 3D styles -- decomposes into flat segment fills:
+///
+/// * Corners belong to the horizontal sides; vertical sides
+///   span between the horizontal borders (no overlap, so
+///   translucent colors never double-paint). When all four
+///   sides are solid with differing colors the sides are
+///   mitered trapezoids instead.
+/// * `dashed`: dashes `3w` with `2w` gaps along the side.
+/// * `dotted`: round dots of diameter `w` on a `2w` pitch.
+/// * `double`: two bars of `w/3`, `w/3` apart.
+/// * `groove`/`ridge`: outer/inner half-width strips in the
+///   two tones; `inset`/`outset`: one shaded strip.
+/// * `none`/`hidden` sides paint nothing (used width 0).
+///
+/// A non-zero `border-radius` clips the segments to the
+/// rounded border box. Pattern phase starts at the side's
+/// start corner (browsers differ; no spec pattern exists).
+fn emit_border(
+    list: &mut DisplayList,
+    bx: &LayoutBox,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) {
+    let b = &bx.style.border;
+    let mut widths = [0.0f32; 4];
+    let mut colors = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        if b.side_visible(i) {
+            widths[i] = b.widths[i]
+                .resolve_px(bx.style.font_size, root_font_size, viewport, 0.0)
+                .max(0.0);
+        }
+        colors[i] = match b.colors[i] {
+            Some((r, g, bl, a)) => {
+                [r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0, a]
+            }
+            None => rgba(bx.style.color),
+        };
+    }
+    if widths.iter().all(|w| *w <= 0.0) || bx.width <= 0.0 || bx.height <= 0.0 {
+        return;
+    }
+    let visible: Vec<usize> = (0..4).filter(|&i| widths[i] > 0.0).collect();
+    let uniform_solid = visible
+        .iter()
+        .all(|&i| b.styles[i] == BorderStyle::Solid && colors[i] == colors[visible[0]]);
+    if uniform_solid {
+        list.0.push(DisplayItem::Border {
+            x: bx.x,
+            y: bx.y,
+            width: bx.width,
+            height: bx.height,
+            widths,
+            radii: bx.radii,
+            color: colors[visible[0]],
+        });
+        return;
+    }
+    let clipped = !bx.radii.is_zero();
+    if clipped {
+        list.0.push(DisplayItem::PushClip {
+            x: bx.x,
+            y: bx.y,
+            width: bx.width,
+            height: bx.height,
+            radii: Some(bx.radii),
+            shape: None,
+        });
+    }
+    let (x, y, w, h) = (bx.x, bx.y, bx.width, bx.height);
+    let [wt, wr, wb, wl] = widths;
+    // All-solid differing colors: mitered trapezoids.
+    if visible.len() == 4
+        && visible.iter().all(|&i| b.styles[i] == BorderStyle::Solid)
+    {
+        // Outer corners, inner corners (clockwise from top-left).
+        let o = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+        let n = [
+            (x + wl, y + wt),
+            (x + w - wr, y + wt),
+            (x + w - wr, y + h - wb),
+            (x + wl, y + h - wb),
+        ];
+        for side in 0..4 {
+            let (a, b2) = (o[side], o[(side + 1) % 4]);
+            let (c, d) = (n[(side + 1) % 4], n[side]);
+            let verts = [a, b2, c, a, c, d]
+                .iter()
+                .map(|&(px, py)| crate::path::VectorVertex {
+                    position: [px, py],
+                    color: colors[side],
+                })
+                .collect();
+            list.0.push(DisplayItem::VectorPath {
+                vertices: verts,
+                bounds: [x, y, w, h],
+            });
+        }
+        if clipped {
+            list.0.push(DisplayItem::PopClip);
+        }
+        return;
+    }
+    // Side strips: horizontal sides own the corners.
+    // Each side: (strip rect [x,y,w,h], horizontal?)
+    let strips: [([f32; 4], bool); 4] = [
+        ([x, y, w, wt], true),
+        ([x + w - wr, y + wt, wr, (h - wt - wb).max(0.0)], false),
+        ([x, y + h - wb, w, wb], true),
+        ([x, y + wt, wl, (h - wt - wb).max(0.0)], false),
+    ];
+    for side in 0..4 {
+        let bw = widths[side];
+        if bw <= 0.0 {
+            continue;
+        }
+        let ([sx, sy, sw, sh], horiz) = strips[side];
+        if sw <= 0.0 || sh <= 0.0 {
+            continue;
+        }
+        let color = colors[side];
+        let fill = |list: &mut DisplayList, r: [f32; 4], c: [f32; 4]| {
+            if r[2] > 0.0 && r[3] > 0.0 {
+                list.0.push(DisplayItem::FillRect {
+                    x: r[0],
+                    y: r[1],
+                    width: r[2],
+                    height: r[3],
+                    color: c,
+                });
+            }
+        };
+        // A sub-strip across the border width: `from`/`to` are
+        // fractions of the width from the outer edge.
+        let substrip = |from: f32, to: f32| -> [f32; 4] {
+            match side {
+                0 => [sx, sy + from * bw, sw, (to - from) * bw],
+                2 => [sx, sy + (1.0 - to) * bw, sw, (to - from) * bw],
+                3 => [sx + from * bw, sy, (to - from) * bw, sh],
+                _ => [sx + (1.0 - to) * bw, sy, (to - from) * bw, sh],
+            }
+        };
+        match b.styles[side] {
+            BorderStyle::Solid => fill(list, [sx, sy, sw, sh], color),
+            BorderStyle::Double => {
+                fill(list, substrip(0.0, 1.0 / 3.0), color);
+                fill(list, substrip(2.0 / 3.0, 1.0), color);
+            }
+            BorderStyle::Inset
+            | BorderStyle::Outset
+            | BorderStyle::Groove
+            | BorderStyle::Ridge => {
+                let (outer, inner) = border_3d_tones(b.styles[side], side);
+                if outer == inner {
+                    fill(list, [sx, sy, sw, sh], shade_border_color(color, outer));
+                } else {
+                    fill(list, substrip(0.0, 0.5), shade_border_color(color, outer));
+                    fill(list, substrip(0.5, 1.0), shade_border_color(color, inner));
+                }
+            }
+            BorderStyle::Dashed => {
+                let dash = 3.0 * bw;
+                let pitch = dash + 2.0 * bw;
+                let len = if horiz { sw } else { sh };
+                let mut at = 0.0;
+                while at < len {
+                    let seg = dash.min(len - at);
+                    let r = if horiz {
+                        [sx + at, sy, seg, sh]
+                    } else {
+                        [sx, sy + at, sw, seg]
+                    };
+                    fill(list, r, color);
+                    at += pitch;
+                }
+            }
+            BorderStyle::Dotted => {
+                let r = bw / 2.0;
+                let radii = ResolvedCorners {
+                    top_left: (r, r),
+                    top_right: (r, r),
+                    bottom_right: (r, r),
+                    bottom_left: (r, r),
+                };
+                let len = if horiz { sw } else { sh };
+                let mut at = 0.0;
+                while at + bw <= len + 0.01 {
+                    let (dx, dy) = if horiz {
+                        (sx + at, sy)
+                    } else {
+                        (sx, sy + at)
+                    };
+                    list.0.push(DisplayItem::RoundedRect {
+                        x: dx,
+                        y: dy,
+                        width: bw,
+                        height: bw,
+                        radii,
+                        color,
+                    });
+                    at += 2.0 * bw;
+                }
+            }
+            BorderStyle::None | BorderStyle::Hidden => {}
+        }
+    }
+    if clipped {
+        list.0.push(DisplayItem::PopClip);
+    }
+}
+
 fn emit_column_rules(
     list: &mut DisplayList,
     bx: &LayoutBox,
@@ -2939,15 +3189,7 @@ fn emit_column_rules(
     viewport: (f32, f32),
 ) {
     let style = bx.style.column_rule_style;
-    if matches!(
-        style,
-        BorderStyle::None
-            | BorderStyle::Hidden
-            | BorderStyle::Groove
-            | BorderStyle::Ridge
-            | BorderStyle::Inset
-            | BorderStyle::Outset
-    ) {
+    if matches!(style, BorderStyle::None | BorderStyle::Hidden) {
         return;
     }
     let w = bx.style.column_rule_width.resolve_px(
@@ -3029,6 +3271,36 @@ fn emit_column_rules(
                         color,
                     });
                     y += 2.0 * w;
+                }
+            }
+            BorderStyle::Groove
+            | BorderStyle::Ridge
+            | BorderStyle::Inset
+            | BorderStyle::Outset => {
+                let (outer, inner) = border_3d_tones(style, 3);
+                if outer == inner {
+                    list.0.push(DisplayItem::FillRect {
+                        x: x0,
+                        y: y0,
+                        width: w,
+                        height: geom.column_height,
+                        color: shade_border_color(color, outer),
+                    });
+                } else {
+                    list.0.push(DisplayItem::FillRect {
+                        x: x0,
+                        y: y0,
+                        width: w / 2.0,
+                        height: geom.column_height,
+                        color: shade_border_color(color, outer),
+                    });
+                    list.0.push(DisplayItem::FillRect {
+                        x: x0 + w / 2.0,
+                        y: y0,
+                        width: w / 2.0,
+                        height: geom.column_height,
+                        color: shade_border_color(color, inner),
+                    });
                 }
             }
             _ => {}
@@ -4132,6 +4404,140 @@ mod tests {
             .iter()
             .position(|i| matches!(i, DisplayItem::Border { widths, .. } if *widths == [2.0; 4]));
         assert!(bg_pos < border_pos, "border after background");
+    }
+
+    #[test]
+    fn border_styles_paint_per_side() {
+        // Dashed: segment fills with gaps, no Border ring item.
+        let (_, _, list) = build_list(
+            r#"<div class="a"></div>"#,
+            ".a { width: 100px; height: 50px; border: 4px dashed #ff0000; }",
+        );
+        assert!(
+            !list.0.iter().any(|i| matches!(i, DisplayItem::Border { .. })),
+            "dashed decomposes, no ring"
+        );
+        let dashes: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::FillRect { color, .. } if *color == [1.0, 0.0, 0.0, 1.0]))
+            .collect();
+        assert!(dashes.len() > 8, "many dashes: {}", dashes.len());
+        // Dotted: round dots.
+        let (_, _, list) = build_list(
+            r#"<div class="a"></div>"#,
+            ".a { width: 100px; height: 50px; border: 6px dotted #00ff00; }",
+        );
+        let dots = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::RoundedRect { color, width, .. } if *color == [0.0, 1.0, 0.0, 1.0] && *width == 6.0))
+            .count();
+        assert!(dots > 8, "many dots: {dots}");
+        // Double: two bars per side (8 fills), none full-width
+        // at full border height on the top side.
+        let (_, _, list) = build_list(
+            r#"<div class="a"></div>"#,
+            ".a { width: 100px; height: 50px; border: 9px double #0000ff; }",
+        );
+        let bars: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::FillRect { color, .. } if *color == [0.0, 0.0, 1.0, 1.0]))
+            .collect();
+        assert_eq!(bars.len(), 8, "double = 2 bars x 4 sides: {bars:?}");
+        // Groove/inset shading: top darker than bottom for
+        // inset; groove has both tones on the top side.
+        let (_, _, list) = build_list(
+            r#"<div class="a"></div>"#,
+            ".a { width: 100px; height: 50px; border: 8px inset #808080; }",
+        );
+        let fills: Vec<([f32; 4], f32)> = list
+            .0
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::FillRect { color, y, height, .. } if *height == 8.0 => {
+                    Some((*color, *y))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 2, "top+bottom inset strips: {fills:?}");
+        let (top, bottom) = if fills[0].1 < fills[1].1 {
+            (fills[0].0, fills[1].0)
+        } else {
+            (fills[1].0, fills[0].0)
+        };
+        assert!(top[0] < 0.5 && bottom[0] > 0.5, "inset top dark bottom light: {top:?} {bottom:?}");
+        for style in ["groove", "ridge", "outset"] {
+            let (_, _, list) = build_list(
+                r#"<div class="a"></div>"#,
+                &format!(".a {{ width: 100px; height: 50px; border: 8px {style} #808080; }}"),
+            );
+            let tones: std::collections::HashSet<u32> = list
+                .0
+                .iter()
+                .filter_map(|i| match i {
+                    DisplayItem::FillRect { color, .. } => {
+                        Some((color[0] * 1000.0) as u32)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(tones.len() >= 2, "{style} paints two tones: {tones:?}");
+        }
+        // Per-side solid colors: mitered trapezoids, 4 paths.
+        let (_, _, list) = build_list(
+            r#"<div class="a"></div>"#,
+            ".a { width: 100px; height: 50px; border: 4px solid;                   border-top-color: #ff0000; border-right-color: #00ff00;                   border-bottom-color: #0000ff; border-left-color: #ffff00; }",
+        );
+        let paths: Vec<&DisplayItem> = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::VectorPath { .. }))
+            .collect();
+        assert_eq!(paths.len(), 4, "one trapezoid per side");
+        // Mixed: solid top, dashed bottom, none sides paint
+        // nothing on left/right.
+        let (_, _, list) = build_list(
+            r#"<div class="a"></div>"#,
+            ".a { width: 100px; height: 50px; border-width: 4px;                   border-style: solid none dashed none; border-color: #ff0000; }",
+        );
+        assert!(
+            list.0.iter().any(|i| matches!(i, DisplayItem::FillRect { width, height, .. } if *width >= 100.0 && *height == 4.0)),
+            "solid top strip spans the box"
+        );
+    }
+
+    #[test]
+    fn iframe_emits_frame_marker_at_paint_position() {
+        // Marker sits between the underlay and the overlay
+        // sibling, so the spliced frame paints in stacking
+        // order; fallback text paints nothing.
+        let (_, _, list) = build_list(
+            r#"<div class="under"></div><iframe width="100" height="50">FALLBACK</iframe><div class="over"></div>"#,
+            ".under { width: 10px; height: 10px; background-color: #ff0000; }              .over { width: 10px; height: 10px; background-color: #00ff00; }",
+        );
+        let pos = |color: [f32; 4]| {
+            list.0
+                .iter()
+                .position(|i| matches!(i, DisplayItem::FillRect { color: c, .. } if *c == color))
+                .expect("fill")
+        };
+        let marker = list
+            .0
+            .iter()
+            .position(|i| matches!(i, DisplayItem::FrameMarker { .. }))
+            .expect("frame marker");
+        assert!(pos([1.0, 0.0, 0.0, 1.0]) < marker, "under paints before frame");
+        assert!(marker < pos([0.0, 1.0, 0.0, 1.0]), "over paints after frame");
+        assert!(
+            !list.0.iter().any(|i| matches!(i, DisplayItem::Glyphs { .. })),
+            "fallback text paints no glyphs"
+        );
+        // Marker round-trips through the wire bytes.
+        let bytes = list.to_bytes();
+        assert_eq!(DisplayList::from_bytes(&bytes).unwrap(), list);
     }
 
     /// First element with this class, depth-first (mirrors the
@@ -6249,7 +6655,7 @@ mod tests {
 
     #[test]
     fn record121_column_rule_groove_overflow_paints_nothing() {
-        // Groove still paints nothing on overflow columns —
+        // Groove paints shaded bars on overflow columns —
         // the record-112 decision holds past the declared
         // count: no fake solid bar in the overflow gaps.
         let list = multicol_list(

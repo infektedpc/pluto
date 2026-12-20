@@ -78,9 +78,13 @@
 //
 // HONESTY RULE: Pluto has no file picker, no payment
 // handler, no authenticator, no TTS/ASR host. So
-// showOpenFilePicker/showSaveFilePicker/
-// showDirectoryPicker reject NotAllowedError after
-// option validation; PaymentRequest validates like
+// (Stage 1C) showOpenFilePicker/showSaveFilePicker/
+// showDirectoryPicker and the webkitSpeechRecognition
+// alias are NOT exposed at all: presence alone sent
+// sites down a dead-end path instead of their
+// <input type=file> / unprefixed fallback. The picker
+// implementation stays internal for host wiring.
+// PaymentRequest validates like
 // the spec, canMakePayment/hasEnrolledInstrument
 // resolve false, show() rejects NotSupportedError;
 // credentials.create/get with publicKey validate the
@@ -101,7 +105,9 @@
 // only (unreachable without an authenticator);
 // speech voices/results never fabricated (above);
 // createImageBitmap JPEG/GIF/WebP/SVG Blob decode
-// rejects (PNG/BMP real; HTMLImageElement source
+// (Stage 5b: real via registry.hostCompletion host
+// decode; PNG/BMP JS decoders are the no-host fallback;
+// HTMLImageElement source
 // draws through the host canvas when loaded);
 // OffscreenCanvas webgl/webgl2/bitmaprenderer
 // contexts return null (no host), worker 2d is the
@@ -268,7 +274,7 @@
   }
   function b64EncodeBytes(bytes) {
     var text = "";
-    var chunk = 8192;
+    var chunk = 8190; // multiple of 3: btoa padding
     for (var i = 0; i < bytes.length; i += chunk) {
       var part = bytes.subarray(i,
         Math.min(bytes.length, i + chunk));
@@ -1254,8 +1260,11 @@
     }
   }
 
-  // Pickers: no host picker exists — validate, then
-  // reject honestly (never a fake file).
+  // Pickers: no host picker exists. Stage 1C hides
+  // the globals entirely (feature-detection trap:
+  // presence promised a picker that always rejected);
+  // the validate-then-reject implementation stays
+  // internal, ready to expose when a host lands.
   function pickerValidate(options, name) {
     if (options === undefined) return;
     if (options === null ||
@@ -1312,12 +1321,13 @@
     Object.defineProperty(showDirectoryPickerFn, "name",
       { value: "showDirectoryPicker" });
   } catch (e) { /* ignore */ }
-  if (isPage) {
-    defGlobal("showOpenFilePicker", showOpenFilePickerFn);
-    defGlobal("showSaveFilePicker", showSaveFilePickerFn);
-    defGlobal("showDirectoryPicker",
-      showDirectoryPickerFn);
-  }
+  // Stage 1C: not exposed (see above). Delete any
+  // native/prelude names so both engines agree.
+  deleteGlobals(["showOpenFilePicker",
+    "showSaveFilePicker", "showDirectoryPicker"]);
+  void showOpenFilePickerFn;
+  void showSaveFilePickerFn;
+  void showDirectoryPickerFn;
 
   // ---------- PaymentRequest ----------
   var paymentSlots = new WeakMap();
@@ -2365,8 +2375,10 @@
       return undefined;
     }, 0);
   defGlobal("SpeechRecognition", SpeechRecognitionCtor);
-  defGlobal("webkitSpeechRecognition",
-    SpeechRecognitionCtor);
+  // Stage 1C: no webkit-prefixed alias (Chrome-shape
+  // trap; the unprefixed name stays, with its honest
+  // service-not-allowed error event).
+  deleteGlobals(["webkitSpeechRecognition"]);
 
   // ---------- ImageBitmap / createImageBitmap ----------
   var bitmapSlots = new WeakMap();
@@ -2622,6 +2634,37 @@
       height: height, data: out });
   }
   function decodeImageBytes(bytes) {
+    // Stage 5b: the host decoder first (registry.
+    // hostCompletion: engine pluto-paint decode_image —
+    // JPEG/GIF/WebP/PNG/BMP/ICO + SVG rasterisation +
+    // EXIF orientation; image-crate fallback in realms
+    // with no engine host). The JS PNG/BMP decoders stay
+    // as the no-host fallback.
+    var reg = G[Symbol.for("pluto.registry")];
+    if (reg && reg.hostCompletion &&
+        typeof reg.hostCompletion.call === "function") {
+      try {
+        var answer = JSON.parse(reg.hostCompletion.call(
+          "imageDecode",
+          JSON.stringify({
+            dataB64: b64EncodeBytes(bytes)
+          })));
+        if (answer && answer.ok) {
+          return Promise.resolve({
+            width: answer.width, height: answer.height,
+            data: new Uint8ClampedArray(
+              b64DecodeBytes(answer.dataB64))
+          });
+        }
+        if (answer && answer.error &&
+            !(bytes.length > 8 && bytes[0] === 137) &&
+            !(bytes.length > 2 && bytes[0] === 66 &&
+              bytes[1] === 77)) {
+          return Promise.reject(domError(
+            "InvalidStateError", answer.error));
+        }
+      } catch (e) { /* fall through to JS decoders */ }
+    }
     if (bytes.length > 8 && bytes[0] === 137 &&
         bytes[1] === 80 && bytes[2] === 78 &&
         bytes[3] === 71) {
@@ -2633,7 +2676,7 @@
     }
     return Promise.reject(domError("InvalidStateError",
       "createImageBitmap: the source image could " +
-      "not be decoded (PNG and BMP are supported)"));
+      "not be decoded"));
   }
   // Cross-part slot registry: build.rs splits this
   // file into tok prelude parts 27/28 at the
@@ -3024,9 +3067,13 @@
       return offCtxSlot(this, "canvas").offscreen;
     });
 
+  // Stage 1C: createConicGradient + filter are
+  // state-only here (no host paint), so they are not
+  // exposed; detection falls back instead of painting
+  // wrong. Internal state fields stay for save/restore.
   var CTX_METHODS = ["arc", "arcTo", "beginPath",
     "bezierCurveTo", "clearRect", "clip", "closePath",
-    "createConicGradient", "createImageData",
+    "createImageData",
     "createLinearGradient", "createPattern",
     "createRadialGradient", "drawImage", "ellipse",
     "fill", "fillRect", "fillText",
@@ -3039,7 +3086,7 @@
     "save", "scale", "setLineDash", "setTransform",
     "stroke", "strokeRect", "strokeText", "transform",
     "translate"];
-  var CTX_ATTRS = ["direction", "fillStyle", "filter",
+  var CTX_ATTRS = ["direction", "fillStyle",
     "font", "globalAlpha", "globalCompositeOperation",
     "imageSmoothingEnabled", "imageSmoothingQuality",
     "lineCap", "lineDashOffset", "lineJoin",

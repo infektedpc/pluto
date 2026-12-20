@@ -66,6 +66,8 @@
 use thiserror::Error;
 
 pub mod audio;
+pub mod caption;
+pub mod caption_font;
 pub mod canplay;
 pub mod demux;
 pub mod frame;
@@ -140,7 +142,7 @@ pub use session::{
     AdvanceOutput, MEDIA_ERR_DECODE, MEDIA_ERR_NETWORK, MEDIA_ERR_SRC_NOT_SUPPORTED, MediaEvent,
     MediaKind, MediaSession, NetworkState, ReadyState,
 };
-pub use sink::{AudioSink, CpalSink, MediaClock, NullSink};
+pub use sink::{AudioSink, CpalSink, MediaClock, NullSink, resample_linear};
 pub use video::{EncodedAccessUnit, H264Decoder, H264Encoder};
 pub use webvtt::{Cue, TextTrack, TrackKind, parse_webvtt};
 pub use yuv::yuv420_to_rgba;

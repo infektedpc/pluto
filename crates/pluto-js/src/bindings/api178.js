@@ -197,12 +197,15 @@
   }
 
   // ---------------------------------------------------------- Intl
-  // QuickJS-NG ships no Intl. Real en-US formatting; other
-  // locales resolve and format with en-US rules (stated limit —
-  // resolvedOptions().locale reports the requested locale,
-  // which is what feature-detection code reads). Date/number
-  // semantics follow ECMA-402 option handling for the options
-  // sites actually pass.
+  // QuickJS-NG ships no Intl. Real en-US formatting only
+  // (Stage 1C: supportedLocalesOf returns only en/en-US
+  // requests and resolvedOptions().locale is always
+  // 'en-US', matching what actually formats; requested
+  // tags are still validated). Date/number semantics
+  // follow ECMA-402 option handling for the options
+  // sites actually pass. tail_family.js installs the
+  // shared Intl over this one in both engines; this is
+  // the honest fallback.
   if (typeof G.Intl === 'undefined') {
     const MONTHS = ['January','February','March','April','May','June','July',
       'August','September','October','November','December'];
@@ -227,10 +230,19 @@
         return p.toLowerCase();
       }).join('-');
     };
+    const resolveLocale = (locales) => {
+      canonical(localeOf(locales)); // validate
+      return 'en-US';
+    };
+    const supportedLocales = (locales) => {
+      const list = Array.isArray(locales) ? locales : [locales];
+      return list.filter(Boolean).map(canonical)
+        .filter((tag) => tag === 'en' || tag === 'en-US');
+    };
 
     class DateTimeFormat {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         const o = options || {};
         this._o = o;
         // ECMA-402: if no date/time fields and no styles, default
@@ -393,8 +405,7 @@
         ];
       }
       static supportedLocalesOf(locales) {
-        const list = Array.isArray(locales) ? locales : [locales];
-        return list.filter(Boolean).map(canonical);
+        return supportedLocales(locales);
       }
     }
     // Avoid recursion in resolvedOptions default timeZone.
@@ -414,7 +425,7 @@
     const ZERO_DECIMAL = new Set(['JPY','KRW','VND','CLP','ISK','HUF','TWD','UGX']);
     class NumberFormat {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         const o = options || {};
         this._o = o;
         if (o.style === 'currency' && !o.currency) {
@@ -534,14 +545,13 @@
       formatToParts(value) { return this._parts(value); }
       formatRange(a, b) { return this.format(a) + '–' + this.format(b); }
       static supportedLocalesOf(locales) {
-        const list = Array.isArray(locales) ? locales : [locales];
-        return list.filter(Boolean).map(canonical);
+        return supportedLocales(locales);
       }
     }
 
     class PluralRules {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         this._o = options || {};
       }
       select(n) {
@@ -576,7 +586,7 @@
     };
     class RelativeTimeFormat {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         this._o = options || {};
         this.format = this.format.bind(this);
       }
@@ -614,7 +624,7 @@
 
     class ListFormat {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         this._o = options || {};
         this.format = this.format.bind(this);
       }
@@ -646,7 +656,7 @@
 
     class Collator {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         this._o = options || {};
         this.compare = this.compare.bind(this);
       }
@@ -673,7 +683,7 @@
 
     class Segmenter {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         this._o = options || {};
       }
       segment(input) {
@@ -753,7 +763,7 @@
     };
     class DisplayNames {
       constructor(locales, options) {
-        this._locale = canonical(localeOf(locales));
+        this._locale = resolveLocale(locales);
         this._o = options || {};
         if (!this._o.type) throw new TypeError('type is required');
       }
@@ -2287,8 +2297,78 @@
     defGet(nav, 'product', () => 'Gecko');
     defGet(nav, 'productSub', () => '20030107');
     defGet(nav, 'vendorSub', () => '');
-    defGet(nav, 'pdfViewerEnabled', () => false);
+    // Stage 1D identity coherence: `pdfViewerEnabled` /
+    // `plugins` / `mimeTypes` are Window-Navigator surface.
+    // Pluto has no PDF viewer and no plugins, so the honest
+    // shape is `false` + EMPTY PluginArray/MimeTypeArray
+    // (length 0, item/namedItem -> null) — present so
+    // `navigator.plugins.length` feature-detection does not
+    // throw, never populated with fake PDF plugins. The
+    // permissions/devices family re-homes these on
+    // Navigator.prototype; this is the pre-family shape.
+    if (realm === 'page') defGet(nav, 'pdfViewerEnabled', () => false);
     defGet(nav, 'webdriver', () => false);
+    // `vendor` follows the claimed UA live: 'Google Inc.'
+    // for a Chrome/Edge claim, 'Apple Computer, Inc.' for
+    // Safari/WebKit, '' for Pluto/Firefox.
+    try {
+      Object.defineProperty(nav, 'vendor', {
+        get: () => {
+          const ua = String(nav.userAgent || '');
+          if (/Chrome\/\d|CriOS\/\d|Edg\/\d/.test(ua)) {
+            return 'Google Inc.';
+          }
+          if (/Firefox\/\d|FxiOS\/|Pluto\//.test(ua)) return '';
+          return /Safari\/|AppleWebKit\//.test(ua)
+            ? 'Apple Computer, Inc.' : '';
+        },
+        configurable: true, enumerable: true,
+      });
+    } catch (e) { /* frozen navigator: leave as installed */ }
+    if (realm === 'page') {
+      const emptyArrayLike = (tag, extra) => {
+        const proto = { length: 0,
+          item: () => null, namedItem: () => null };
+        if (extra) proto.refresh = () => undefined;
+        Object.defineProperty(proto, Symbol.toStringTag,
+          { value: tag, configurable: true });
+        Object.defineProperty(proto, Symbol.iterator, {
+          value: function* () {}, writable: true,
+          configurable: true,
+        });
+        const ctor = function () {
+          throw new TypeError('Illegal constructor');
+        };
+        Object.defineProperty(ctor, 'name', { value: tag });
+        ctor.prototype = proto;
+        Object.defineProperty(proto, 'constructor',
+          { value: ctor, writable: true, configurable: true });
+        if (typeof G[tag] !== 'function') {
+          try {
+            Object.defineProperty(G, tag, {
+              value: ctor, writable: true, configurable: true,
+            });
+          } catch (e) {}
+        }
+        return Object.create(proto);
+      };
+      if (!('plugins' in nav)) {
+        try {
+          Object.defineProperty(nav, 'plugins', {
+            value: emptyArrayLike('PluginArray', true),
+            configurable: true, enumerable: true,
+          });
+        } catch (e) {}
+      }
+      if (!('mimeTypes' in nav)) {
+        try {
+          Object.defineProperty(nav, 'mimeTypes', {
+            value: emptyArrayLike('MimeTypeArray', false),
+            configurable: true, enumerable: true,
+          });
+        } catch (e) {}
+      }
+    }
     // vibrate/sendBeacon/share are Window Navigator only.
     if (realm === 'page') def(nav, 'vibrate', () => false);
     if (realm === 'page') def(nav, 'sendBeacon', (url, data) => {
@@ -2322,37 +2402,69 @@
     }
     if (!('userAgentData' in nav)) {
       const ua = String(nav.userAgent || '');
-      const chrome = /Chrome\/(\d+)/.exec(ua);
-      const brands = chrome
+      // Stage 1D: Firefox/Safari/CriOS/FxiOS claims have
+      // NO userAgentData (no UA-CH there) — the property
+      // exists and reads `undefined`, never a Pluto-branded
+      // object under a foreign UA. The permissions/devices
+      // family re-derives this live on Navigator.prototype;
+      // this snapshot covers the pre-family window.
+      const hasUad = /Chrome\/\d|Edg\/\d|Pluto\//.test(ua);
+      const chrome = /Chrome\/(\d+)/.exec(ua) || /CriOS\/(\d+)/.exec(ua);
+      const edge = /Edg\/(\d+)/.exec(ua);
+      const pluto = /Pluto\/([0-9.]+)/.exec(ua);
+      // Real full versions parsed from the claimed UA
+      // string itself (never '0.0.0.0').
+      const fullOf = (re) => {
+        const m = re.exec(ua);
+        return m ? m[1] : null;
+      };
+      const uaFullVersion = fullOf(/Edg\/([0-9.]+)/) ||
+        fullOf(/Chrome\/([0-9.]+)/) || fullOf(/CriOS\/([0-9.]+)/) ||
+        (pluto ? pluto[1] : '0');
+      const brands = edge
+        ? [{ brand: 'Chromium', version: edge[1] },
+           { brand: 'Microsoft Edge', version: edge[1] },
+           { brand: 'Not-A.Brand', version: '99' }]
+        : chrome
         ? [{ brand: 'Chromium', version: chrome[1] },
            { brand: 'Google Chrome', version: chrome[1] },
            { brand: 'Not-A.Brand', version: '99' }]
-        : [{ brand: 'Pluto', version: '0' },
+        : [{ brand: 'Pluto',
+             version: pluto ? pluto[1].split('.')[0] : '0' },
            { brand: 'Not-A.Brand', version: '99' }];
+      const uadPlatform = /Windows NT/.test(ua) ? 'Windows'
+        : /iPhone|iPad/.test(ua) ? 'iOS'
+        : /Android/.test(ua) ? 'Android'
+        : /Macintosh|Mac OS X/.test(ua) ? 'macOS'
+        : /FreeBSD/.test(ua) ? 'FreeBSD' : 'Linux';
+      const uadMobile = /Mobile|iPhone/.test(ua);
       const uad = {
-        brands, mobile: false, platform: 'Linux',
+        brands, mobile: uadMobile, platform: uadPlatform,
         getHighEntropyValues(hints) {
-          const out = { brands, mobile: false, platform: 'Linux' };
+          const out = { brands, mobile: uadMobile, platform: uadPlatform };
           for (const h of hints || []) {
             if (h === 'architecture') out.architecture = 'x86';
             else if (h === 'bitness') out.bitness = '64';
             else if (h === 'model') out.model = '';
             else if (h === 'platformVersion') out.platformVersion = '';
-            else if (h === 'uaFullVersion') out.uaFullVersion = chrome ? chrome[1] + '.0.0.0' : '0.0.0.0';
+            else if (h === 'uaFullVersion') out.uaFullVersion = uaFullVersion;
             else if (h === 'fullVersionList') {
               out.fullVersionList = brands.map((b) => ({
-                brand: b.brand, version: b.version + '.0.0.0',
+                brand: b.brand,
+                version: b.brand === 'Not-A.Brand'
+                  ? '99.0.0.0' : uaFullVersion,
               }));
             } else if (h === 'wow64') out.wow64 = false;
-            else if (h === 'formFactors') out.formFactors = ['Desktop'];
+            else if (h === 'formFactors') out.formFactors = [uadMobile ? 'Mobile' : 'Desktop'];
           }
           return Promise.resolve(out);
         },
-        toJSON() { return { brands, mobile: false, platform: 'Linux' }; },
+        toJSON() { return { brands, mobile: uadMobile, platform: uadPlatform }; },
       };
       try {
         Object.defineProperty(nav, 'userAgentData', {
-          value: uad, configurable: true, enumerable: true,
+          value: hasUad ? uad : undefined,
+          configurable: true, enumerable: true,
         });
       } catch (e) {}
     }
@@ -3486,7 +3598,7 @@
       if (!details || details.tagName !== 'DETAILS') return;
       if (event.defaultPrevented) return;
       details.open = !details.open;
-    }, true);
+    }, { capture: true, __pluto_internal: true });
 
     // ---- form / media element extras
     const Input = G.HTMLInputElement;
@@ -3570,6 +3682,109 @@
           function () { return this.getAttribute('fetchpriority') || 'auto'; },
           function (v) { this.setAttribute('fetchpriority', String(v)); });
       }
+    }
+    // Iframe surface reflection (Stage 1A; the tok-js
+    // prelude mirrors this): sandbox/srcdoc/allow/
+    // referrerPolicy reflect the content attributes and
+    // never throw on read/write. Stage 4:
+    // contentWindow is the child-process frame proxy
+    // (null with no live frame); contentDocument stays
+    // null even same-origin (sync cross-process access
+    // deferred by decision — see frames.rs).
+    const Iframe = G.HTMLIFrameElement;
+    if (Iframe && Iframe.prototype) {
+      for (const prop of ['srcdoc', 'allow']) {
+        defGet(Iframe.prototype, prop,
+          function () { return this.getAttribute(prop) || ''; },
+          function (v) { this.setAttribute(prop, String(v)); });
+      }
+      const REFERRER_POLICIES = ['', 'no-referrer',
+        'no-referrer-when-downgrade', 'same-origin', 'origin',
+        'strict-origin', 'origin-when-cross-origin',
+        'strict-origin-when-cross-origin', 'unsafe-url'];
+      defGet(Iframe.prototype, 'referrerPolicy',
+        function () {
+          const lower = (this.getAttribute('referrerpolicy') || '')
+            .toLowerCase();
+          return REFERRER_POLICIES.includes(lower) ? lower : '';
+        },
+        function (v) { this.setAttribute('referrerpolicy', String(v)); });
+      // sandbox is a DOMTokenList over the attribute:
+      // identity-stable per element, live both ways.
+      const sandboxLists = new WeakMap();
+      defGet(Iframe.prototype, 'sandbox', function () {
+        const el = this;
+        let list = sandboxLists.get(el);
+        if (list) return list;
+        const tokens = () => {
+          const raw = el.getAttribute('sandbox');
+          return raw ? raw.split(/\s+/).filter((t) => t !== '') : [];
+        };
+        const write = (next) => el.setAttribute('sandbox', next.join(' '));
+        const check = (token) => {
+          token = String(token);
+          if (token === '' || /\s/.test(token)) {
+            throw new DOMException(
+              'The token provided must not be empty or contain whitespace',
+              'SyntaxError');
+          }
+          return token;
+        };
+        list = {
+          contains(token) { return tokens().includes(String(token)); },
+          add(...args) {
+            const next = tokens();
+            for (const arg of args) {
+              const token = check(arg);
+              if (!next.includes(token)) next.push(token);
+            }
+            write(next);
+          },
+          remove(...args) {
+            const drop = args.map(check);
+            write(tokens().filter((t) => !drop.includes(t)));
+          },
+          toggle(token, force) {
+            token = check(token);
+            const has = tokens().includes(token);
+            const want = force === undefined ? !has : !!force;
+            if (want && !has) list.add(token);
+            if (!want && has) list.remove(token);
+            return want;
+          },
+          item(index) {
+            const all = tokens();
+            return index >= 0 && index < all.length ? all[index] : null;
+          },
+          toString() { return tokens().join(' '); },
+        };
+        Object.defineProperties(list, {
+          length: { enumerable: true, configurable: true,
+            get() { return tokens().length; } },
+          value: { enumerable: true, configurable: true,
+            get() { return tokens().join(' '); },
+            set(v) { el.setAttribute('sandbox', String(v)); } },
+        });
+        sandboxLists.set(el, list);
+        return list;
+      });
+      const frameWindows = new WeakMap();
+      defGet(Iframe.prototype, 'contentWindow', function () {
+        let proxy = frameWindows.get(this);
+        if (proxy) return proxy;
+        if (!G.__pluto_frame_window_for) return null;
+        proxy = G.__pluto_frame_window_for(this);
+        if (!proxy) return null;
+        if (proxy.__plutoFrameHandle && G.__pluto_frame_proxies) {
+          const existing = G.__pluto_frame_proxies[proxy.__plutoFrameHandle];
+          if (existing) proxy = existing;
+          else G.__pluto_frame_proxies[proxy.__plutoFrameHandle] = proxy;
+        }
+        frameWindows.set(this, proxy);
+        return proxy;
+      });
+      defGet(Iframe.prototype, 'contentDocument',
+        function () { return null; });
     }
     const Canvas = G.HTMLCanvasElement;
     if (Canvas && Canvas.prototype) {

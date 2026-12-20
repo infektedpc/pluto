@@ -174,6 +174,13 @@ pub struct TestHost {
     pub canvas_gradients: std::collections::HashMap<u64, pluto_paint::canvas::CanvasGradient>,
     /// Next canvas gradient id.
     pub next_canvas_gradient_id: u64,
+    /// Canvas patterns by host id (allocated by
+    /// `CreatePattern`, Stage 5a2): the pattern + whether its
+    /// source was origin-clean (a dirty source taints a canvas
+    /// the pattern is set on).
+    pub canvas_patterns: std::collections::HashMap<u64, (pluto_paint::canvas::CanvasPattern, bool)>,
+    /// Next canvas pattern id.
+    pub next_canvas_pattern_id: u64,
     /// Decoded pixels for `<img>` elements, by element
     /// (`(width, height, rgba, origin_clean)` — set via
     /// `SetImagePixels`, as the production host is fed by the
@@ -260,6 +267,8 @@ impl TestHost {
             webgl: std::collections::HashMap::new(),
             canvas_gradients: std::collections::HashMap::new(),
             next_canvas_gradient_id: 1,
+            canvas_patterns: std::collections::HashMap::new(),
+            next_canvas_pattern_id: 1,
             canvas_image_pixels: std::collections::HashMap::new(),
             scroll_offsets: std::collections::HashMap::new(),
             viewport_scroll: (0.0, 0.0),
@@ -972,6 +981,9 @@ impl TestHost {
                 .get(id)
                 .cloned()
                 .map(CanvasPaint::Gradient),
+            // Patterns ride beside the paint in the raster;
+            // the `SetFill` / `SetStroke` arms resolve them.
+            CanvasPaintSpec::Pattern(_) => None,
         }
     }
 
@@ -991,6 +1003,42 @@ impl TestHost {
                 CanvasPaintSpec::Gradient(id)
             }
         }
+    }
+
+    /// The effective `fillStyle` spec for `key`: a set pattern
+    /// overrides the solid/gradient paint (Stage 5a2). The
+    /// pattern resolves back to its host id by value, like
+    /// gradients in [`Self::paint_to_spec`].
+    fn canvas_fill_spec(&mut self, key: DomKey) -> CanvasPaintSpec {
+        let pattern = self.canvas_ensure(key).fill_pattern().cloned();
+        if let Some(pattern) = pattern {
+            let id = self
+                .canvas_patterns
+                .iter()
+                .find(|(_, (p, _))| *p == pattern)
+                .map(|(id, _)| *id)
+                .unwrap_or(0);
+            return CanvasPaintSpec::Pattern(id);
+        }
+        let paint = self.canvas_ensure(key).fill_paint().clone();
+        self.paint_to_spec(&paint)
+    }
+
+    /// The effective `strokeStyle` spec for `key` (see
+    /// [`Self::canvas_fill_spec`]).
+    fn canvas_stroke_spec(&mut self, key: DomKey) -> CanvasPaintSpec {
+        let pattern = self.canvas_ensure(key).stroke_pattern().cloned();
+        if let Some(pattern) = pattern {
+            let id = self
+                .canvas_patterns
+                .iter()
+                .find(|(_, (p, _))| *p == pattern)
+                .map(|(id, _)| *id)
+                .unwrap_or(0);
+            return CanvasPaintSpec::Pattern(id);
+        }
+        let paint = self.canvas_ensure(key).stroke_paint().clone();
+        self.paint_to_spec(&paint)
     }
 }
 
@@ -2092,12 +2140,20 @@ impl DomHost for TestHost {
             .push((url.to_string(), base_url.to_string()));
     }
 
+    fn decode_image_rgba(&mut self, bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        // Same decoder the engine host uses (Stage 5b).
+        pluto_paint::decode_image(bytes)
+            .ok()
+            .map(|img| (img.width, img.height, img.rgba))
+    }
+
     // --- Stage 15 (M7 Phase 3, Rec 8/9): 2D canvas ---
 
     fn canvas_call(&mut self, key: DomKey, call: CanvasCall) -> CanvasOutcome {
         use pluto_paint::DecodedImage;
         use pluto_paint::canvas::{
-            Canvas2d, CanvasGradient, CanvasGradientKind, CanvasPaint, parse_canvas_color,
+            Canvas2d, CanvasGradient, CanvasGradientKind, CanvasPaint, CanvasPattern,
+            PatternRepetition, format_canvas_color, parse_canvas_color,
         };
         match call {
             CanvasCall::Ensure => {
@@ -2146,15 +2202,22 @@ impl DomHost for TestHost {
                 CanvasOutcome::Bool(ok)
             }
             CanvasCall::SetFill(spec) => {
-                if let Some(paint) = self.paint_spec_to_paint(&spec) {
+                if let CanvasPaintSpec::Pattern(id) = spec {
+                    if let Some((pattern, clean)) =
+                        self.canvas_patterns.get(&id).cloned()
+                    {
+                        let canvas = self.canvas_ensure(key);
+                        canvas.set_fill_pattern(Some(pattern));
+                        if !clean {
+                            canvas.taint();
+                        }
+                    }
+                } else if let Some(paint) = self.paint_spec_to_paint(&spec) {
                     self.canvas_ensure(key).set_fill(paint);
                 }
                 CanvasOutcome::None
             }
-            CanvasCall::FillStyle => {
-                let paint = self.canvas_ensure(key).fill_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
-            }
+            CanvasCall::FillStyle => CanvasOutcome::Paint(self.canvas_fill_spec(key)),
             CanvasCall::SetFillText(text) => {
                 // An unparseable colour leaves the paint
                 // unchanged, per spec, and the getter then reads
@@ -2162,26 +2225,33 @@ impl DomHost for TestHost {
                 if let Some(color) = parse_canvas_color(&text) {
                     self.canvas_ensure(key).set_fill(CanvasPaint::Solid(color));
                 }
-                let paint = self.canvas_ensure(key).fill_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
+                CanvasOutcome::Paint(self.canvas_fill_spec(key))
             }
             CanvasCall::SetStroke(spec) => {
-                if let Some(paint) = self.paint_spec_to_paint(&spec) {
+                if let CanvasPaintSpec::Pattern(id) = spec {
+                    if let Some((pattern, clean)) =
+                        self.canvas_patterns.get(&id).cloned()
+                    {
+                        let canvas = self.canvas_ensure(key);
+                        canvas.set_stroke_pattern(Some(pattern));
+                        if !clean {
+                            canvas.taint();
+                        }
+                    }
+                } else if let Some(paint) = self.paint_spec_to_paint(&spec) {
                     self.canvas_ensure(key).set_stroke(paint);
                 }
                 CanvasOutcome::None
             }
             CanvasCall::StrokeStyle => {
-                let paint = self.canvas_ensure(key).stroke_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
+                CanvasOutcome::Paint(self.canvas_stroke_spec(key))
             }
             CanvasCall::SetStrokeText(text) => {
                 if let Some(color) = parse_canvas_color(&text) {
                     self.canvas_ensure(key)
                         .set_stroke(CanvasPaint::Solid(color));
                 }
-                let paint = self.canvas_ensure(key).stroke_paint().clone();
-                CanvasOutcome::Paint(self.paint_to_spec(&paint))
+                CanvasOutcome::Paint(self.canvas_stroke_spec(key))
             }
             CanvasCall::SetLineWidth(w) => {
                 self.canvas_ensure(key).set_line_width(w as f32);
@@ -2230,6 +2300,123 @@ impl DomHost for TestHost {
             CanvasCall::TextBaseline => {
                 let baseline = self.canvas_ensure(key).text_baseline().to_string();
                 CanvasOutcome::Text(baseline)
+            }
+            // --- Stage 5a2 drawing state ---
+            CanvasCall::SetGlobalAlpha(alpha) => {
+                self.canvas_ensure(key).set_global_alpha(alpha as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::GlobalAlpha => {
+                let alpha = self.canvas_ensure(key).global_alpha();
+                CanvasOutcome::Number(alpha as f64)
+            }
+            CanvasCall::SetGlobalCompositeOperation(op) => {
+                let ok = self
+                    .canvas_ensure(key)
+                    .set_composite_operation_text(&op);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::GlobalCompositeOperation => {
+                let op = self
+                    .canvas_ensure(key)
+                    .composite_operation()
+                    .as_str()
+                    .to_string();
+                CanvasOutcome::Text(op)
+            }
+            CanvasCall::SetShadowColorText(text) => {
+                let ok = self.canvas_ensure(key).set_shadow_color_text(&text);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::ShadowColor => {
+                let color = self.canvas_ensure(key).shadow_color();
+                CanvasOutcome::Text(format_canvas_color(color))
+            }
+            CanvasCall::SetShadowBlur(blur) => {
+                self.canvas_ensure(key).set_shadow_blur(blur as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::ShadowBlur => {
+                let blur = self.canvas_ensure(key).shadow_blur();
+                CanvasOutcome::Number(blur as f64)
+            }
+            CanvasCall::SetShadowOffsetX(x) => {
+                self.canvas_ensure(key).set_shadow_offset_x(x as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::ShadowOffsetX => {
+                let x = self.canvas_ensure(key).shadow_offset_x();
+                CanvasOutcome::Number(x as f64)
+            }
+            CanvasCall::SetShadowOffsetY(y) => {
+                self.canvas_ensure(key).set_shadow_offset_y(y as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::ShadowOffsetY => {
+                let y = self.canvas_ensure(key).shadow_offset_y();
+                CanvasOutcome::Number(y as f64)
+            }
+            CanvasCall::SetLineDash(segments) => {
+                let segments: Vec<f32> =
+                    segments.iter().map(|v| *v as f32).collect();
+                let ok = self.canvas_ensure(key).set_line_dash(segments);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::LineDash => {
+                let dash: Vec<f64> = self
+                    .canvas_ensure(key)
+                    .line_dash()
+                    .iter()
+                    .map(|v| *v as f64)
+                    .collect();
+                CanvasOutcome::Numbers(dash)
+            }
+            CanvasCall::SetLineDashOffset(offset) => {
+                self.canvas_ensure(key)
+                    .set_line_dash_offset(offset as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::LineDashOffset => {
+                let offset = self.canvas_ensure(key).line_dash_offset();
+                CanvasOutcome::Number(offset as f64)
+            }
+            CanvasCall::SetMiterLimit(limit) => {
+                self.canvas_ensure(key).set_miter_limit(limit as f32);
+                CanvasOutcome::None
+            }
+            CanvasCall::MiterLimit => {
+                let limit = self.canvas_ensure(key).miter_limit();
+                CanvasOutcome::Number(limit as f64)
+            }
+            CanvasCall::SetFilter(text) => {
+                let ok = self.canvas_ensure(key).set_filter(&text);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::Filter => {
+                let filter = self.canvas_ensure(key).filter().to_string();
+                CanvasOutcome::Text(filter)
+            }
+            CanvasCall::SetImageSmoothingEnabled(enabled) => {
+                self.canvas_ensure(key)
+                    .set_image_smoothing_enabled(enabled);
+                CanvasOutcome::None
+            }
+            CanvasCall::ImageSmoothingEnabled => {
+                let enabled = self.canvas_ensure(key).image_smoothing_enabled();
+                CanvasOutcome::Bool(enabled)
+            }
+            CanvasCall::SetImageSmoothingQuality(quality) => {
+                let ok = self
+                    .canvas_ensure(key)
+                    .set_image_smoothing_quality(&quality);
+                CanvasOutcome::Bool(ok)
+            }
+            CanvasCall::ImageSmoothingQuality => {
+                let quality = self
+                    .canvas_ensure(key)
+                    .image_smoothing_quality()
+                    .to_string();
+                CanvasOutcome::Text(quality)
             }
             CanvasCall::FillRect(x, y, w, h) => {
                 self.canvas_ensure(key)
@@ -2365,6 +2552,13 @@ impl DomHost for TestHost {
                             r2: r2 as f32,
                         }
                     }
+                    CanvasGradientKindSpec::Conic(start_angle, x, y) => {
+                        CanvasGradientKind::Conic {
+                            start_angle: start_angle as f32,
+                            x: x as f32,
+                            y: y as f32,
+                        }
+                    }
                 };
                 let mut gradient = CanvasGradient::new(kind);
                 for (offset, color) in spec.stops {
@@ -2376,14 +2570,106 @@ impl DomHost for TestHost {
                 CanvasOutcome::GradientId(id)
             }
             CanvasCall::AddColorStop(id, offset, color) => {
-                let parsed = parse_canvas_color(&color);
-                match (parsed, self.canvas_gradients.get_mut(&id)) {
-                    (Some(c), Some(g)) => {
-                        g.add_stop(offset, c);
+                let updated = {
+                    let old = self.canvas_gradients.get(&id).cloned();
+                    match (parse_canvas_color(&color), self.canvas_gradients.get_mut(&id)) {
+                        (Some(c), Some(g)) => {
+                            g.add_stop(offset, c);
+                            Some((old, g.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+                match updated {
+                    Some((Some(old), new)) => {
+                        // Live gradient: a canvas already painting
+                        // with it (fillStyle assigned before the
+                        // stop was added) sees the new stop.
+                        if old != new {
+                            for canvas in self.canvases.values_mut() {
+                                if canvas.fill_paint()
+                                    == &CanvasPaint::Gradient(old.clone())
+                                {
+                                    let pattern =
+                                        canvas.fill_pattern().cloned();
+                                    canvas.set_fill(CanvasPaint::Gradient(
+                                        new.clone(),
+                                    ));
+                                    canvas.set_fill_pattern(pattern);
+                                }
+                                if canvas.stroke_paint()
+                                    == &CanvasPaint::Gradient(old.clone())
+                                {
+                                    let pattern =
+                                        canvas.stroke_pattern().cloned();
+                                    canvas.set_stroke(CanvasPaint::Gradient(
+                                        new.clone(),
+                                    ));
+                                    canvas.set_stroke_pattern(pattern);
+                                }
+                            }
+                        }
                         CanvasOutcome::Bool(true)
                     }
-                    _ => CanvasOutcome::Bool(false),
+                    Some(_) => CanvasOutcome::Bool(true),
+                    None => CanvasOutcome::Bool(false),
                 }
+            }
+            CanvasCall::CreatePattern { src, repetition } => {
+                let Some(repetition) = PatternRepetition::parse(&repetition)
+                else {
+                    return CanvasOutcome::Bool(false);
+                };
+                let Some((width, height, rgba, origin_clean)) =
+                    self.webgl_source_pixels(src)
+                else {
+                    return CanvasOutcome::Bool(false);
+                };
+                if width == 0 || height == 0 {
+                    return CanvasOutcome::Bool(false);
+                }
+                let pattern = CanvasPattern::new(
+                    DecodedImage {
+                        width,
+                        height,
+                        rgba,
+                    },
+                    repetition,
+                );
+                let id = self.next_canvas_pattern_id;
+                self.next_canvas_pattern_id += 1;
+                self.canvas_patterns.insert(id, (pattern, origin_clean));
+                CanvasOutcome::PatternId(id)
+            }
+            CanvasCall::SetPatternTransform(id, m) => {
+                let transform = pluto_css::Affine {
+                    a: m[0] as f32,
+                    b: m[1] as f32,
+                    c: m[2] as f32,
+                    d: m[3] as f32,
+                    e: m[4] as f32,
+                    f: m[5] as f32,
+                };
+                let updated = self.canvas_patterns.get_mut(&id).map(|(p, _)| {
+                    let old = p.clone();
+                    p.set_transform(transform);
+                    (old, p.clone())
+                });
+                if let Some((old, new)) = updated
+                    && old != new
+                {
+                    // Live pattern: canvases already painting
+                    // with it see the new transform.
+                    for canvas in self.canvases.values_mut() {
+                        if canvas.fill_pattern() == Some(&old) {
+                            canvas.set_fill_pattern(Some(new.clone()));
+                        }
+                        if canvas.stroke_pattern() == Some(&old) {
+                            canvas.set_stroke_pattern(Some(new.clone()));
+                        }
+                    }
+                }
+                CanvasOutcome::None
             }
             CanvasCall::FillText(text, x, y, _max_width) => {
                 self.canvas_ensure(key)

@@ -59,12 +59,15 @@
 // honest no-host failures.
 //
 // HONESTY RULE: crossOriginIsolated stays false (no
-// COOP/COEP enforcement in Pluto) even though
-// SharedArrayBuffer is exposed (the QuickJS native
-// precedent); the buffer is NOT shared across realms
-// or workers and structuredClone returns the same
-// object (writes are visible, identity is not
-// browser-shaped). FileSystemObserver sees same-realm
+// COOP/COEP enforcement in Pluto), so Stage 1C hides
+// SharedArrayBuffer/Atomics while !crossOriginIsolated
+// (Chrome gating: presence without isolation trapped
+// sites into a non-shared buffer). The implementation
+// stays internal (structuredClone still recognises
+// SABs) and is exposed if isolation ever lands; the
+// buffer is NOT shared across realms or workers and
+// structuredClone returns the same object (writes are
+// visible, identity is not browser-shaped). FileSystemObserver sees same-realm
 // OPFS commits only (other tabs/workers/processes are
 // not observed — no host watch). No top-layer
 // painting, inertness or focus trap is modelled in
@@ -982,8 +985,10 @@
           target.removeEventListener(pair[0], pair[1],
             false);
         } catch (e) { /* ignore */ }
+        // __pluto_internal: UA page listeners, not page
+        // listeners (host-event counts exclude them).
         target.addEventListener(pair[0], pair[1],
-          false);
+          { capture: false, __pluto_internal: true });
       });
     }
     wire(G);
@@ -1823,8 +1828,10 @@
   // object with the SAB prototype adopted, so typed
   // array/DataView views work in both engines.
   // crossOriginIsolated stays false (no COOP/COEP
-  // enforcement) and the buffer is not shared across
-  // realms — stated partials, never fake isolation.
+  // enforcement), so Stage 1C hides the globals while
+  // !crossOriginIsolated (Chrome gating); the buffer
+  // is not shared across realms — stated partials,
+  // never fake isolation.
   var sabSlots = new WeakMap();
   var sabProto = Object.create(Object.prototype);
   var SabCtor = function (length, options) {
@@ -1950,7 +1957,14 @@
         configurable: true
       });
   } catch (e) { /* no Symbol.species */ }
-  defGlobal("SharedArrayBuffer", SabCtor);
+  // Stage 1C: exposed only under cross-origin
+  // isolation (currently never); delete any native
+  // QuickJS name so both engines agree.
+  if (G.crossOriginIsolated === true) {
+    defGlobal("SharedArrayBuffer", SabCtor);
+  } else {
+    deleteGlobals(["SharedArrayBuffer"]);
+  }
   D.isSab = isSab;
 
   var INT_VIEW_NAMES = ["Int8Array", "Uint8Array",
@@ -2199,7 +2213,11 @@
   defAtomic("pause", function () {
     return undefined;
   }, 0);
-  defGlobal("Atomics", AtomicsObj);
+  if (G.crossOriginIsolated === true) {
+    defGlobal("Atomics", AtomicsObj);
+  } else {
+    deleteGlobals(["Atomics"]);
+  }
   if (typeof G.crossOriginIsolated !== "boolean") {
     defGlobal("crossOriginIsolated", false);
   }
@@ -2714,7 +2732,8 @@
   // Toggle/Command events, ViewTransition,
   // DevicePosture, Ink, handwriting. Kept in workers:
   // FileSystemObserver (+ change record),
-  // SharedArrayBuffer/Atomics, structuredClone.
+  // structuredClone. SharedArrayBuffer/Atomics stay
+  // hidden while !crossOriginIsolated (Stage 1C).
   // SW drops FileSystemObserver too.
   var WINDOW_ONLY = ["ToggleEvent", "CommandEvent",
     "ViewTransition", "DevicePosture", "Ink",

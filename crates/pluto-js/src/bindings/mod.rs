@@ -74,6 +74,7 @@ pub mod events;
 pub mod eventsource;
 pub mod fetch;
 pub mod fonts;
+pub mod host_completion;
 pub mod forms;
 pub mod history;
 pub mod indexed_db;
@@ -689,6 +690,9 @@ pub fn registry<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         // canvas wrapper id (same identity rule as 2D above).
         "webglContexts",
         "canvasGradients",
+        // Stage 5a2: live `CanvasPattern` objects, by host
+        // pattern id (the gradient identity rule above).
+        "canvasPatterns",
         // Stage 9 Rec 11: live `PermissionStatus` objects, by id,
         // so a state change can dispatch `onchange` to them.
         "permissionStatuses",
@@ -1178,6 +1182,10 @@ fn install_bindings_in<'js>(
     // Round R19: WebCodecs host (registry.webCodecsHost,
     // openh264 avc1 encode/decode in pluto-media).
     webcodecs::install_webcodecs_host(&ctx).map_err(|e| format!("install WebCodecs host: {e}"))?;
+    // Stage 5b: clipboard / realtime-audio sink / image
+    // decode host (registry.hostCompletion).
+    host_completion::install_host_completion(&ctx, bindings)
+        .map_err(|e| format!("install host completion: {e}"))?;
     text_encoding::install_text_encoding(&ctx)
         .map_err(|e| format!("install TextEncoder/TextDecoder: {e}"))?;
     broadcast::install_broadcast(&ctx, bindings)

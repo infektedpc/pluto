@@ -310,6 +310,15 @@ const SYNC: &[(&str, &str)] = &[
     md(CanvasRenderingContext2D,"fillRect"),
     md(CanvasRenderingContext2D,"canvas"),
     md(CanvasRenderingContext2D,"fillStyle"),
+    md(CanvasRenderingContext2D,"globalAlpha"),
+    md(CanvasRenderingContext2D,"globalCompositeOperation"),
+    md(CanvasRenderingContext2D,"shadowColor"),
+    md(CanvasRenderingContext2D,"filter"),
+    md(CanvasRenderingContext2D,"imageSmoothingEnabled"),
+    md(CanvasRenderingContext2D,"createConicGradient"),
+    md(CanvasRenderingContext2D,"createPattern"),
+    md(CanvasRenderingContext2D,"setLineDash"),
+    md(CanvasRenderingContext2D,"getLineDash"),
     md(ImageData,"width"),md(CanvasGradient,"addColorStop"),
     md(CanvasPattern,"setTransform"),md(TextMetrics,"width"),
     md(Path2D,"moveTo"),md(MessageEvent,"data"));
@@ -564,7 +573,8 @@ const SYNC: &[(&str, &str)] = &[
     x.shadowColor,x.shadowBlur,x.shadowOffsetX,
     x.shadowOffsetY,x.lineDashOffset,x.getLineDash().length,
     x.imageSmoothingEnabled,x.imageSmoothingQuality,
-    x.filter,x.direction,x.isContextLost()].join(","));
+    ("filter" in x),x.filter,x.direction,
+    x.isContextLost()].join(","));
   var m=x.getTransform();
   out.push("transform="+[m.a,m.b,m.c,m.d,m.e,m.f].join(",")+
     "/matrix="+(m instanceof DOMMatrix)+"/is2D="+m.is2D+
@@ -628,18 +638,35 @@ const SYNC: &[(&str, &str)] = &[
   x.imageSmoothingEnabled=false;
   x.imageSmoothingQuality="high";
   x.imageSmoothingQuality="bogus";
-  x.filter="blur(2px)";x.direction="rtl";x.direction="bogus";
+  x.direction="rtl";x.direction="bogus";
+  // Stage 5a2: filter + createConicGradient are exposed
+  // and forward to the raster (pixel probes below);
+  // values the raster rejects keep the previous filter.
+  x.filter="invert(1)";
+  out.push("filter="+(("filter" in x))+"/"+x.filter);
+  x.filter="url(#f)";x.filter="drop-shadow(1px 1px 1px red)";
+  x.filter="bogus";
+  out.push("filterInvalid="+x.filter);
+  x.filter="none";
   out.push("misc="+[x.miterLimit,x.lineDashOffset,
     x.imageSmoothingEnabled,x.imageSmoothingQuality,
+    ("filter" in x),typeof x.createConicGradient,
     x.filter,x.direction].join(","));
   x.save();
   x.fillStyle="#0000ff";x.lineWidth=9;x.globalAlpha=0.25;
   x.setLineDash([1,1]);
+  x.globalCompositeOperation="multiply";
+  x.filter="grayscale(1)";x.shadowBlur=9;
+  x.imageSmoothingEnabled=true;
   out.push("saved="+[x.fillStyle,x.lineWidth,x.globalAlpha,
-    x.getLineDash().join("-")].join(","));
+    x.getLineDash().join("-"),x.globalCompositeOperation,
+    x.filter,x.shadowBlur,x.imageSmoothingEnabled]
+    .join(","));
   x.restore();
   out.push("restored="+[x.fillStyle,x.lineWidth,x.globalAlpha,
-    x.getLineDash().join("-")].join(","));
+    x.getLineDash().join("-"),x.globalCompositeOperation,
+    x.filter,x.shadowBlur,x.imageSmoothingEnabled]
+    .join(","));
   x.restore();
   out.push("restoreEmpty="+x.lineWidth);
   return out.join("\n");
@@ -810,13 +837,16 @@ const SYNC: &[(&str, &str)] = &[
   out.push("radial="+(x.fillStyle===rg));
   attempt("radialNeg",function(){
     return x.createRadialGradient(0,0,-1,0,0,1);});
-  var cg=x.createConicGradient(0,4,3);
-  cg.addColorStop(0,"red");cg.addColorStop(1,"blue");
-  x.fillStyle=cg;
-  out.push("conic="+(cg instanceof CanvasGradient)+"/"+
-    (x.fillStyle===cg));
-  attempt("conicColor",function(){
-    cg.addColorStop(0.5,"not-a-colour");});
+  // Stage 5a2: conic gradient is a real paint.
+  var conic=x.createConicGradient(0,4,3);
+  conic.addColorStop(0,"#ff0000");
+  conic.addColorStop(0.5,"#0000ff");
+  conic.addColorStop(1,"#ff0000");
+  x.fillStyle=conic;
+  out.push("conic="+typeof x.createConicGradient+"/"+
+    (conic instanceof CanvasGradient)+"/"+
+    (x.fillStyle===conic));
+  x.fillStyle="#123456";
   var pat=x.createPattern(c,"repeat");
   out.push("pattern="+(pat instanceof CanvasPattern)+"/tag="+
     Object.prototype.toString.call(pat)+"/keys="+
@@ -873,6 +903,165 @@ const SYNC: &[(&str, &str)] = &[
   x.lineTo(8,6);x.closePath();
   x.fillStyle="#ffff00";x.fill();
   out.push("arcTo="+x.getImageData(7,5,1,1).data[0]);
+  return out.join("\n");
+ "##,
+    ),
+    (
+        "canvas-state-pixels",
+        r##"
+  // Stage 5a2: every formerly state-only surface must move
+  // pixels, identically in both engines. Expectations are
+  // encoded as booleans/exact pixels so a state-only
+  // regression (identical in both engines) still fails.
+  var out=[];
+  function mk(w,h){
+    var c=document.createElement("canvas");
+    c.width=w;c.height=h;
+    return c.getContext("2d");
+  }
+  function px(x,pxX,pxY){
+    var d=x.getImageData(pxX,pxY,1,1).data;
+    return [d[0],d[1],d[2],d[3]].join(",");
+  }
+  // globalAlpha over transparent + over white.
+  var a=mk(10,10);
+  a.globalAlpha=0.5;a.fillStyle="#ff0000";
+  a.fillRect(0,0,10,10);
+  out.push("alpha="+px(a,5,5));
+  var a2=mk(10,10);
+  a2.fillStyle="#ffffff";a2.fillRect(0,0,10,10);
+  a2.globalAlpha=0.5;a2.fillStyle="#ff0000";
+  a2.fillRect(0,0,10,10);
+  out.push("alphaOver="+px(a2,5,5));
+  // Composite ops: destination-out erases, multiply
+  // darkens, copy erases outside the shape, xor erases
+  // the overlap.
+  var co=mk(10,10);
+  co.fillStyle="#0000ff";co.fillRect(0,0,10,10);
+  co.globalCompositeOperation="destination-out";
+  co.fillStyle="#ff0000";co.fillRect(0,0,5,10);
+  out.push("destOut="+px(co,2,5)+"/"+px(co,7,5));
+  var mu=mk(4,4);
+  mu.fillStyle="rgb(128,128,128)";mu.fillRect(0,0,4,4);
+  mu.globalCompositeOperation="multiply";
+  mu.fillStyle="#ff0000";mu.fillRect(0,0,4,4);
+  out.push("multiply="+px(mu,2,2));
+  var cp=mk(10,10);
+  cp.fillStyle="#0000ff";cp.fillRect(0,0,10,10);
+  cp.globalCompositeOperation="copy";
+  cp.fillStyle="#ff0000";cp.fillRect(0,0,5,10);
+  out.push("copy="+px(cp,2,5)+"/"+px(cp,7,5));
+  var xr=mk(10,10);
+  xr.fillStyle="#0000ff";xr.fillRect(0,0,10,10);
+  xr.globalCompositeOperation="xor";
+  xr.fillStyle="#ff0000";xr.fillRect(0,0,5,10);
+  out.push("xor="+px(xr,2,5)+"/"+px(xr,7,5));
+  // Line dash + offset.
+  var da=mk(40,20);
+  da.strokeStyle="#ff0000";da.lineWidth=4;
+  da.setLineDash([10,10]);
+  da.beginPath();da.moveTo(0,10);da.lineTo(40,10);
+  da.stroke();
+  out.push("dash="+px(da,5,10)+"/"+px(da,15,10)+"/"+
+    px(da,25,10)+"/"+px(da,35,10));
+  var db=mk(40,20);
+  db.strokeStyle="#ff0000";db.lineWidth=4;
+  db.setLineDash([10,10]);db.lineDashOffset=10;
+  db.beginPath();db.moveTo(0,10);db.lineTo(40,10);
+  db.stroke();
+  out.push("dashOffset="+px(db,5,10)+"/"+px(db,15,10));
+  // Shadow offset + blur halo.
+  var sh=mk(40,30);
+  sh.shadowColor="#000000";sh.shadowOffsetX=10;
+  sh.fillStyle="#ff0000";sh.fillRect(5,10,10,10);
+  out.push("shadow="+px(sh,10,15)+"/"+px(sh,20,15)+"/"+
+    px(sh,2,15));
+  var sb=mk(40,30);
+  sb.shadowColor="black";sb.shadowBlur=6;
+  sb.fillStyle="#ff0000";sb.fillRect(15,10,10,10);
+  var halo=sb.getImageData(12,15,1,1).data;
+  out.push("shadowBlur="+(halo[3]>0&&halo[3]<255)+"/"+
+    px(sb,20,15));
+  // Pattern: repeat tiles, no-repeat leaves the rest
+  // empty, setTransform shifts the tile, identity holds.
+  var tile=document.createElement("canvas");
+  tile.width=2;tile.height=2;
+  var tx=tile.getContext("2d");
+  tx.fillStyle="#ff0000";tx.fillRect(0,0,1,1);
+  tx.fillStyle="#00ff00";tx.fillRect(1,0,1,1);
+  tx.fillStyle="#0000ff";tx.fillRect(0,1,1,1);
+  tx.fillStyle="#ffffff";tx.fillRect(1,1,1,1);
+  var pa=mk(8,8);
+  var pat=pa.createPattern(tile,"repeat");
+  pa.fillStyle=pat;
+  out.push("patternId="+(pat instanceof CanvasPattern)+
+    "/"+(pa.fillStyle===pat));
+  pa.fillRect(0,0,8,8);
+  out.push("pattern="+px(pa,0,0)+"/"+px(pa,1,0)+"/"+
+    px(pa,4,4)+"/"+px(pa,5,5));
+  var pn=mk(8,8);
+  pn.fillStyle=pn.createPattern(tile,"no-repeat");
+  pn.fillRect(0,0,8,8);
+  out.push("patternNoRepeat="+px(pn,1,1)+"/"+px(pn,4,4));
+  var pt=mk(8,8);
+  var patT=pt.createPattern(tile,"repeat");
+  patT.setTransform({a:1,b:0,c:0,d:1,e:1,f:0});
+  pt.fillStyle=patT;pt.fillRect(0,0,8,8);
+  out.push("patternTransform="+px(pt,1,0)+"/"+px(pt,2,0));
+  patT.setTransform();
+  pt.fillRect(0,0,8,8);
+  out.push("patternTransformReset="+px(pt,0,0));
+  // Conic gradient quadrants (0 = east, sweeping
+  // clockwise in y-down space).
+  var cg=mk(21,21);
+  var conic=cg.createConicGradient(0,10,10);
+  conic.addColorStop(0,"#ff0000");
+  conic.addColorStop(0.25,"#00ff00");
+  conic.addColorStop(0.5,"#0000ff");
+  conic.addColorStop(0.75,"#ffffff");
+  conic.addColorStop(1,"#ff0000");
+  cg.fillStyle=conic;cg.fillRect(0,0,21,21);
+  var east=cg.getImageData(19,10,1,1).data;
+  var south=cg.getImageData(10,19,1,1).data;
+  var west=cg.getImageData(1,10,1,1).data;
+  var north=cg.getImageData(10,1,1,1).data;
+  out.push("conic="+(east[0]>200&&east[1]<80)+"/"+
+    (south[1]>200&&south[0]<80)+"/"+
+    (west[2]>200&&west[0]<80)+"/"+
+    (north[0]>200&&north[1]>200&&north[2]>200));
+  // Filter: invert/brightness/opacity move pixels,
+  // invalid values keep the previous filter, none clears.
+  var fi=mk(10,10);
+  fi.filter="invert(1)";fi.fillStyle="#ff0000";
+  fi.fillRect(0,0,10,10);
+  out.push("filterInvert="+px(fi,5,5)+"/"+fi.filter);
+  fi.filter="url(#f)";
+  fi.fillRect(0,0,10,10);
+  out.push("filterKept="+px(fi,5,5)+"/"+fi.filter);
+  fi.filter="none";
+  fi.fillRect(0,0,10,10);
+  out.push("filterNone="+px(fi,5,5)+"/"+fi.filter);
+  var fb=mk(10,10);
+  fb.filter="brightness(0.5) opacity(0.5)";
+  fb.fillStyle="#ff0000";fb.fillRect(0,0,10,10);
+  out.push("filterChain="+px(fb,5,5));
+  // Image smoothing: blended seam when enabled, hard
+  // edge when disabled.
+  var src=document.createElement("canvas");
+  src.width=2;src.height=1;
+  var sx=src.getContext("2d");
+  sx.fillStyle="#000000";sx.fillRect(0,0,1,1);
+  sx.fillStyle="#ffffff";sx.fillRect(1,0,1,1);
+  var sm=mk(8,1);
+  sm.drawImage(src,0,0,8,1);
+  var seam=sm.getImageData(3,0,1,1).data;
+  out.push("smoothing="+(seam[0]>0&&seam[0]<255)+"/"+
+    sm.imageSmoothingEnabled);
+  var sn=mk(8,1);
+  sn.imageSmoothingEnabled=false;
+  sn.drawImage(src,0,0,8,1);
+  out.push("noSmoothing="+px(sn,3,0)+"/"+px(sn,4,0)+
+    "/"+sn.imageSmoothingEnabled);
   return out.join("\n");
  "##,
     ),
