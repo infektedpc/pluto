@@ -15,8 +15,9 @@ ICON_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
 APP_DIR="$HOME/.local/share/applications"
 
 # The PNG rides in the repo as base64 (the snapshot push cannot carry
-# binary files); decode it on the fly if the PNG itself is absent.
-if [ ! -f "$ICON_SRC" ] && [ -f "$ICON_SRC.b64" ]; then
+# binary files); decode it on the fly if the PNG is absent or the
+# base64 is newer (icon updated upstream, stale PNG on this machine).
+if [ -f "$ICON_SRC.b64" ] && { [ ! -f "$ICON_SRC" ] || [ "$ICON_SRC.b64" -nt "$ICON_SRC" ]; }; then
     base64 -d "$ICON_SRC.b64" > "$ICON_SRC"
     echo "Decoded icon from base64: $ICON_SRC"
 fi
