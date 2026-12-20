@@ -4017,12 +4017,22 @@ impl PlutoBrowser {
         let boxed = widget::container(panel)
             .width(Length::Fixed(width))
             .style(panel_container_style);
+        // Anchor under the invoking toolbar button at the nav
+        // row's right end (Erin, 2026-12-19: "why on this
+        // side?" — the panel used to hug the LEFT edge while
+        // its button sits right of the address bar). Standard
+        // browser behaviour: the popup's right edge aligns
+        // with the button's right edge, clamped in-window.
+        let left = extension_popup_left(self.window_size.0, width);
         Some(
             widget::column([
                 cosmic::iced::widget::space()
                     .height(Length::Fixed(BAR_POPUP_TOP))
                     .into(),
                 widget::row([
+                    cosmic::iced::widget::space()
+                        .width(Length::Fixed(left))
+                        .into(),
                     boxed.into(),
                     cosmic::iced::widget::space().width(Length::Fill).into(),
                 ])
@@ -6129,6 +6139,15 @@ pub const BAR_POPUP_TOP: f32 = MENU_OVERLAY_TOP + 32.0;
 /// for a chip's worth of text.
 pub const BAR_POPUP_WIDTH: f32 = 220.0;
 
+/// How far the extension popup's anchor (its toolbar button's
+/// right edge) sits from the window's right edge: the nav
+/// row's right padding + the hamburger button + one gap,
+/// because the extension button (UA Switcher today) sits
+/// immediately left of the hamburger. If the nav row's right
+/// end changes, this must change with it.
+pub const EXT_POPUP_ANCHOR_RIGHT_INSET: f32 =
+    NAV_BAR_PADDING + NAV_ICON_BUTTON_WIDTH + NAV_BAR_SPACING;
+
 /// The new-folder dialog's fixed width (bookmarks round,
 /// 2026-11-28): one name field + two buttons.
 pub const FOLDER_DIALOG_WIDTH: f32 = 320.0;
@@ -6411,6 +6430,17 @@ pub fn tab_preview_left(
 ) -> f32 {
     let x = TAB_STRIP_LEFT + tab_index as f32 * (tab_width + TAB_GAP) - scroll_offset;
     x.clamp(8.0, (window_width - TAB_PREVIEW_WIDTH - 8.0).max(8.0))
+}
+
+/// An extension popup's left edge: right-aligned under its
+/// toolbar button (whose right edge is
+/// [`EXT_POPUP_ANCHOR_RIGHT_INSET`] from the window's right
+/// edge), clamped so the popup never runs off either side of
+/// a narrow window. Pure, so the anchor math is testable
+/// without building the overlay.
+pub fn extension_popup_left(window_width: f32, popup_width: f32) -> f32 {
+    let anchor_right = window_width - EXT_POPUP_ANCHOR_RIGHT_INSET;
+    (anchor_right - popup_width).clamp(8.0, (window_width - popup_width - 8.0).max(8.0))
 }
 
 /// The tab-title fade gradient (record 142): a horizontal
@@ -14603,6 +14633,24 @@ mod tests {
             tab_preview_left(10, 176.0, 0.0, 1920.0),
             1920.0 - TAB_PREVIEW_WIDTH - 8.0
         );
+    }
+
+    // Erin, 2026-12-19 ("why on this side?"): the extension
+    // popup anchors under its right-side toolbar button, not
+    // the window's left edge — its right edge aligns with the
+    // button's right edge, and a narrow window clamps it
+    // in-window instead of pushing it off-screen.
+    #[test]
+    fn extension_popup_left_anchors_under_toolbar_button() {
+        // UA Switcher width in a full-HD window: right edge at
+        // the button's right edge (48px inset), not x=0.
+        let left = extension_popup_left(1920.0, 340.0);
+        assert_eq!(left + 340.0, 1920.0 - EXT_POPUP_ANCHOR_RIGHT_INSET);
+        // Narrow window: clamped to the 8px left margin.
+        assert_eq!(extension_popup_left(360.0, 340.0), 8.0);
+        // Popup wider than the window: still the left margin,
+        // never negative.
+        assert_eq!(extension_popup_left(300.0, 340.0), 8.0);
     }
 
     // Record 142: hovering a tab shows its preview (title +
