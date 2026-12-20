@@ -66,9 +66,7 @@ impl AnimatedValue {
             Value::Rem(v) => Some(AnimatedValue::Length(*v * ctx.root_font_size)),
             Value::Vh(v) => Some(AnimatedValue::Length(*v / 100.0 * ctx.viewport.1)),
             Value::Vw(v) => Some(AnimatedValue::Length(*v / 100.0 * ctx.viewport.0)),
-            Value::Percentage(v) => ctx
-                .pct_basis
-                .map(|b| AnimatedValue::Length(*v / 100.0 * b)),
+            Value::Percentage(v) => ctx.pct_basis.map(|b| AnimatedValue::Length(*v / 100.0 * b)),
             Value::Calc(expr) => match expr.eval(ctx)? {
                 CalcNumber::Px(v) => Some(AnimatedValue::Length(v)),
                 CalcNumber::Pct(_) => None,
@@ -89,7 +87,12 @@ impl AnimatedValue {
             // dotted` → style only). Without this arm keyframe
             // steps for border styles dropped silently — the
             // `to` step vanished and the animation held `from`.
-            Value::BorderSide { width, style, color, .. } => {
+            Value::BorderSide {
+                width,
+                style,
+                color,
+                ..
+            } => {
                 if let Some(style) = style {
                     Some(AnimatedValue::Keyword(style.to_string()))
                 } else if let Some(width) = width {
@@ -153,15 +156,14 @@ impl AnimatedValue {
             (AnimatedValue::Length(a), AnimatedValue::Number(b)) => {
                 Some(AnimatedValue::Number(a + (b - a) * t))
             }
-            (
-                AnimatedValue::Colour(ar, ag, ab, aa),
-                AnimatedValue::Colour(br, bg, bb, ba),
-            ) => Some(AnimatedValue::Colour(
-                lerp_u8(*ar, *br, t),
-                lerp_u8(*ag, *bg, t),
-                lerp_u8(*ab, *bb, t),
-                aa + (ba - aa) * t,
-            )),
+            (AnimatedValue::Colour(ar, ag, ab, aa), AnimatedValue::Colour(br, bg, bb, ba)) => {
+                Some(AnimatedValue::Colour(
+                    lerp_u8(*ar, *br, t),
+                    lerp_u8(*ag, *bg, t),
+                    lerp_u8(*ab, *bb, t),
+                    aa + (ba - aa) * t,
+                ))
+            }
             (AnimatedValue::Transform(a), AnimatedValue::Transform(b)) => {
                 lerp_transform(a, b, t, ctx).map(AnimatedValue::Transform)
             }
@@ -200,11 +202,15 @@ impl AnimatedValue {
 ///   until the end, and hidden→visible becomes visible
 ///   immediately). `collapse` is treated as a plain flip
 ///   (collapse→hidden at 0.5), matching the WPT expectation.
-pub fn discrete_sample(property: &str, from: &AnimatedValue, to: &AnimatedValue, t: f32) -> AnimatedValue {
+pub fn discrete_sample(
+    property: &str,
+    from: &AnimatedValue,
+    to: &AnimatedValue,
+    t: f32,
+) -> AnimatedValue {
     if property == "visibility" {
-        let is_visible = |v: &AnimatedValue| {
-            matches!(v, AnimatedValue::Keyword(k) if k == "visible")
-        };
+        let is_visible =
+            |v: &AnimatedValue| matches!(v, AnimatedValue::Keyword(k) if k == "visible");
         if t <= 0.0 {
             return from.clone();
         }
@@ -227,7 +233,9 @@ pub fn is_discrete_property(property: &str) -> bool {
 }
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
-    (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+    (a as f32 + (b as f32 - a as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 fn css_length_px(l: CssLength, ctx: &CalcCtx) -> f32 {
@@ -270,11 +278,9 @@ fn lerp_transform(
             F::Translate(..) => F::Translate(CssLength::Px(0.0), CssLength::Px(0.0)),
             F::TranslateX(_) => F::TranslateX(CssLength::Px(0.0)),
             F::TranslateY(_) => F::TranslateY(CssLength::Px(0.0)),
-            F::Translate3d(..) => F::Translate3d(
-                CssLength::Px(0.0),
-                CssLength::Px(0.0),
-                CssLength::Px(0.0),
-            ),
+            F::Translate3d(..) => {
+                F::Translate3d(CssLength::Px(0.0), CssLength::Px(0.0), CssLength::Px(0.0))
+            }
             F::TranslateZ(_) => F::TranslateZ(CssLength::Px(0.0)),
             F::Scale(..) => F::Scale(1.0, 1.0),
             F::ScaleX(_) => F::ScaleX(1.0),
@@ -321,9 +327,7 @@ fn lerp_transform(
                 (F::TranslateX(ax), F::TranslateX(bx)) => F::TranslateX(len(*ax, *bx)),
                 (F::TranslateY(ay), F::TranslateY(by)) => F::TranslateY(len(*ay, *by)),
                 (F::TranslateZ(az), F::TranslateZ(bz)) => F::TranslateZ(len(*az, *bz)),
-                (F::Scale(ax, ay), F::Scale(bx, by)) => {
-                    F::Scale(num(*ax, *bx), num(*ay, *by))
-                }
+                (F::Scale(ax, ay), F::Scale(bx, by)) => F::Scale(num(*ax, *bx), num(*ay, *by)),
                 (F::ScaleX(ax), F::ScaleX(bx)) => F::ScaleX(num(*ax, *bx)),
                 (F::ScaleY(ay), F::ScaleY(by)) => F::ScaleY(num(*ay, *by)),
                 (F::ScaleZ(az), F::ScaleZ(bz)) => F::ScaleZ(num(*az, *bz)),
@@ -410,9 +414,7 @@ fn lerp_transform(
 }
 
 /// The `translate3d` equivalent of a translate primitive.
-fn translate3d_of(
-    f: &TransformFunction,
-) -> Option<(CssLength, CssLength, CssLength)> {
+fn translate3d_of(f: &TransformFunction) -> Option<(CssLength, CssLength, CssLength)> {
     use TransformFunction as F;
     let z = CssLength::Px(0.0);
     Some(match *f {
@@ -444,13 +446,15 @@ fn scale3d_of(f: &TransformFunction) -> Option<(f32, f32, f32)> {
 fn matrix3d_of(f: &TransformFunction) -> Option<[f32; 16]> {
     use TransformFunction as F;
     Some(match *f {
-        F::Matrix(m) => pluto_css::Mat4::from_rows([
-            [m[0], m[2], 0.0, m[4]],
-            [m[1], m[3], 0.0, m[5]],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ])
-        .m,
+        F::Matrix(m) => {
+            pluto_css::Mat4::from_rows([
+                [m[0], m[2], 0.0, m[4]],
+                [m[1], m[3], 0.0, m[5]],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .m
+        }
         F::Matrix3d(m) => m,
         F::Perspective(d) => {
             let px = match d {
@@ -536,9 +540,7 @@ pub const DISCRETE_PROPERTIES: &[&str] = &[
 pub fn animatable_pairs(style: &ComputedStyle, ctx: &CalcCtx) -> Vec<(String, String)> {
     ANIMATABLE_PROPERTIES
         .iter()
-        .filter_map(|p| {
-            animated_value_of_style(style, p, ctx).map(|v| (p.to_string(), v.to_css()))
-        })
+        .filter_map(|p| animated_value_of_style(style, p, ctx).map(|v| (p.to_string(), v.to_css())))
         .collect()
 }
 
@@ -633,8 +635,18 @@ pub fn animated_value_of_style(
             }
             .to_string(),
         )),
-        "border-top-style" | "border-right-style" | "border-bottom-style"
-        | "border-left-style" => Some(AnimatedValue::Keyword(style.border.style.to_string())),
+        "border-top-style" => {
+            Some(AnimatedValue::Keyword(style.border.styles[0].to_string()))
+        }
+        "border-right-style" => {
+            Some(AnimatedValue::Keyword(style.border.styles[1].to_string()))
+        }
+        "border-bottom-style" => {
+            Some(AnimatedValue::Keyword(style.border.styles[2].to_string()))
+        }
+        "border-left-style" => {
+            Some(AnimatedValue::Keyword(style.border.styles[3].to_string()))
+        }
         _ => None,
     }
 }
@@ -710,12 +722,17 @@ pub fn apply_animated_value(style: &mut ComputedStyle, property: &str, value: &A
             }
         }
         (
-            "border-top-style" | "border-right-style" | "border-bottom-style"
-            | "border-left-style",
+            "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style",
             AnimatedValue::Keyword(k),
         ) => {
             if let Some(s) = border_style_keyword(k) {
-                style.border.style = s;
+                let side = match property {
+                    "border-top-style" => 0,
+                    "border-right-style" => 1,
+                    "border-bottom-style" => 2,
+                    _ => 3,
+                };
+                style.border.styles[side] = s;
             }
         }
         _ => {}
@@ -910,9 +927,7 @@ impl AnimationEngine {
             return;
         }
         let list = self.animations.entry(id).or_default();
-        list.retain(|a| {
-            !(a.waapi_id.is_none() && a.name.as_deref() == Some(spec.name.as_str()))
-        });
+        list.retain(|a| !(a.waapi_id.is_none() && a.name.as_deref() == Some(spec.name.as_str())));
         list.push(RunningKeyframes {
             timing: AnimTiming::from(&spec),
             name: Some(spec.name.clone()),
@@ -963,10 +978,7 @@ impl AnimationEngine {
         id: DomId,
         pred: impl Fn(&RunningKeyframes) -> bool,
     ) -> Option<&mut RunningKeyframes> {
-        self.animations
-            .get_mut(&id)?
-            .iter_mut()
-            .find(|a| pred(a))
+        self.animations.get_mut(&id)?.iter_mut().find(|a| pred(a))
     }
 
     /// Elapsed seconds for one entry at effective time `now`,
@@ -1164,11 +1176,7 @@ impl AnimationEngine {
 
     /// Cancel a CSS animation by name; returns its underlying base
     /// values when it was running.
-    pub fn cancel_css(
-        &mut self,
-        id: DomId,
-        name: &str,
-    ) -> Option<HashMap<String, AnimatedValue>> {
+    pub fn cancel_css(&mut self, id: DomId, name: &str) -> Option<HashMap<String, AnimatedValue>> {
         let list = self.animations.get_mut(&id)?;
         let pos = list
             .iter()
@@ -1233,11 +1241,7 @@ impl AnimationEngine {
         self.advance_filtered(now, Some(id))
     }
 
-    fn advance_filtered(
-        &mut self,
-        now: Instant,
-        only: Option<DomId>,
-    ) -> EngineOutcome {
+    fn advance_filtered(&mut self, now: Instant, only: Option<DomId>) -> EngineOutcome {
         let now = self.effective_now(now);
         let mut out = EngineOutcome::default();
 
@@ -1312,17 +1316,12 @@ impl AnimationEngine {
                     // forwards fill, else return to the base
                     // values — exactly once.
                     if !a.finish_emitted {
-                        let vals = if matches!(
-                            a.timing.fill_mode,
-                            FillMode::Forwards | FillMode::Both
-                        ) {
-                            last_step_values(a)
-                        } else {
-                            a.base
-                                .iter()
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect()
-                        };
+                        let vals =
+                            if matches!(a.timing.fill_mode, FillMode::Forwards | FillMode::Both) {
+                                last_step_values(a)
+                            } else {
+                                a.base.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                            };
                         push_changed_many(&mut out.changed, *id, vals);
                         match a.waapi_id {
                             Some(wid) => out.waapi_finished.push((*id, wid)),
@@ -1475,8 +1474,9 @@ fn initial_animated_value(property: &str) -> Option<AnimatedValue> {
         "border-collapse" => keyword("separate"),
         "empty-cells" => keyword("show"),
         "isolation" => keyword("auto"),
-        "border-top-style" | "border-right-style" | "border-bottom-style"
-        | "border-left-style" => keyword("none"),
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            keyword("none")
+        }
         _ => None,
     }
 }
@@ -1485,7 +1485,10 @@ fn initial_animated_value(property: &str) -> Option<AnimatedValue> {
 /// `(offset, [(property, value)])` steps: `from` = 0, `to` = 1,
 /// multiple selectors on one step expand to one entry each,
 /// duplicate offsets merge (later declarations win).
-fn normalise_steps(keyframes: &Keyframes, ctx: &CalcCtx) -> Vec<(f32, Vec<(String, AnimatedValue)>)> {
+fn normalise_steps(
+    keyframes: &Keyframes,
+    ctx: &CalcCtx,
+) -> Vec<(f32, Vec<(String, AnimatedValue)>)> {
     let mut steps: Vec<(f32, Vec<(String, AnimatedValue)>)> = Vec::new();
     for step in &keyframes.steps {
         let values: Vec<(String, AnimatedValue)> = step
@@ -1507,9 +1510,7 @@ fn normalise_steps(keyframes: &Keyframes, ctx: &CalcCtx) -> Vec<(f32, Vec<(Strin
             if let Some((_, existing)) = steps.iter_mut().find(|(o, _)| (*o - offset).abs() < 1e-6)
             {
                 for (prop, val) in &values {
-                    if let Some((_, old)) =
-                        existing.iter_mut().find(|(p, _)| *p == *prop)
-                    {
+                    if let Some((_, old)) = existing.iter_mut().find(|(p, _)| *p == *prop) {
                         *old = val.clone();
                     } else {
                         existing.push((prop.clone(), val.clone()));
@@ -1605,8 +1606,6 @@ mod tests {
         }
     }
 
-
-
     /// Read a numeric sampled value regardless of whether it
     /// arrived as `Number` (style snapshot) or `Length`
     /// (`opacity: 0` parses as a bare-zero length).
@@ -1624,9 +1623,8 @@ mod tests {
     }
 
     fn opacity_frames() -> Keyframes {
-        let mut sheet = Stylesheet::parse(
-            "@keyframes fade { from { opacity: 0; } to { opacity: 1; } }",
-        );
+        let mut sheet =
+            Stylesheet::parse("@keyframes fade { from { opacity: 0; } to { opacity: 1; } }");
         sheet.keyframes.drain(..).next().expect("one rule")
     }
 
@@ -1864,7 +1862,12 @@ mod tests {
         );
         engine.clear();
         assert!(engine.is_empty());
-        assert!(engine.advance(start + Duration::from_millis(500)).changed.is_empty());
+        assert!(
+            engine
+                .advance(start + Duration::from_millis(500))
+                .changed
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1956,11 +1959,7 @@ mod tests {
                 CssLength::Px(15.0),
             )])
         );
-        let mid = lerp(
-            vec![],
-            vec![TransformFunction::Scale3d(3.0, 3.0, 3.0)],
-            0.5,
-        );
+        let mid = lerp(vec![], vec![TransformFunction::Scale3d(3.0, 3.0, 3.0)], 0.5);
         assert_eq!(
             mid,
             AnimatedValue::Transform(vec![TransformFunction::Scale3d(2.0, 2.0, 2.0)])
@@ -2002,13 +2001,16 @@ mod tests {
                 direction: AnimationDirection::Normal,
                 fill_mode: FillMode::None,
             },
-            vec![(
-                0.0,
-                vec![("opacity".to_string(), AnimatedValue::Number(0.0))],
-            ), (
-                1.0,
-                vec![("opacity".to_string(), AnimatedValue::Number(1.0))],
-            )],
+            vec![
+                (
+                    0.0,
+                    vec![("opacity".to_string(), AnimatedValue::Number(0.0))],
+                ),
+                (
+                    1.0,
+                    vec![("opacity".to_string(), AnimatedValue::Number(1.0))],
+                ),
+            ],
             HashMap::new(),
             start,
         );
@@ -2032,17 +2034,26 @@ mod tests {
 
     fn opacity_steps() -> Vec<(f32, Vec<(String, AnimatedValue)>)> {
         vec![
-            (0.0, vec![("opacity".to_string(), AnimatedValue::Number(0.0))]),
-            (1.0, vec![("opacity".to_string(), AnimatedValue::Number(1.0))]),
+            (
+                0.0,
+                vec![("opacity".to_string(), AnimatedValue::Number(0.0))],
+            ),
+            (
+                1.0,
+                vec![("opacity".to_string(), AnimatedValue::Number(1.0))],
+            ),
         ]
     }
 
     fn sampled_opacity(out: &EngineOutcome, id: DomId) -> Option<f32> {
-        out.changed.iter().find(|(e, _)| *e == id).and_then(|(_, vals)| {
-            vals.iter()
-                .find(|(p, _)| p == "opacity")
-                .map(|(_, v)| num(v))
-        })
+        out.changed
+            .iter()
+            .find(|(e, _)| *e == id)
+            .and_then(|(_, vals)| {
+                vals.iter()
+                    .find(|(p, _)| p == "opacity")
+                    .map(|(_, v)| num(v))
+            })
     }
 
     /// Rec 11: pausing a WAAPI animation freezes its progress at
@@ -2053,7 +2064,14 @@ mod tests {
         let mut engine = AnimationEngine::new();
         let start = Instant::now();
         let id = test_dom_id();
-        engine.start_waapi(id, 3, waapi_timing(1.0), opacity_steps(), HashMap::new(), start);
+        engine.start_waapi(
+            id,
+            3,
+            waapi_timing(1.0),
+            opacity_steps(),
+            HashMap::new(),
+            start,
+        );
         let out = engine.advance(start + Duration::from_millis(500));
         assert!((sampled_opacity(&out, id).unwrap() - 0.5).abs() < 1e-6);
         assert!(engine.pause_waapi(id, 3, start + Duration::from_millis(500)));
@@ -2073,7 +2091,14 @@ mod tests {
         let mut engine = AnimationEngine::new();
         let start = Instant::now();
         let id = test_dom_id();
-        engine.start_waapi(id, 9, waapi_timing(1.0), opacity_steps(), HashMap::new(), start);
+        engine.start_waapi(
+            id,
+            9,
+            waapi_timing(1.0),
+            opacity_steps(),
+            HashMap::new(),
+            start,
+        );
         let out = engine.advance(start + Duration::from_millis(200));
         assert!((sampled_opacity(&out, id).unwrap() - 0.2).abs() < 1e-6);
         assert!(engine.finish_waapi(id, 9, start + Duration::from_millis(200)));
@@ -2141,11 +2166,10 @@ mod tests {
     }
 
     fn sampled_prop(out: &EngineOutcome, id: DomId, prop: &str) -> Option<AnimatedValue> {
-        out.changed.iter().find(|(e, _)| *e == id).and_then(|(_, vals)| {
-            vals.iter()
-                .find(|(p, _)| p == prop)
-                .map(|(_, v)| v.clone())
-        })
+        out.changed
+            .iter()
+            .find(|(e, _)| *e == id)
+            .and_then(|(_, vals)| vals.iter().find(|(p, _)| p == prop).map(|(_, v)| v.clone()))
     }
 
     #[test]
@@ -2154,15 +2178,36 @@ mod tests {
         let hidden = AnimatedValue::Keyword("hidden".to_string());
         let collapse = AnimatedValue::Keyword("collapse".to_string());
         // Visible→hidden stays visible for any interior progress.
-        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 0.1)), "visible");
-        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 0.9)), "visible");
-        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 0.0)), "visible");
-        assert_eq!(kw(&discrete_sample("visibility", &visible, &hidden, 1.0)), "hidden");
+        assert_eq!(
+            kw(&discrete_sample("visibility", &visible, &hidden, 0.1)),
+            "visible"
+        );
+        assert_eq!(
+            kw(&discrete_sample("visibility", &visible, &hidden, 0.9)),
+            "visible"
+        );
+        assert_eq!(
+            kw(&discrete_sample("visibility", &visible, &hidden, 0.0)),
+            "visible"
+        );
+        assert_eq!(
+            kw(&discrete_sample("visibility", &visible, &hidden, 1.0)),
+            "hidden"
+        );
         // Hidden→visible becomes visible immediately.
-        assert_eq!(kw(&discrete_sample("visibility", &hidden, &visible, 0.1)), "visible");
+        assert_eq!(
+            kw(&discrete_sample("visibility", &hidden, &visible, 0.1)),
+            "visible"
+        );
         // Neither endpoint visible: plain flip at 0.5.
-        assert_eq!(kw(&discrete_sample("visibility", &collapse, &hidden, 0.4)), "collapse");
-        assert_eq!(kw(&discrete_sample("visibility", &collapse, &hidden, 0.6)), "hidden");
+        assert_eq!(
+            kw(&discrete_sample("visibility", &collapse, &hidden, 0.4)),
+            "collapse"
+        );
+        assert_eq!(
+            kw(&discrete_sample("visibility", &collapse, &hidden, 0.6)),
+            "hidden"
+        );
     }
 
     #[test]
@@ -2222,10 +2267,7 @@ mod tests {
         );
         // Past the end the transition completes to `hidden`.
         let out = engine.advance(start + Duration::from_millis(1100));
-        assert_eq!(
-            kw(&sampled_prop(&out, id, "visibility").unwrap()),
-            "hidden"
-        );
+        assert_eq!(kw(&sampled_prop(&out, id, "visibility").unwrap()), "hidden");
     }
 
     #[test]
@@ -2281,7 +2323,7 @@ mod tests {
             "border-left-style",
             &AnimatedValue::Keyword("solid".to_string()),
         );
-        assert_eq!(style.border.style, crate::BorderStyle::Solid);
+        assert_eq!(style.border.styles[3], crate::BorderStyle::Solid);
     }
 
     /// Record 175: a WAAPI seek moves the sampled point, and

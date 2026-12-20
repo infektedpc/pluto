@@ -2,7 +2,8 @@
 //!
 //! Extensions are Wasm components speaking the `pluto:browser`
 //! contract (`wit/browser.wit`: `tabs` + `ui`, plus
-//! `archive` capture/vault-upload from Record 172). The host is
+//! `archive` capture/vault-upload from Record 172 and
+//! `identity` User-Agent switching). The host is
 //! wasmtime 51 with fuel + epoch interruption, per-extension
 //! memory caps, a locked-down WASI context (zero ambient
 //! authority), and a capability-gated linker — an interface the
@@ -17,8 +18,9 @@ pub mod manifest;
 pub mod popup;
 
 pub use host::{
-    ArchiveProvider, CapturedAsset, DenyArchive, ExtensionHost, MemoryTabs, PageSnapshot,
-    TabInfo, TabProvider, post_json_loopback,
+    ArchiveProvider, CapturedAsset, DenyArchive, DenyIdentity, ExtensionHost,
+    IdentityProvider, IdentityState, MemoryTabs, PageSnapshot, TabInfo, TabProvider,
+    UaProfileInfo, post_json_loopback,
 };
 pub use manifest::{
     Capabilities, ExtensionManifest, ManifestError, VerifiedExtension, sign_extension,

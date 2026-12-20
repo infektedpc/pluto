@@ -2615,6 +2615,7 @@ fn destination_str(destination: Destination) -> &'static str {
         Destination::WebSocket => "",
         Destination::Stream => "",
         Destination::Other => "",
+        Destination::Iframe => "iframe",
     }
 }
 
@@ -3764,6 +3765,8 @@ fn install_sw_globals_in<'js>(
     .map_err(|e| format!("install OPFS host: {e}"))?;
     crate::bindings::webcodecs::install_webcodecs_host(&ctx)
         .map_err(|e| format!("install WebCodecs host: {e}"))?;
+    crate::bindings::host_completion::install_host_completion(&ctx, &bindings)
+        .map_err(|e| format!("install host completion: {e}"))?;
 
     // --- scope shape shim (self/location/navigator/console) ---
     let parsed = url::Url::parse(&script_url).ok();

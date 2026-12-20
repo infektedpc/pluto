@@ -31,8 +31,13 @@
 // AudioContext is a silent sink: Pluto has no host audio
 // device wired, so currentTime advances while running and
 // scheduled-source ended events fire, but no samples reach
-// a device and a realtime Analyser reads silence. That is
-// the stated partial, never fabricated audio.
+// a device and a realtime Analyser reads silence. (Stage
+// 5b supersedes this: realtime contexts render the same
+// graph in quanta on a timer pump and push interleaved
+// samples to registry.hostCompletion's pluto-media sink —
+// cpal device when one opens, counting null sink when
+// none does, in which case state reports "interrupted"
+// honestly while the graph/analyser still run.)
 // MediaElement/MediaStream sources output silence (host
 // media samples are not exposed to JS); createMediaStream-
 // Destination and AudioWorkletNode throw NotSupportedError
@@ -2942,7 +2947,8 @@
     if (ctxSlot.kind === "offline") {
       return ctxSlot.renderSample / ctxSlot.sampleRate;
     }
-    if (ctxSlot.state === "running" &&
+    if ((ctxSlot.state === "running" ||
+         ctxSlot.state === "interrupted") &&
         ctxSlot.perfStart !== null) {
       return ctxSlot.timeBase +
         (perfNow() - ctxSlot.perfStart) / 1000;
@@ -3323,6 +3329,74 @@
       return promise;
     }, 1);
 
+  // ---------- realtime host sink (Stage 5b) ----------
+  function audioHostCall(kind, request) {
+    var reg = G[Symbol.for("pluto.registry")];
+    if (!reg || !reg.hostCompletion ||
+        typeof reg.hostCompletion.call !== "function") {
+      return null;
+    }
+    try {
+      return JSON.parse(reg.hostCompletion.call(kind,
+        JSON.stringify(request || {})));
+    } catch (e) {
+      return null;
+    }
+  }
+  var nextAudioContextId = 1;
+  function realtimePump(obj, slot) {
+    slot.pumpTimer = null;
+    if (slot.state !== "running" &&
+        slot.state !== "interrupted") {
+      return;
+    }
+    // Render ahead of the clock by ~120ms in 128-frame
+    // quanta (the offline renderer's pullNode), pushing
+    // interleaved samples to the host sink. Analyser
+    // history fills from the same pull, so a realtime
+    // analyser reads the real graph.
+    var target = Math.floor(
+      (ctxCurrentTime(slot) + 0.12) * slot.sampleRate);
+    var guard = 0;
+    while (slot.renderSample < target && guard < 512) {
+      guard++;
+      var frames = Math.min(128,
+        target - slot.renderSample);
+      var memo = {};
+      var pulled = pullNode(slot.destination, frames,
+        slot.renderSample, memo);
+      var chans = pulled[0];
+      var interleaved = [];
+      for (var i = 0; i < frames; i++) {
+        for (var c = 0; c < slot.channels; c++) {
+          var ch = chans[Math.min(c, chans.length - 1)];
+          interleaved.push(ch ? ch[i] : 0);
+        }
+      }
+      if (slot.hostId) {
+        var answer = audioHostCall("audioWrite", {
+          id: slot.hostId, samples: interleaved
+        });
+        if (answer && answer.ok) {
+          slot.hostFramesWritten =
+            answer.framesWritten || 0;
+          slot.hostAvailable = !!answer.available;
+        }
+      }
+      slot.renderSample += frames;
+      fireEndedSources(slot);
+    }
+    slot.pumpTimer = setTimeout(function () {
+      realtimePump(obj, slot);
+    }, 25);
+  }
+  function stopRealtimePump(slot) {
+    if (slot.pumpTimer) {
+      clearTimeout(slot.pumpTimer);
+      slot.pumpTimer = null;
+    }
+  }
+
   // ---------- AudioContext ----------
   var AudioContext = function AudioContext(options) {
     if (!(this instanceof AudioContext)) {
@@ -3342,6 +3416,11 @@
     slot.latencyHint = options.latencyHint === undefined ?
       "interactive" : options.latencyHint;
     slot.sinkId = "";
+    slot.hostId = "audiocontext-" + (nextAudioContextId++);
+    slot.hostOpened = false;
+    slot.hostAvailable = false;
+    slot.hostFramesWritten = 0;
+    slot.pumpTimer = null;
   };
   finishCtor(AudioContext, "AudioContext", 0,
     AudioContextProto);
@@ -3352,8 +3431,9 @@
   });
   defGetter(AudioContextProto, "outputLatency",
     function () {
-      brand(ctxSlots, this, "AudioContext.outputLatency");
-      return 0;
+      var slot = brand(ctxSlots, this,
+        "AudioContext.outputLatency");
+      return slot.hostAvailable ? 128 / slot.sampleRate : 0;
     });
   defGetter(AudioContextProto, "sinkId", function () {
     return brand(ctxSlots, this,
@@ -3387,10 +3467,38 @@
         "AudioContext.resume: context is closed"));
     }
     return Promise.resolve().then(function () {
-      if (slot.state !== "running") {
-        slot.perfStart = perfNow();
-        setCtxState(self, slot, "running");
+      if (slot.state === "running") return;
+      if (!slot.hostOpened) {
+        var answer = audioHostCall("audioOpen", {
+          id: slot.hostId, sampleRate: slot.sampleRate,
+          channels: slot.channels
+        });
+        slot.hostOpened = !!(answer && answer.ok);
+        slot.hostAvailable = !!(answer &&
+          answer.available);
+        if (!slot.hostAvailable &&
+            typeof console !== "undefined" &&
+            console.warn) {
+          console.warn("AudioContext: no audio output " +
+            "device; rendering to the null sink, state " +
+            "is interrupted");
+        }
       }
+      if (slot.hostOpened) {
+        audioHostCall("audioState", {
+          id: slot.hostId, action: "play"
+        });
+      }
+      slot.renderSample = Math.round(
+        slot.timeBase * slot.sampleRate);
+      slot.perfStart = perfNow();
+      // Honest state: a real device is "running"; the
+      // null sink is "interrupted" (graph + analyser +
+      // clock still run, no samples reach hardware).
+      setCtxState(self, slot,
+        slot.hostAvailable ? "running" : "interrupted");
+      stopRealtimePump(slot);
+      realtimePump(self, slot);
     });
   }, 0);
   defMethod(AudioContextProto, "suspend", function () {
@@ -3401,9 +3509,16 @@
         "AudioContext.suspend: context is closed"));
     }
     return Promise.resolve().then(function () {
-      if (slot.state === "running") {
+      if (slot.state === "running" ||
+          slot.state === "interrupted") {
         slot.timeBase = ctxCurrentTime(slot);
         slot.perfStart = null;
+        stopRealtimePump(slot);
+        if (slot.hostOpened) {
+          audioHostCall("audioState", {
+            id: slot.hostId, action: "pause"
+          });
+        }
         setCtxState(self, slot, "suspended");
       }
     });
@@ -3418,6 +3533,13 @@
     return Promise.resolve().then(function () {
       slot.timeBase = ctxCurrentTime(slot);
       slot.perfStart = null;
+      stopRealtimePump(slot);
+      if (slot.hostOpened) {
+        audioHostCall("audioState", {
+          id: slot.hostId, action: "close"
+        });
+        slot.hostOpened = false;
+      }
       setCtxState(self, slot, "closed");
     });
   }, 0);

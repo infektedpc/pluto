@@ -73,12 +73,20 @@ tokjsDomInstalled := 0
 // Returns false only when this call ran the prelude and it
 // failed; a stale error kind from an earlier page script is
 // not an init failure (globals persist across realm recreate).
+// Capture the failing part's error into tokjsErrBuf so the
+// Rust init error names it (a bare -1 hid which of the 45
+// prelude parts broke).
+fn tokjsInstallFail() -> bool {
+  tokjsErrLen = jsLastError(tokjsErrBuf)
+  ret false
+}
+
 fn tokjsInstallDom() -> bool !io {
   if tokjsDomInstalled != 0 { ret true }
   tokjsDomInstalled = 1
   tokjsResetAst()
   jsEval("@DOM_PRELUDE_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Prelude part 2 (stage E/F): separate eval -- A-D + E/F as
   // one program crossed tok-js's token cap (CAP_TOK). Part 1
   // stashes shared helpers on __plutoPrelude; part 3 (stage
@@ -99,22 +107,22 @@ fn tokjsInstallDom() -> bool !io {
   // pool growth/GC.
   tokjsResetAst()
   jsEval("@DOM_PRELUDE2_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE3_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE4_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE5_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE6_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE7_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Stage 2-4 (pool caps/GC): ALL parts install eagerly now.
   // Raised caps (FN 8192 / CODE 229376 / SHAPE 16384) plus
   // source-slice lexing (prelude source no longer copied into
@@ -126,108 +134,108 @@ fn tokjsInstallDom() -> bool !io {
   // (media) before 8 (WebGL shim).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE9_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE10_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE11_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE12_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE8_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 13: SOAP family (xml_family.js, verbatim in
   // QuickJS via api178.rs): DOMParser/XMLSerializer/
   // XMLDocument/XPath over the host DOM surface.
   tokjsResetAst()
   jsEval("@DOM_PRELUDE13_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 14: DOM core + events shape (dom_core_family.js,
   // verbatim in QuickJS via api178.rs).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE14_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 15: CSSOM/storage/observers/performance family
   // (css_obs_family.js, verbatim in QuickJS via api178.rs).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE15_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 16: Worker/canvas/console family
   // (worker_canvas_family.js, verbatim in QuickJS via
   // api178.rs; the worker overlay re-invokes its worker
   // section via __plutoWorkerCanvasApply).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE16_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 17: WinterTC tail family (wintertc_family.js,
   // verbatim in QuickJS via api178.rs; the worker overlay
   // re-invokes __plutoWintertcApply).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE17_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 18: WebAssembly family (wasm_family.js, verbatim
   // in QuickJS via api178.rs; byte-identical to
   // tok-js/runtime/wasm_family.js in the CLI prelude).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE18_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 19: WebAudio family (webaudio_family.js,
   // verbatim in QuickJS via api178.rs; the worker overlay
   // re-invokes __plutoWebAudioApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE19_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 20: Selection/Range/DataTransfer/clipboard
   // family (selection_family.js, verbatim in QuickJS via
   // api178.rs; the worker overlay re-invokes
   // __plutoSelectionApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE20_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 21: Animation/WAAPI family
   // (animation_family.js, verbatim in QuickJS via
   // api178.rs; the worker overlay re-invokes
   // __plutoAnimationApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE21_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 22: ServiceWorker/Cache family
   // (service_worker_family.js, verbatim in QuickJS via
   // api178.rs; the worker overlay re-invokes
   // __plutoSwFamilyApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE22_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 23: Media + components family
   // (media_components_family.js, verbatim in QuickJS
   // via api178.rs; the worker overlay re-invokes
   // __plutoMediaComponentsApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE23_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 24: Permissions + devices family
   // (permissions_devices_family.js, verbatim in
   // QuickJS via api178.rs; the worker overlay
   // re-invokes __plutoPermissionsDevicesApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE24_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 25: WebRTC family (webrtc_family.js,
   // verbatim in QuickJS via api178.rs; the worker
   // overlay re-invokes __plutoWebRtcApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE25_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 26: Crypto/SubtleCrypto family
   // (crypto_family.js, verbatim in QuickJS via
   // api178.rs; captures the __plutoCryptoHost bridge the
   // part-11 subtle section seeds over op 1085).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE26_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 27: File/payment/identity/speech family
   // (file_payment_family.js, verbatim in QuickJS via
   // api178.rs; OPFS host seeded in dom_prelude over
@@ -235,13 +243,13 @@ fn tokjsInstallDom() -> bool !io {
   // __plutoFilePaymentApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE27_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Part 28: file/payment family tail (OffscreenCanvas
   // + VideoFrame/AudioData + worker shaping; split at
   // the family marker, see build.rs).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE28_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Parts 29/30/31: long-tail family (tail_family.js,
   // verbatim in QuickJS via api178.rs; split at the
   // family markers for bytecode budget, see build.rs;
@@ -249,13 +257,13 @@ fn tokjsInstallDom() -> bool !io {
   // __plutoTailApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE29_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE30_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE31_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Parts 32/33/34: CSS Typed OM + Houdini-ish +
   // CSSOM tail family (typed_om_family.js, verbatim
   // in QuickJS via api178.rs; split at the family
@@ -264,13 +272,13 @@ fn tokjsInstallDom() -> bool !io {
   // __plutoTypedOmApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE32_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE33_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE34_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Parts 35/36/37: WebCodecs family
   // (webcodecs_family.js, verbatim in QuickJS via
   // api178.rs; split at the family markers for
@@ -279,13 +287,13 @@ fn tokjsInstallDom() -> bool !io {
   // re-invokes __plutoWebCodecsApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE35_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE36_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE37_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Parts 38/39/40: devices family
   // (devices_family.js, verbatim in QuickJS via
   // api178.rs; split at the family markers for
@@ -293,13 +301,13 @@ fn tokjsInstallDom() -> bool !io {
   // overlay re-invokes __plutoDevicesApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE38_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE39_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE40_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   // Parts 41/42/43/44/45: popover/dialog depth +
   // FileSystemObserver + SAB/Atomics family
   // (popover_fsobs_family.js, verbatim in QuickJS
@@ -309,16 +317,16 @@ fn tokjsInstallDom() -> bool !io {
   // __plutoPopoverFsobsApplyWorker).
   tokjsResetAst()
   jsEval("@DOM_PRELUDE41_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE42_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE43_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE44_JS@")
-  if jsLastErrorKind() != 0 { ret false }
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE45_JS@")
   ret jsLastErrorKind() == 0

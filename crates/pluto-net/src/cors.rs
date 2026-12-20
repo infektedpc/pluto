@@ -637,6 +637,13 @@ pub fn parse_preflight_max_age(headers: &HeaderMap) -> u64 {
 /// unsafe names>`. Credentials mode is always `same-origin` for a
 /// preflight, even when the actual request has `credentials:
 /// include`.
+///
+/// Stage 1D: the preflight also carries the browser-identity
+/// set (`User-Agent`, `Accept-Language`, `Sec-Fetch-Dest:
+/// empty` / `-Mode: cors` / `-Site: …`, Chrome-mode
+/// `Sec-CH-UA*`) — it previously went out with NO
+/// `User-Agent` at all, so a server saw an anonymous OPTIONS
+/// followed by an identified actual request.
 pub fn build_preflight_request(
     request_origin: &Origin,
     url: &Uri,
@@ -652,6 +659,15 @@ pub fn build_preflight_request(
             header::ORIGIN,
             origin_header_for(request_origin, url, CredentialsMode::SameOrigin),
         );
+    let initiator = request_origin.serialize();
+    for (name, value) in crate::service::identity_headers(
+        &url.to_string(),
+        Some(&initiator),
+        Destination::Fetch,
+        RequestMode::Cors,
+    ) {
+        builder = builder.header(name, value);
+    }
     if !unsafe_headers.is_empty() {
         let joined = unsafe_headers.join(",");
         let value: header::HeaderValue = joined
@@ -1195,6 +1211,32 @@ mod tests {
                 .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
                 .unwrap(),
             "authorization,x-custom"
+        );
+        // Stage 1D: the preflight carries the browser
+        // identity set — it used to go out with no
+        // User-Agent at all. UA matches the wire decision
+        // for the target, Accept-Language matches
+        // navigator.languages, Fetch-Metadata is truthful
+        // (empty/cors/cross-site here), and client hints
+        // ride exactly when the claimed UA is Chromium.
+        let headers = request.headers();
+        let ua = headers
+            .get(header::USER_AGENT)
+            .expect("preflight carries a User-Agent")
+            .to_str()
+            .unwrap();
+        assert_eq!(ua, crate::user_agent_for_url(&url.to_string()));
+        assert_eq!(
+            headers.get(header::ACCEPT_LANGUAGE).unwrap(),
+            crate::ACCEPT_LANGUAGE
+        );
+        assert_eq!(headers.get("sec-fetch-dest").unwrap(), "empty");
+        assert_eq!(headers.get("sec-fetch-mode").unwrap(), "cors");
+        assert_eq!(headers.get("sec-fetch-site").unwrap(), "cross-site");
+        assert_eq!(
+            headers.contains_key("sec-ch-ua"),
+            ua.contains("Chrome/") && !ua.contains("CriOS/"),
+            "client hints iff Chromium claim: {ua}"
         );
     }
 

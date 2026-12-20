@@ -35,11 +35,11 @@ use thiserror::Error;
 
 /// Permissions an extension may ask for: the interfaces in
 /// `wit/browser.wit` (`tabs`/`ui` from Record 148, `archive`
-/// from Record 172). An
+/// from Record 172, `identity` for User-Agent switching). An
 /// unknown permission is a verification error, never silently
 /// dropped — a manifest asking for something the host cannot
 /// grant must fail loudly at load, not at first use.
-pub const KNOWN_PERMISSIONS: &[&str] = &["tabs", "ui", "archive"];
+pub const KNOWN_PERMISSIONS: &[&str] = &["tabs", "ui", "archive", "identity"];
 
 /// Hard cap on the component size the host will load: 64 MiB,
 /// the same cap as the IPC frames. A bigger file is rejected at
@@ -56,7 +56,7 @@ pub enum ManifestError {
     MissingExtension,
     #[error("manifest is missing the [signature] table — unsigned extensions do not load")]
     MissingSignature,
-    #[error("unknown permission {0:?} — known permissions are tabs, ui, archive")]
+    #[error("unknown permission {0:?} — known permissions are tabs, ui, archive, identity")]
     UnknownPermission(String),
     #[error("extension id {0:?} is not a valid id (lowercase letters, digits, dashes)")]
     BadId(String),
@@ -112,6 +112,7 @@ impl ExtensionManifest {
                 "tabs" => caps.tabs = true,
                 "ui" => caps.ui = true,
                 "archive" => caps.archive = true,
+                "identity" => caps.identity = true,
                 other => return Err(ManifestError::UnknownPermission(other.to_string())),
             }
         }
@@ -142,6 +143,8 @@ pub struct Capabilities {
     pub ui: bool,
     /// Record 172: capture-active-tab + loopback post-json.
     pub archive: bool,
+    /// User-Agent profile listing/switching (`identity`).
+    pub identity: bool,
 }
 
 /// A verified extension directory: manifest + component bytes.
@@ -279,6 +282,9 @@ impl fmt::Display for Capabilities {
         }
         if self.archive {
             parts.push("archive");
+        }
+        if self.identity {
+            parts.push("identity");
         }
         write!(f, "{}", parts.join(","))
     }

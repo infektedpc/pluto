@@ -27,10 +27,16 @@
 // pipeline when a context exists. Never fake pixels.
 //
 // Honest limits, matching the native side: there is no
-// WebGL2 host, so WebGL2RenderingContext + friends are
-// shape only and getContext('webgl2') fails creation
-// (null + webglcontextcreationerror on a fresh canvas,
-// silent null on a canvas another mode owns). No
+// WebGL2 host, so Stage 1C hides WebGL2RenderingContext
+// and the WebGL2-only object interfaces entirely —
+// presence sent sites down a WebGL2 path that always
+// failed instead of their WebGL1 fallback. The shape
+// implementation stays internal for host wiring, and
+// getContext('webgl2') still fails creation (null +
+// webglcontextcreationerror on a fresh canvas, silent
+// null on a canvas another mode owns; a failed webgl2
+// attempt does not own the canvas, so a following
+// getContext('webgl') fallback still works). No
 // instancing / MRT / compressed or float textures in
 // WebGL1 either. Extensions that return non-null are
 // real: OES_standard_derivatives,
@@ -473,6 +479,14 @@
   defConstants(WebGLRenderingContext, CONSTANTS);
   defConstants(WebGL2RenderingContext, CONSTANTS);
   defConstants(WebGL2RenderingContext, CONSTANTS2);
+  // Stage 1C: WebGL2 names hidden (see header). The
+  // constructors/prototypes stay internal; only the
+  // global exposure goes.
+  ["WebGL2RenderingContext", "WebGLVertexArrayObject",
+   "WebGLQuery", "WebGLSampler", "WebGLSync",
+   "WebGLTransformFeedback"].forEach(function (name) {
+    try { delete G[name]; } catch (e) { /* locked */ }
+  });
 
   // Extension interfaces.
   var extSlots = new WeakMap();
@@ -1602,9 +1616,10 @@
   defineContextMethods(WebGL2RenderingContext.prototype,
     "WebGL2RenderingContext");
 
-  // WebGL2-only methods: shape on the prototype. No
-  // instance can exist (no WebGL2 host), so every call
-  // is an Illegal invocation, never a fake result.
+  // WebGL2-only methods: shape on the (internal,
+  // Stage 1C-hidden) prototype. No instance can exist
+  // (no WebGL2 host), so every call is an Illegal
+  // invocation, never a fake result.
   var WEBGL2_METHODS = [
     ["copyBufferSubData", 5], ["getBufferSubData", 3],
     ["blitFramebuffer", 10], ["framebufferTextureLayer", 5],

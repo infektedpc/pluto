@@ -1886,7 +1886,8 @@ pub enum Closed {
 /// nothing (the child is killed on drop — see `Drop` below), but
 /// `close` is the clean tab-close path.
 pub struct RendererProcess {
-    child: Child,
+    child: Option<Child>,
+    terminate: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// The per-tab tok-js worker-spawn helper, when one was
     /// spawned for this renderer (tok-js tabs only). Owned
     /// here so tab close / crash / drop kills it — its
@@ -2052,7 +2053,8 @@ impl RendererProcess {
         };
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, transport.handshake()).await {
             Ok(Ok(())) => Ok(Self {
-                child,
+                child: Some(child),
+                terminate: None,
                 helper: helper_child,
                 transport,
                 compromised: false,
@@ -2073,15 +2075,18 @@ impl RendererProcess {
         }
     }
 
-    /// The child's pid, for logging (and for the kill path's
-    /// diagnostics).
-    pub fn pid(&self) -> u32 {
-        self.child.id()
+    /// Wrap helper-spawned renderer stream (Stage 4 frame).
+    pub async fn from_stream(stream: StdUnixStream, terminate: std::sync::Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+        let mut transport = SocketTransport::from_std(stream)?;
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, transport.handshake()).await {
+            Ok(Ok(())) => Ok(Self { child: None, terminate: Some(terminate), helper: None, transport, compromised: false }),
+            Ok(Err(e)) => { terminate(); Err(e) }
+            Err(_) => { terminate(); Err(io::Error::new(io::ErrorKind::TimedOut, "frame renderer handshake timed out")) }
+        }
     }
-
-    /// Whether the child is still running.
+    pub fn pid(&self) -> u32 { self.child.as_ref().map(|c| c.id()).unwrap_or(0) }
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        match self.child.as_mut() { Some(child) => matches!(child.try_wait(), Ok(None)), None => !self.compromised }
     }
 
     /// Send one command to the renderer. A handle poisoned by a
@@ -2139,8 +2144,9 @@ impl RendererProcess {
     /// callers that do not care should ignore it (see `close`).
     pub fn kill(&mut self) -> io::Result<std::process::ExitStatus> {
         self.kill_helper();
-        self.child.kill()?;
-        self.child.wait()
+        if let Some(terminate) = self.terminate.take() { terminate(); return Ok(std::os::unix::process::ExitStatusExt::from_raw(0)); }
+        let child = self.child.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "renderer child already reaped"))?;
+        child.kill()?; child.wait()
     }
 
     /// Kill + reap the tok-js worker-spawn helper, if any.
@@ -2174,7 +2180,7 @@ impl RendererProcess {
         .await;
         let deadline = tokio::time::Instant::now() + grace;
         loop {
-            match self.child.try_wait() {
+            match self.child.as_mut().map(|c| c.try_wait()).unwrap_or(Ok(Some(std::os::unix::process::ExitStatusExt::from_raw(0)))) {
                 Ok(Some(_)) => {
                     self.kill_helper();
                     return Closed::Clean;
@@ -2320,15 +2326,9 @@ pub fn run_renderer_child(
                 }
             }
             None => {
-                let tok_selected = matches!(
-                    std::env::var("PLUTO_JS_ENGINE").ok().as_deref(),
-                    Some("tok-js") | Some("tokjs") | Some("tok")
+                pluto_js::tok_worker::install_unavailable_spawner(
+                    "renderer has no spawn helper (sandboxed renderer cannot spawn workers/frames)",
                 );
-                if tok_selected {
-                    pluto_js::tok_worker::install_unavailable_spawner(
-                        "renderer has no tok-worker helper (sandboxed renderer cannot spawn)",
-                    );
-                }
             }
         }
     }

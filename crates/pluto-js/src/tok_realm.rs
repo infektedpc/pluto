@@ -351,7 +351,17 @@ impl TokJsRealm {
         };
         if rc != 0 {
             REALM_CLAIMED.store(false, Ordering::SeqCst);
-            return Err(JsError::Internal(format!("tokjs_init/reset returned {rc}")));
+            // The wrapper captures the failing prelude part's
+            // error into tokjsErrBuf (tokjsInstallFail); a
+            // bare -1 hid which part broke.
+            let mut buf = vec![0u8; 4096];
+            // SAFETY: buf is writable for cap bytes; reads
+            // wrapper globals, no JS runs.
+            let n = unsafe { tokjs_last_error(buf.as_mut_ptr(), buf.len() as i64) };
+            let detail = String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned();
+            return Err(JsError::Internal(format!(
+                "tokjs_init/reset returned {rc}: {detail}"
+            )));
         }
         let realm = Self {
             _thread: PhantomData,
@@ -4670,7 +4680,12 @@ mod tests {
                 })),
             )
             .unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(
+            n,
+            2,
+            "hostEv={:?}",
+            realm.eval_expr("__hostEv.join('|')")
+        );
         let n = realm
             .dispatch_host_event_at(
                 btn,

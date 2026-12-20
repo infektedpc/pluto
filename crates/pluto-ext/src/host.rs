@@ -22,7 +22,8 @@
 //!   no args, no preopened directories, sockets denied. An
 //!   extension gets zero ambient authority unless a later slice
 //!   grants a capability.
-//! - **Capability-gated linker**: `tabs` and `ui` are linked
+//! - **Capability-gated linker**: `tabs`, `ui`, `archive`,
+//!   and `identity` are linked
 //!   into an extension's `Linker` only when the manifest's
 //!   permissions include them. An extension that imports `tabs`
 //!   without the permission cannot instantiate at all —
@@ -211,6 +212,79 @@ impl ArchiveProvider for DenyArchive {
     }
 }
 
+/// One User-Agent profile in the host's catalog, as the
+/// extension sees it. `section` groups profiles in the popup
+/// ("Default" / "Desktop" / "Mobile" in the first-party
+/// catalog); `active` marks the currently selected profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UaProfileInfo {
+    pub key: String,
+    pub label: String,
+    pub section: String,
+    pub active: bool,
+}
+
+/// The browser's current identity state: active profile key,
+/// the per-domain override and random-mode switches, the
+/// current tab's domain, and the User-Agent string actually
+/// being sent right now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityState {
+    pub active_key: String,
+    pub override_for_domain: bool,
+    pub random_mode: bool,
+    pub current_domain: String,
+    pub current_ua: String,
+}
+
+/// The browser side of the `identity` interface (User-Agent
+/// switching). Linked only when the signed manifest asks for
+/// the `identity` permission — an extension without it cannot
+/// instantiate against the interface at all. The host owns
+/// the catalog and the wire User-Agent; setters return a
+/// human-readable confirmation, and an unknown key (or any
+/// other refusal) is an honest error, never a silent no-op.
+pub trait IdentityProvider: Send + Sync {
+    fn profiles(&self) -> Vec<UaProfileInfo>;
+    fn state(&self) -> IdentityState;
+    fn set_active(&self, key: &str) -> Result<String, String>;
+    fn set_override_for_domain(&self, enabled: bool) -> Result<String, String>;
+    fn set_random_mode(&self, enabled: bool) -> Result<String, String>;
+    fn open_preferences(&self) -> Result<String, String>;
+}
+
+/// The default provider when the host was given none: no
+/// profiles, an empty state, and every setter an honest
+/// error — never a fabricated switch.
+#[derive(Debug, Default)]
+pub struct DenyIdentity;
+
+impl IdentityProvider for DenyIdentity {
+    fn profiles(&self) -> Vec<UaProfileInfo> {
+        Vec::new()
+    }
+
+    fn state(&self) -> IdentityState {
+        IdentityState::default()
+    }
+
+    fn set_active(&self, _key: &str) -> Result<String, String> {
+        Err("this host provides no User-Agent switching".to_string())
+    }
+
+    fn set_override_for_domain(&self, _enabled: bool) -> Result<String, String> {
+        Err("this host provides no User-Agent switching".to_string())
+    }
+
+    fn set_random_mode(&self, _enabled: bool) -> Result<String, String> {
+        Err("this host provides no User-Agent switching".to_string())
+    }
+
+    fn open_preferences(&self) -> Result<String, String> {
+        Err("this host provides no identity preferences".to_string())
+    }
+}
+
 /// POST JSON to a loopback HTTP endpoint (Record 172): the
 /// vault is a localhost service, so `post-json` is restricted
 /// to plain HTTP on 127.0.0.1 / localhost / [::1] — an
@@ -310,6 +384,7 @@ struct HostState {
     limiter: wasmtime::StoreLimits,
     tabs: Arc<dyn TabProvider>,
     archive: Arc<dyn ArchiveProvider>,
+    identity: Arc<dyn IdentityProvider>,
     /// The last popup tree the guest pushed, raw nodes.
     popup: Arc<Mutex<Option<Vec<ui::UiNode>>>>,
 }
@@ -402,6 +477,51 @@ impl pluto::browser::archive::Host for HostState {
     }
 }
 
+impl pluto::browser::identity::Host for HostState {
+    async fn list_profiles(&mut self) -> Vec<pluto::browser::identity::UaProfile> {
+        self.identity
+            .profiles()
+            .into_iter()
+            .map(|p| pluto::browser::identity::UaProfile {
+                key: p.key,
+                label: p.label,
+                section: p.section,
+                active: p.active,
+            })
+            .collect()
+    }
+
+    async fn get_state(&mut self) -> pluto::browser::identity::IdentityState {
+        let state = self.identity.state();
+        pluto::browser::identity::IdentityState {
+            active_key: state.active_key,
+            override_for_domain: state.override_for_domain,
+            random_mode: state.random_mode,
+            current_domain: state.current_domain,
+            current_ua: state.current_ua,
+        }
+    }
+
+    async fn set_active(&mut self, key: String) -> Result<String, String> {
+        self.identity.set_active(&key)
+    }
+
+    async fn set_override_for_domain(
+        &mut self,
+        enabled: bool,
+    ) -> Result<String, String> {
+        self.identity.set_override_for_domain(enabled)
+    }
+
+    async fn set_random_mode(&mut self, enabled: bool) -> Result<String, String> {
+        self.identity.set_random_mode(enabled)
+    }
+
+    async fn open_preferences(&mut self) -> Result<String, String> {
+        self.identity.open_preferences()
+    }
+}
+
 struct LoadedExtension {
     manifest: ExtensionManifest,
     bindings: BrowserExtension,
@@ -469,7 +589,12 @@ impl ExtensionHost {
         dir: &Path,
         tabs: Arc<dyn TabProvider>,
     ) -> Result<String, HostError> {
-        self.load_with_archive(dir, tabs, Arc::new(DenyArchive))
+        self.load_full(
+            dir,
+            tabs,
+            Arc::new(DenyArchive),
+            Arc::new(DenyIdentity),
+        )
     }
 
     /// Like [`ExtensionHost::load`], with a real capture /
@@ -480,6 +605,32 @@ impl ExtensionHost {
         dir: &Path,
         tabs: Arc<dyn TabProvider>,
         archive: Arc<dyn ArchiveProvider>,
+    ) -> Result<String, HostError> {
+        self.load_full(dir, tabs, archive, Arc::new(DenyIdentity))
+    }
+
+    /// Like [`ExtensionHost::load`], with a real User-Agent
+    /// identity provider for extensions whose signed manifest
+    /// asks for the `identity` permission.
+    pub fn load_with_identity(
+        &mut self,
+        dir: &Path,
+        tabs: Arc<dyn TabProvider>,
+        identity: Arc<dyn IdentityProvider>,
+    ) -> Result<String, HostError> {
+        self.load_full(dir, tabs, Arc::new(DenyArchive), identity)
+    }
+
+    /// Load with every provider explicit. Providers for
+    /// interfaces the manifest did not grant are never linked
+    /// (see `linker_for`), so passing a real one for an
+    /// ungranted interface grants nothing.
+    pub fn load_full(
+        &mut self,
+        dir: &Path,
+        tabs: Arc<dyn TabProvider>,
+        archive: Arc<dyn ArchiveProvider>,
+        identity: Arc<dyn IdentityProvider>,
     ) -> Result<String, HostError> {
         let verified = verify_extension(dir)?;
         let manifest = verified.manifest;
@@ -509,6 +660,7 @@ impl ExtensionHost {
                 .build(),
             tabs,
             archive,
+            identity,
             popup: Arc::clone(&popup),
         };
         let mut store = Store::new(&self.engine, state);
@@ -628,7 +780,8 @@ impl ExtensionHost {
     }
 
     /// Capability-gated linker: WASI is always linked (with the
-    /// locked-down ctx above), `tabs`/`ui` only when granted.
+    /// locked-down ctx above), `tabs`/`ui`/`archive`/`identity`
+    /// only when granted.
     /// An ungranted interface is absent from the linker, so a
     /// component importing it fails instantiation.
     fn linker_for(
@@ -651,6 +804,12 @@ impl ExtensionHost {
         }
         if caps.archive {
             pluto::browser::archive::add_to_linker::<
+                HostState,
+                wasmtime::component::HasSelf<HostState>,
+            >(&mut linker, |state| state)?;
+        }
+        if caps.identity {
+            pluto::browser::identity::add_to_linker::<
                 HostState,
                 wasmtime::component::HasSelf<HostState>,
             >(&mut linker, |state| state)?;

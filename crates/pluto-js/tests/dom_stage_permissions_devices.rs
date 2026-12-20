@@ -5,7 +5,9 @@
 //! 68, Geolocation 69, Permissions 70, Touch 71,
 //! Gamepad 74, WakeLock 75, Share 76, Fullscreen 81,
 //! PointerLock 82, Battery 83, NetworkInformation
-//! 84). One shared family file
+//! 84; Stage 1C hides navigator.connection/
+//! deviceMemory + NetworkInformation — fake values,
+//! Firefox shape). One shared family file
 //! (src/bindings/permissions_devices_family.js,
 //! QuickJS via api178.rs, tok-js prelude part 24)
 //! over the permissions.rs / op-1093 backend.
@@ -231,9 +233,11 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  out.push("inst:"+(navigator instanceof Navigator)+"/"+Object.prototype.toString.call(navigator)+"/"+(Object.getPrototypeOf(navigator)===Navigator.prototype));
  out.push("own:"+keys(navigator));
  out.push("proto:"+keys(Navigator.prototype));
- out.push("identity:"+[navigator.language,navigator.languages.join("+"),Object.isFrozen(navigator.languages),navigator.languages===navigator.languages,navigator.platform,navigator.vendor,navigator.vendorSub,navigator.appName,navigator.appCodeName,navigator.product,navigator.productSub,navigator.onLine,navigator.cookieEnabled,navigator.doNotTrack,navigator.webdriver,navigator.pdfViewerEnabled,navigator.maxTouchPoints,navigator.deviceMemory,navigator.hardwareConcurrency>0,navigator.javaEnabled(),navigator.appVersion===navigator.userAgent.replace(/^Mozilla\//,"")].join("/"));
- out.push("containers:"+[navigator.permissions,navigator.geolocation,navigator.mediaDevices,navigator.storage,navigator.connection,navigator.credentials,navigator.userAgentData,navigator.wakeLock,navigator.userActivation].map(function(o){return Object.prototype.toString.call(o);}).join("/"));
- out.push("identityStable:"+(navigator.permissions===navigator.permissions)+"/"+(navigator.geolocation===navigator.geolocation)+"/"+(navigator.mediaDevices===navigator.mediaDevices)+"/"+(navigator.connection===navigator.connection)+"/"+(navigator.userAgentData===navigator.userAgentData));
+ out.push("identity:"+[navigator.language,navigator.languages.join("+"),Object.isFrozen(navigator.languages),navigator.languages===navigator.languages,navigator.platform,navigator.vendor,navigator.vendorSub,navigator.appName,navigator.appCodeName,navigator.product,navigator.productSub,navigator.onLine,navigator.cookieEnabled,navigator.doNotTrack,navigator.webdriver,navigator.pdfViewerEnabled,navigator.maxTouchPoints,navigator.hardwareConcurrency>0,navigator.javaEnabled(),navigator.appVersion===navigator.userAgent.replace(/^Mozilla\//,"")].join("/"));
+ // Stage 1C: fake-value signals hidden (Firefox shape).
+ out.push("hiddenSignals:"+typeof navigator.deviceMemory+"/"+("deviceMemory" in navigator)+"/"+typeof navigator.connection+"/"+("connection" in navigator)+"/"+typeof NetworkInformation);
+ out.push("containers:"+[navigator.permissions,navigator.geolocation,navigator.mediaDevices,navigator.storage,navigator.credentials,navigator.userAgentData,navigator.wakeLock,navigator.userActivation].map(function(o){return Object.prototype.toString.call(o);}).join("/"));
+ out.push("identityStable:"+(navigator.permissions===navigator.permissions)+"/"+(navigator.geolocation===navigator.geolocation)+"/"+(navigator.mediaDevices===navigator.mediaDevices)+"/"+(navigator.userAgentData===navigator.userAgentData));
  var d=Object.getOwnPropertyDescriptor(Navigator.prototype,"permissions");
  out.push("permDesc:"+typeof d.get+"/"+typeof d.set+"/"+d.enumerable+"/"+d.configurable+"/"+d.get.name);
  var md=Object.getOwnPropertyDescriptor(Navigator.prototype,"share");
@@ -311,18 +315,19 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
 "##,
     ),
     (
-        "gamepad-battery-network-wakelock",
+        "gamepad-battery-hidden-network-wakelock",
         r##"
  function keys(o){return Object.getOwnPropertyNames(o).sort().join(",");}
  function t(f){var r;try{r=f();}catch(e){r="throw:"+e.name+":"+e.message;}return r;}
  var out=[];
- out.push("proto:"+keys(Gamepad.prototype)+"/"+keys(GamepadButton.prototype)+"/"+keys(BatteryManager.prototype)+"/"+keys(NetworkInformation.prototype)+"/"+keys(WakeLock.prototype)+"/"+keys(WakeLockSentinel.prototype));
- out.push("chains:"+(Object.getPrototypeOf(BatteryManager.prototype)===EventTarget.prototype)+"/"+(Object.getPrototypeOf(NetworkInformation.prototype)===EventTarget.prototype)+"/"+(Object.getPrototypeOf(WakeLockSentinel.prototype)===EventTarget.prototype));
+ out.push("proto:"+keys(Gamepad.prototype)+"/"+keys(GamepadButton.prototype)+"/"+keys(BatteryManager.prototype)+"/"+keys(WakeLock.prototype)+"/"+keys(WakeLockSentinel.prototype));
+ out.push("chains:"+(Object.getPrototypeOf(BatteryManager.prototype)===EventTarget.prototype)+"/"+(Object.getPrototypeOf(WakeLockSentinel.prototype)===EventTarget.prototype));
  out.push("gamepads:"+navigator.getGamepads().length+"/"+Array.isArray(navigator.getGamepads()));
- var c=navigator.connection;
- out.push("connection:"+[c.type,c.effectiveType,c.downlink,c.rtt,c.downlinkMax,c.saveData,c.onchange,c instanceof NetworkInformation,c instanceof EventTarget].join("/"));
- out.push("illegal:"+t(function(){return new Gamepad();})+"|"+t(function(){return new GamepadButton();})+"|"+t(function(){return new BatteryManager();})+"|"+t(function(){return new NetworkInformation();})+"|"+t(function(){return new WakeLock();})+"|"+t(function(){return new WakeLockSentinel();}));
- out.push("brand:"+t(function(){return Object.getOwnPropertyDescriptor(NetworkInformation.prototype,"downlink").get.call({});})+"|"+t(function(){return WakeLock.prototype.request.call({});}));
+ // Stage 1C: connection/deviceMemory/NetworkInformation
+ // absent (values were unmeasured placeholders).
+ out.push("hiddenNetwork:"+typeof navigator.connection+"/"+typeof navigator.deviceMemory+"/"+typeof NetworkInformation);
+ out.push("illegal:"+t(function(){return new Gamepad();})+"|"+t(function(){return new GamepadButton();})+"|"+t(function(){return new BatteryManager();})+"|"+t(function(){return new WakeLock();})+"|"+t(function(){return new WakeLockSentinel();}));
+ out.push("brand:"+t(function(){return WakeLock.prototype.request.call({});}));
  out.push("handlers:"+[navigator.wakeLock instanceof WakeLock].join("/"));
  return out.join(";");
 "##,
@@ -523,8 +528,7 @@ const DIFF_ASYNC_SCRIPTS: &[(&str, &str)] = &[
    function(e){out.push("share-none="+e.name+":"+e.message);});
  DeviceOrientationEvent.requestPermission().then(function(r){out.push("orient-perm="+r);});
  DeviceMotionEvent.requestPermission().then(function(r){out.push("motion-perm="+r);});
- navigator.connection.onchange=function(e){out.push("conn-change="+e.type);};
- navigator.connection.dispatchEvent(new Event("change"));
+ out.push("hiddenConn="+typeof navigator.connection+"/"+typeof navigator.deviceMemory);
  out.push("gamepads="+navigator.getGamepads().length);
 "##,
     ),
@@ -602,8 +606,9 @@ onmessage = function (e) {
   out.push("nav="+(navigator instanceof WorkerNavigator)+"/"+Object.prototype.toString.call(navigator));
   out.push("navOwn="+keys(navigator));
   out.push("navProto="+keys(WorkerNavigator.prototype));
-  out.push("identity="+navigator.language+"/"+navigator.languages.join("+")+"/"+(navigator.hardwareConcurrency>0)+"/"+navigator.deviceMemory+"/"+navigator.maxTouchPoints+"/"+navigator.onLine+"/"+navigator.platform);
-  out.push("containers="+[navigator.permissions,navigator.storage,navigator.connection,navigator.credentials,navigator.userAgentData].map(function(o){return Object.prototype.toString.call(o);}).join("/"));
+  out.push("identity="+navigator.language+"/"+navigator.languages.join("+")+"/"+(navigator.hardwareConcurrency>0)+"/"+navigator.maxTouchPoints+"/"+navigator.onLine+"/"+navigator.platform);
+  out.push("hiddenSignals="+typeof navigator.deviceMemory+"/"+("deviceMemory" in navigator)+"/"+typeof navigator.connection+"/"+("connection" in navigator));
+  out.push("containers="+[navigator.permissions,navigator.storage,navigator.credentials,navigator.userAgentData].map(function(o){return Object.prototype.toString.call(o);}).join("/"));
   out.push("absent="+typeof navigator.geolocation+"/"+typeof navigator.mediaDevices+"/"+typeof navigator.wakeLock+"/"+typeof navigator.share+"/"+typeof navigator.vibrate+"/"+typeof navigator.getGamepads+"/"+typeof navigator.getBattery);
   navigator.permissions.query({name:"geolocation"}).then(function(s){
     out.push("perm-geo="+s.state+"/"+(s instanceof PermissionStatus));
@@ -729,8 +734,9 @@ fn permissions_devices_reset_restores_shape() {
         (navigator.permissions instanceof Permissions) \
         + '/' + (navigator.geolocation instanceof \
             Geolocation) + '/' + \
-        (navigator.connection instanceof \
-            NetworkInformation) + '/' + \
+        typeof navigator.connection + '/' + \
+        typeof navigator.deviceMemory + '/' + \
+        typeof NetworkInformation + '/' + \
         Notification.permission";
     let before = realm
         .eval_expr(script)
@@ -742,5 +748,7 @@ fn permissions_devices_reset_restores_shape() {
         .unwrap_or_else(|e| JsValue::String(format!("{e}")));
     tok_teardown(&mut realm);
     assert_eq!(format!("{before:?}"), format!("{after:?}"));
-    assert!(format!("{after:?}").contains("function/function/function/true/true/true/denied"));
+    // Stage 1C: connection/deviceMemory/NetworkInformation hidden.
+    assert!(format!("{after:?}")
+        .contains("function/function/function/true/true/undefined/undefined/undefined/denied"));
 }

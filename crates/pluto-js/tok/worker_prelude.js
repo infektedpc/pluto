@@ -176,6 +176,10 @@
   // storage/permissions/locks/userAgentData ride the
   // prelude navigator objects when present (same host
   // backends; origin is the script origin in the child).
+  // "connection" is in the copy list only for a host
+  // that still installs one: Stage 1C hides
+  // navigator.connection + NetworkInformation (fake
+  // values), so it is normally absent and skipped.
   ["storage", "permissions", "locks", "userAgentData",
    "connection", "credentials",
    "scheduling"].forEach(function (key) {
@@ -827,10 +831,13 @@
   // Round R12 Permissions + devices
   // (permissions_devices_family.js prelude part 24):
   // worker subset stays (Permissions/PermissionStatus,
-  // NetworkInformation, NavigatorUAData, credentials
-  // shape; Notification in the SW realm only), the
-  // Window-only device family leaves, and the worker
-  // navigator is shaped on WorkerNavigator.prototype.
+  // NavigatorUAData, credentials shape; Notification
+  // in the SW realm only), the Window-only device
+  // family leaves, and the worker navigator is shaped
+  // on WorkerNavigator.prototype. Stage 1C:
+  // NetworkInformation + navigator.connection/
+  // deviceMemory are hidden in every realm (fake
+  // values), not part of the worker subset.
   if (typeof globalThis
         .__plutoPermissionsDevicesApplyWorker ===
       "function") {
@@ -863,8 +870,10 @@
   // Round R17 long tail (tail_family.js prelude parts
   // 29/30/31): Window-only surface leaves, dedicated
   // workers gain FileReaderSync, navigator locks/
-  // scheduling/gpu singletons rebind to the worker
-  // navigator prototype.
+  // scheduling singletons rebind to the worker
+  // navigator prototype. Stage 1C: navigator.gpu +
+  // GPU* names are hidden in every realm (no adapter
+  // host) — there is no gpu singleton to rebind.
   if (typeof globalThis.__plutoTailApplyWorker ===
       "function") {
     globalThis.__plutoTailApplyWorker(
@@ -901,9 +910,11 @@
   // Round R21 Popover/dialog + FileSystemObserver +
   // SAB/Atomics (popover_fsobs_family.js prelude
   // parts 41/42/43/44/45): Window-only surface
-  // leaves; FileSystemObserver, SAB/Atomics and
-  // structuredClone stay in dedicated workers,
-  // FileSystemObserver leaves in SW.
+  // leaves; FileSystemObserver and structuredClone
+  // stay in dedicated workers, FileSystemObserver
+  // leaves in SW. Stage 1C: SharedArrayBuffer/Atomics
+  // stay hidden while !crossOriginIsolated (no
+  // COOP/COEP enforcement), workers included.
   if (typeof globalThis
         .__plutoPopoverFsobsApplyWorker ===
       "function") {

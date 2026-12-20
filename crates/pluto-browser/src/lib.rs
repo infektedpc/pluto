@@ -1198,6 +1198,10 @@ pub struct PlutoBrowser {
     /// and applied to pluto-net + the spawn env on change.
     user_agent: String,
     user_agent_overrides: String,
+    /// UA Switcher extension: random mode (re-rolled each
+    /// launch) + override-for-domain mode, persisted.
+    user_agent_random: bool,
+    user_agent_override_domain: bool,
     /// Whether the bookmarks bar is in edit mode (bookmarks
     /// round, 2026-11-28): toggled by the pencil at the bar's
     /// far right; chips show a × to remove them, and chip clicks
@@ -1256,6 +1260,9 @@ pub struct PlutoBrowser {
     /// tabs, refreshed by the shell before every host call
     /// (see `extensions.rs`).
     ext_tabs: std::sync::Arc<crate::extensions::BrowserTabProvider>,
+    /// UA Switcher identity provider (snapshot + pending
+    /// actions), shared with the extension host.
+    ext_identity: std::sync::Arc<crate::extensions::BrowserIdentityProvider>,
     /// The open extension popup, if any: (extension id, native
     /// widget tree). Set by `ext popup` and by the overlay's
     /// widget events; cleared by the popup's Close button and
@@ -1267,6 +1274,13 @@ pub struct PlutoBrowser {
     /// area only. Starts at the default window size; corrected
     /// by `WindowResized`.
     window_size: (f32, f32),
+    /// The window's display scale (device px per logical px),
+    /// from iced's `Rescaled` window event. Sent to every tab
+    /// worker (`SetDisplayScale`) so `devicePixelRatio` is
+    /// zoom x scale and resolution media queries evaluate
+    /// against it; also synced to (re)started workers.
+    /// Starts at 1 until the first `Rescaled` lands.
+    display_scale: f32,
     /// The header tab strip's horizontal scroll offset in
     /// logical px (record 142): reported by the strip
     /// scrollable's `on_scroll`, so the scroll arrows know
@@ -1572,6 +1586,10 @@ pub enum Message {
     /// window size — distinct from `ViewportResized`, which is
     /// the page area only.
     WindowResized(f32, f32),
+    /// The window's display scale changed (iced `Rescaled`):
+    /// device px per logical px. Forwarded to every tab
+    /// worker as `SetDisplayScale`.
+    DisplayScaleChanged(f32),
     /// The window itself moved (record 135): the position feeds
     /// the remembered window geometry — distinct from
     /// `WindowResized`, which is the size only. Never fires on
@@ -1754,6 +1772,9 @@ pub enum Message {
     /// Close the open extension popup (Record 148, M10 Rec 11):
     /// the popup's own Close button.
     ExtPopupClose,
+    /// Toolbar UA Switcher icon: open/close the bundled
+    /// extension's dropdown.
+    ToggleUaSwitcher,
     /// A user event on a widget in the open extension popup
     /// (Record 148): the extension id, widget id, event type
     /// ("click" / "change"), and new value. The shell dispatches
@@ -2647,6 +2668,7 @@ impl PlutoBrowser {
             })
             .collect();
         self.ext_tabs.refresh(snapshot, self.next_tab_id);
+        self.refresh_identity_snapshot();
         Ok(self.ext_host.as_mut().expect("host just created"))
     }
 
@@ -2676,6 +2698,156 @@ impl PlutoBrowser {
         }
     }
 
+    /// UA Switcher: refresh the identity provider snapshot
+    /// from shell state. Active key is the per-domain override
+    /// for the current site when override mode is on and one
+    /// exists, else the global profile.
+    fn refresh_identity_snapshot(&self) {
+        let domain = self.current_site_host().unwrap_or_default();
+        let overrides = pluto_net::parse_ua_overrides(&self.user_agent_overrides);
+        let active = if self.user_agent_override_domain {
+            overrides
+                .get(&domain)
+                .copied()
+                .unwrap_or_else(|| {
+                    pluto_net::UaProfile::from_key(&self.user_agent).unwrap_or_default()
+                })
+        } else {
+            pluto_net::UaProfile::from_key(&self.user_agent).unwrap_or_default()
+        };
+        self.ext_identity.refresh(pluto_ext::IdentityState {
+            active_key: active.key().to_string(),
+            override_for_domain: self.user_agent_override_domain,
+            random_mode: self.user_agent_random,
+            current_domain: domain,
+            current_ua: active.ua_string().to_string(),
+        });
+    }
+
+    /// UA Switcher: apply + persist whatever the guest asked
+    /// for during the last popup event.
+    fn drain_identity_actions(&mut self) {
+        use crate::extensions::IdentityAction;
+        for action in self.ext_identity.take_pending() {
+            match action {
+                IdentityAction::SetActive(key) => {
+                    self.user_agent_random = false;
+                    if self.user_agent_override_domain {
+                        if let Some(host) = self.current_site_host() {
+                            let mut overrides =
+                                pluto_net::parse_ua_overrides(&self.user_agent_overrides);
+                            if key == "pluto" {
+                                overrides.remove(&host);
+                            } else if let Some(profile) =
+                                pluto_net::UaProfile::from_key(&key)
+                            {
+                                overrides.insert(host, profile);
+                            }
+                            self.user_agent_overrides =
+                                pluto_net::format_ua_overrides(&overrides);
+                        } else {
+                            self.user_agent = key;
+                        }
+                    } else {
+                        self.user_agent = key;
+                    }
+                    self.apply_user_agent();
+                    self.save_prefs();
+                }
+                IdentityAction::SetOverrideForDomain(enabled) => {
+                    self.user_agent_override_domain = enabled;
+                    self.save_prefs();
+                }
+                IdentityAction::SetRandomMode(enabled) => {
+                    self.user_agent_random = enabled;
+                    if enabled {
+                        let seed = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0)
+                            ^ (std::process::id() as u64).rotate_left(32);
+                        self.user_agent =
+                            pluto_net::random_ua_profile(seed).key().to_string();
+                        self.apply_user_agent();
+                    }
+                    self.save_prefs();
+                }
+                IdentityAction::OpenPreferences => {
+                    self.open_extension_popup = None;
+                    self.open_settings_tab();
+                }
+            }
+        }
+        self.refresh_identity_snapshot();
+    }
+
+    /// UA Switcher toolbar icon: load the bundled extension
+    /// (embedded signed component, materialised to the
+    /// profile dir) on first click, then toggle its dropdown.
+    fn toggle_ua_switcher(&mut self) {
+        if matches!(&self.open_extension_popup, Some((id, _)) if id == "ua-switcher") {
+            self.open_extension_popup = None;
+            return;
+        }
+        let loaded = self
+            .ext_host
+            .as_ref()
+            .is_some_and(|host| host.loaded_ids().iter().any(|id| id == "ua-switcher"));
+        if !loaded {
+            match self.load_bundled_ua_switcher() {
+                Ok(()) => {}
+                Err(e) => {
+                    eprintln!("[pluto] UA Switcher failed to load: {e}");
+                    return;
+                }
+            }
+        }
+        let _ = self.dispatch_ext_event("ua-switcher", "refresh", "click", "");
+        match self.ext_host_or_create() {
+            Ok(host) => match host.popup("ua-switcher") {
+                Some(Ok(tree)) => {
+                    self.open_extension_popup = Some(("ua-switcher".to_string(), tree));
+                }
+                Some(Err(e)) => eprintln!("[pluto] UA Switcher popup malformed: {e}"),
+                None => eprintln!("[pluto] UA Switcher rendered no popup"),
+            },
+            Err(e) => eprintln!("[pluto] extension host: {e}"),
+        }
+    }
+
+    fn load_bundled_ua_switcher(&mut self) -> Result<(), String> {
+        use base64::Engine as _;
+        let dir = profile_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("extensions")
+            .join("ua-switcher");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir.join("manifest.toml"),
+            include_str!("../../../extensions/ua-switcher/manifest.toml"),
+        )
+        .map_err(|e| e.to_string())?;
+        let wasm = base64::engine::general_purpose::STANDARD
+            .decode(
+                include_str!("../../../extensions/ua-switcher/extension.wasm.b64")
+                    .split_whitespace()
+                    .collect::<String>(),
+            )
+            .map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("extension.wasm"), wasm).map_err(|e| e.to_string())?;
+        self.refresh_identity_snapshot();
+        let tabs: std::sync::Arc<dyn pluto_ext::TabProvider> =
+            self.ext_tabs.clone();
+        let archive: std::sync::Arc<dyn pluto_ext::ArchiveProvider> =
+            self.ext_tabs.clone();
+        let identity: std::sync::Arc<dyn pluto_ext::IdentityProvider> =
+            self.ext_identity.clone();
+        let host = self.ext_host_or_create()?;
+        host.load_full(&dir, tabs, archive, identity)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     /// Dispatch one widget event into a loaded extension and
     /// re-render the open popup from the new tree (Record 148).
     /// Returns the new tree's one-line summary, or an error.
@@ -2692,10 +2864,27 @@ impl PlutoBrowser {
             .dispatch_ui_event(ext_id, widget_id, event_type, value)
             .map_err(|e| e.to_string())?;
         self.drain_ext_creates();
+        self.drain_identity_actions();
         // Record 172: refresh the stored capture after every
         // popup event, so a Save click archives the page as of
         // the user's last interaction, not popup-open time.
         self.request_ext_capture();
+        // UA Switcher: shell-side effects (random roll,
+        // per-domain apply) can move the active profile after
+        // the guest rendered; one refresh event re-renders
+        // from the refreshed snapshot so radios never lie.
+        let new_tree = if ext_id == "ua-switcher" {
+            match self.ext_host_or_create() {
+                Ok(host) => host
+                    .dispatch_ui_event(ext_id, "refresh", "click", "")
+                    .ok()
+                    .flatten()
+                    .or(new_tree),
+                Err(_) => new_tree,
+            }
+        } else {
+            new_tree
+        };
         match new_tree {
             Some(tree) => {
                 let summary = tree.summarize();
@@ -3012,6 +3201,8 @@ impl PlutoBrowser {
             javascript: self.javascript,
             user_agent: self.user_agent.clone(),
             user_agent_overrides: self.user_agent_overrides.clone(),
+            user_agent_random: self.user_agent_random,
+            user_agent_override_domain: self.user_agent_override_domain,
             theme: self.theme_pref,
             homepage: self.homepage.clone(),
             search_provider: self.search_provider,
@@ -3802,11 +3993,29 @@ impl PlutoBrowser {
             .align_y(Alignment::Center)
             .into(),
             widget::divider::horizontal::default().into(),
-            crate::extensions::native_widget_element(tree, ext_id),
+            // UA Switcher dropdown is ~28 rows (toggles +
+            // Default + Desktop/Mobile radios + current UA):
+            // scroll the tree inside the window instead of
+            // overflowing it, as Erin's reference menu does.
+            cosmic::iced::widget::scrollable(
+                crate::extensions::native_widget_element(tree, ext_id),
+            )
+            .height(Length::Fixed(
+                (self.window_size.1 - BAR_POPUP_TOP - 96.0).clamp(240.0, 720.0),
+            ))
+            .into(),
         ];
         let panel = widget::column(items).spacing(8).padding(8);
+        // Wider for the UA Switcher so profile labels and the
+        // current-UA line stay readable; other popups keep
+        // the bar popup width.
+        let width = if ext_id == "ua-switcher" {
+            340.0
+        } else {
+            BAR_POPUP_WIDTH
+        };
         let boxed = widget::container(panel)
-            .width(Length::Fixed(BAR_POPUP_WIDTH))
+            .width(Length::Fixed(width))
             .style(panel_container_style);
         Some(
             widget::column([
@@ -4737,7 +4946,7 @@ impl PlutoBrowser {
             Some(host) => {
                 let overrides = pluto_net::parse_ua_overrides(&self.user_agent_overrides);
                 match overrides.get(host) {
-                    Some(mode) => format!("{host}: {} (tap to change)", mode.key()),
+                    Some(profile) => format!("{host}: {} (tap to change)", profile.label()),
                     None => format!("{host}: default (tap to change)"),
                 }
             }
@@ -6805,6 +7014,7 @@ fn destination_label(d: Destination) -> &'static str {
         Destination::WebSocket => "WebSocket",
         Destination::Stream => "Stream",
         Destination::Other => "Other",
+        Destination::Iframe => "Iframe",
     }
 }
 
@@ -7825,6 +8035,8 @@ struct ShellPrefs {
     /// Missing keys (old prefs) load as Pluto / none.
     user_agent: String,
     user_agent_overrides: String,
+    user_agent_random: bool,
+    user_agent_override_domain: bool,
     /// The profile dir these prefs loaded from (record
     /// 173); saves write there, never to whatever `HOME`
     /// resolves to at save time. `None` until first save
@@ -7854,6 +8066,8 @@ impl PartialEq for ShellPrefs {
             && self.javascript == other.javascript
             && self.user_agent == other.user_agent
             && self.user_agent_overrides == other.user_agent_overrides
+            && self.user_agent_random == other.user_agent_random
+            && self.user_agent_override_domain == other.user_agent_override_domain
     }
 }
 
@@ -7871,6 +8085,8 @@ impl Default for ShellPrefs {
             javascript: true,
             user_agent: "pluto".to_string(),
             user_agent_overrides: String::new(),
+            user_agent_random: false,
+            user_agent_override_domain: false,
             profile_dir: None,
             baseline: None,
         }
@@ -7893,15 +8109,16 @@ const PREFS_FILE: &str = "preferences.json";
 /// the process env (renderer children inherit the env at
 /// spawn and initialise their own pluto-net state from it).
 fn apply_user_agent_settings(mode_key: &str, overrides: &str) {
-    let mode = pluto_net::UserAgentMode::from_key(mode_key).unwrap_or_default();
-    pluto_net::set_user_agent_mode(mode);
+    let profile = pluto_net::UaProfile::from_key(mode_key).unwrap_or_default();
+    pluto_net::set_user_agent_profile(profile);
     pluto_net::set_user_agent_overrides(pluto_net::parse_ua_overrides(overrides));
     // SAFETY: env mutation is process-global; this runs on
     // the shell thread at startup / on a settings change,
     // and readers (renderer spawn) only inherit it. Same
     // pattern as the headless HOME guard.
     unsafe {
-        std::env::set_var("PLUTO_UA_MODE", mode.key());
+        std::env::set_var("PLUTO_UA_PROFILE", profile.key());
+        std::env::set_var("PLUTO_UA_MODE", profile.mode().key());
         std::env::set_var("PLUTO_UA_OVERRIDES", overrides);
     }
 }
@@ -7989,9 +8206,17 @@ fn parse_shell_prefs(text: &str) -> ShellPrefs {
     }
     // Record 174: User-Agent mode + overrides.
     if let Some(key) = parsed.get("user_agent").and_then(JsonValue::as_str)
-        && pluto_net::UserAgentMode::from_key(key).is_some()
+        && let Some(profile) = pluto_net::UaProfile::from_key(key)
     {
-        prefs.user_agent = key.to_ascii_lowercase();
+        prefs.user_agent = profile.key().to_string();
+    }
+    if let Some(JsonValue::Bool(random)) = parsed.get("user_agent_random") {
+        prefs.user_agent_random = *random;
+    }
+    if let Some(JsonValue::Bool(override_domain)) =
+        parsed.get("user_agent_override_domain")
+    {
+        prefs.user_agent_override_domain = *override_domain;
     }
     if let Some(overrides) = parsed
         .get("user_agent_overrides")
@@ -8008,7 +8233,7 @@ fn parse_shell_prefs(text: &str) -> ShellPrefs {
 /// Serialise the shell preferences for the profile file.
 fn shell_prefs_json(prefs: &ShellPrefs) -> String {
     let mut text = format!(
-        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{},\"user_agent\":{},\"user_agent_overrides\":{}}}",
+        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{},\"user_agent\":{},\"user_agent_overrides\":{},\"user_agent_random\":{},\"user_agent_override_domain\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
         json_escape(&prefs.homepage),
@@ -8019,6 +8244,8 @@ fn shell_prefs_json(prefs: &ShellPrefs) -> String {
         prefs.javascript,
         json_escape(&prefs.user_agent),
         json_escape(&prefs.user_agent_overrides),
+        prefs.user_agent_random,
+        prefs.user_agent_override_domain,
     );
     // Record 135: the saved geometry rides in the same file,
     // as an optional key — an old file without it loads as
@@ -8095,6 +8322,8 @@ fn save_shell_prefs(prefs: &mut ShellPrefs) {
     replay!(javascript);
     replay!(user_agent);
     replay!(user_agent_overrides);
+    replay!(user_agent_random);
+    replay!(user_agent_override_domain);
     if let Err(e) = write_file_atomic(&dir, PREFS_FILE, &shell_prefs_json(&merged)) {
         eprintln!("[pluto] failed to save preferences ({e})");
         return;
@@ -8390,6 +8619,12 @@ fn window_visibility(
         // page area only).
         cosmic::iced::event::Event::Window(cosmic::iced::window::Event::Resized(size)) => {
             Some(Message::WindowResized(size.width, size.height))
+        }
+        // Display scale (device px per logical px): drives
+        // devicePixelRatio / resolution media queries in the
+        // workers. Fires on startup and on monitor moves.
+        cosmic::iced::event::Event::Window(cosmic::iced::window::Event::Rescaled(scale)) => {
+            Some(Message::DisplayScaleChanged(scale))
         }
         // Record 135: the window position — the remembered
         // geometry needs it alongside the size. Never fires on
@@ -8729,7 +8964,18 @@ impl Application for PlutoBrowser {
         // once here and feed the whole shell — the homepage is
         // the first tab's URL, the theme preference decides the
         // starting dark flag and (when forced) the shell theme.
-        let prefs = load_shell_prefs();
+        let mut prefs = load_shell_prefs();
+        // UA Switcher random mode: re-roll once per launch
+        // (per-session identity, like the Firefox reference),
+        // before the first tab spawns.
+        if prefs.user_agent_random {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+                ^ (std::process::id() as u64).rotate_left(32);
+            prefs.user_agent = pluto_net::random_ua_profile(seed).key().to_string();
+        }
         // Record 174: User-Agent settings apply before the
         // first tab spawns, so wire and navigator agree.
         apply_user_agent_settings(&prefs.user_agent, &prefs.user_agent_overrides);
@@ -8844,6 +9090,8 @@ impl Application for PlutoBrowser {
             javascript: prefs.javascript,
             user_agent: prefs.user_agent.clone(),
             user_agent_overrides: prefs.user_agent_overrides.clone(),
+            user_agent_random: prefs.user_agent_random,
+            user_agent_override_domain: prefs.user_agent_override_domain,
             bookmarks_edit_mode: false,
             bar_context_menu: None,
             bar_context_chip: false,
@@ -8863,12 +9111,16 @@ impl Application for PlutoBrowser {
             // until the first `ext` command creates the host.
             ext_host: None,
             ext_tabs: std::sync::Arc::new(crate::extensions::BrowserTabProvider::new()),
+            ext_identity: std::sync::Arc::new(
+                crate::extensions::BrowserIdentityProvider::new(),
+            ),
             open_extension_popup: None,
             // Stage 21 (M9 stage 6): the window size starts at
             // the default and is corrected by `WindowResized`;
             // the DevTools height and view come from the
             // persisted preferences.
             window_size: page::DEFAULT_VIEWPORT,
+            display_scale: 1.0,
             // Record 142: the strip starts unscrolled with no
             // preview showing.
             tab_scroll_offset: 0.0,
@@ -9237,6 +9489,9 @@ impl Application for PlutoBrowser {
             Message::ExtPopupClose => {
                 self.open_extension_popup = None;
             }
+            Message::ToggleUaSwitcher => {
+                self.toggle_ua_switcher();
+            }
             Message::ExtUiEvent {
                 ext_id,
                 widget_id,
@@ -9313,6 +9568,14 @@ impl Application for PlutoBrowser {
                 // frozen tab's factor is restored onto the tab
                 // before the worker starts, so it re-syncs here).
                 self.send_zoom_to(tab_id);
+                // A (re)started worker gets the window display
+                // scale, so devicePixelRatio is right from the
+                // first script/layout.
+                let display_scale = self.display_scale;
+                self.send_command_to(
+                    tab_id,
+                    BrowserToRenderer::SetDisplayScale { scale: display_scale },
+                );
                 // Record 107: a script-opened tab's worker learns
                 // its opener here, before the first
                 // `CommitNavigation` below — `window.opener` is
@@ -10867,6 +11130,11 @@ impl Application for PlutoBrowser {
                             });
                         }
                     }
+                    // Stage 4: frame messages/load are consumed by
+                    // parent renderer; reaching shell means top-level
+                    // relay with nowhere to go — drop honestly.
+                    RendererToBrowser::FramePostMessage { .. } => {}
+                    RendererToBrowser::FrameLoaded { .. } => {}
                 }
             }
             Message::BrokerServeDone => {}
@@ -11729,14 +11997,14 @@ impl Application for PlutoBrowser {
                     let mut overrides =
                         pluto_net::parse_ua_overrides(&self.user_agent_overrides);
                     let next = match overrides.get(&host) {
-                        None => Some(pluto_net::UserAgentMode::Chrome),
-                        Some(pluto_net::UserAgentMode::Chrome) => {
-                            Some(pluto_net::UserAgentMode::Firefox)
+                        None => Some(pluto_net::UaProfile::ChromeLinux),
+                        Some(pluto_net::UaProfile::ChromeLinux) => {
+                            Some(pluto_net::UaProfile::FirefoxLinux)
                         }
-                        Some(pluto_net::UserAgentMode::Firefox) => {
-                            Some(pluto_net::UserAgentMode::Pluto)
+                        Some(pluto_net::UaProfile::FirefoxLinux) => {
+                            Some(pluto_net::UaProfile::Pluto)
                         }
-                        Some(pluto_net::UserAgentMode::Pluto) => None,
+                        _ => None,
                     };
                     match next {
                         Some(mode) => {
@@ -12035,6 +12303,23 @@ impl Application for PlutoBrowser {
                     // Record 135: the debounced geometry save.
                     self.schedule_geometry_save(),
                 ]);
+            }
+            Message::DisplayScaleChanged(scale) => {
+                let scale = if scale.is_finite() && scale > 0.0 {
+                    scale.clamp(0.1, 16.0)
+                } else {
+                    1.0
+                };
+                if scale != self.display_scale {
+                    self.display_scale = scale;
+                    let tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+                    for tab_id in tab_ids {
+                        self.send_command_to(
+                            tab_id,
+                            BrowserToRenderer::SetDisplayScale { scale },
+                        );
+                    }
+                }
             }
             Message::WindowMoved(x, y) => {
                 // Record 135: track the position for the
@@ -12578,6 +12863,30 @@ impl Application for PlutoBrowser {
             .width(Length::Fill)
             .into(),
             star.on_press(Message::ToggleBookmark).into(),
+            // UA Switcher extension icon + active-profile
+            // indicator (Erin, 2026-12-19): click opens the
+            // bundled extension's dropdown; the short label
+            // always shows the live identity.
+            widget::button::custom(
+                widget::row([
+                    widget::icon(bundled_icon(include_bytes!(
+                        "../assets/icons/user-agent-symbolic.svg"
+                    )))
+                    .into(),
+                    widget::text(
+                        pluto_net::UaProfile::from_key(&self.user_agent)
+                            .unwrap_or_default()
+                            .short_label(),
+                    )
+                    .size(11)
+                    .into(),
+                ])
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .class(icon_button_style())
+            .on_press(Message::ToggleUaSwitcher)
+            .into(),
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/open-menu-symbolic.svg"
             )))
@@ -17895,6 +18204,76 @@ mod tests {
         assert!(clicked.output.contains("Count: 0"), "{}", clicked.output);
         let _ = app.update(Message::ExtPopupClose);
         assert!(app.open_extension_popup.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn ua_switcher_toolbar_dropdown_drives_identity() {
+        // Erin 2026-12-19: toolbar icon -> bundled UA Switcher
+        // extension dropdown (photo layout); selecting a radio
+        // moves global profile + pluto-net decision; override
+        // toggle + select writes a per-domain override instead;
+        // random toggle rolls a non-Pluto profile.
+        let (dir, home, mut app) = test_shell("ua-switcher");
+        let _ = app.update(Message::ToggleUaSwitcher);
+        let (id, tree) = app
+            .open_extension_popup
+            .as_ref()
+            .expect("UA dropdown opens");
+        assert_eq!(id, "ua-switcher");
+        let summary = tree.summarize();
+        for needle in [
+            "Preferences",
+            "Override for Domain",
+            "Enable Random Mode",
+            "Default",
+            "Desktop",
+            "Windows / Chrome 158",
+            "Mobile",
+            "iPhone / Safari 26",
+        ] {
+            assert!(summary.contains(needle), "missing {needle}: {summary}");
+        }
+        let click = |app: &mut PlutoBrowser, widget: &str, event: &str, value: &str| {
+            let _ = app.update(Message::ExtUiEvent {
+                ext_id: "ua-switcher".to_string(),
+                widget_id: widget.to_string(),
+                event_type: event.to_string(),
+                value: value.to_string(),
+            });
+        };
+        click(&mut app, "ua:windows-chrome", "click", "");
+        assert_eq!(app.user_agent, "windows-chrome");
+        assert_eq!(
+            pluto_net::user_agent_profile_for_url("https://example.com/"),
+            pluto_net::UaProfile::ChromeWindows
+        );
+        assert!(pluto_net::client_hints_for_url("https://example.com/").is_some());
+        // Override for domain: selection lands per-host.
+        click(&mut app, "override", "change", "true");
+        assert!(app.user_agent_override_domain);
+        click(&mut app, "ua:iphone-safari", "click", "");
+        assert_eq!(app.user_agent, "windows-chrome", "global unchanged");
+        assert!(
+            app.user_agent_overrides.contains("iphone-safari"),
+            "{}",
+            app.user_agent_overrides
+        );
+        // Random mode rolls a real profile and persists flag.
+        click(&mut app, "override", "change", "false");
+        click(&mut app, "random", "change", "true");
+        assert!(app.user_agent_random);
+        assert_ne!(app.user_agent, "pluto");
+        // Reset to Default.
+        click(&mut app, "ua:pluto", "click", "");
+        assert_eq!(app.user_agent, "pluto");
+        assert!(!app.user_agent_random);
+        // Icon toggles closed.
+        let _ = app.update(Message::ToggleUaSwitcher);
+        assert!(app.open_extension_popup.is_none());
+        pluto_net::set_user_agent_profile(pluto_net::UaProfile::Pluto);
+        pluto_net::set_user_agent_overrides(std::collections::HashMap::new());
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }

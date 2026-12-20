@@ -1327,7 +1327,8 @@ async fn execute_fetch(
     // a network fetch. A stale entry with a validator becomes
     // the conditional request below; anything else fetches
     // unconditionally.
-    let effective_headers = cache_request_headers(request);
+    let effective_headers =
+        cache_request_headers(request, scheduler, &current.to_string());
     let mut revalidate: Option<CachedEntry> = None;
     if request.method.eq_ignore_ascii_case("GET") {
         // The lock is scoped to this block: the guard must be
@@ -1944,18 +1945,56 @@ async fn execute_fetch(
     }
 }
 
+/// The initiator for Fetch-Metadata purposes: a navigation's
+/// initiator is the previous document (the referrer context —
+/// the same source `Referer` is derived from, so the two
+/// never disagree; `no_referrer` navigations and a first
+/// navigation with no previous document have NO initiator,
+/// `Sec-Fetch-Site: none`); every other request's initiator
+/// is its document origin. Known deviation, shared with
+/// `Referer`: a typed-URL navigation cannot be told apart
+/// from a link navigation on this wire shape, so it reports
+/// the previous document as initiator when one exists.
+fn initiator_for_request(
+    request: &ResourceRequest,
+    scheduler: &Scheduler,
+) -> Option<String> {
+    if request.destination == Destination::Document {
+        if request.no_referrer {
+            return None;
+        }
+        scheduler
+            .referrer_context()
+            .lock()
+            .unwrap()
+            .document_url
+            .clone()
+    } else {
+        Some(request.origin.clone())
+    }
+}
+
 /// The EFFECTIVE request headers for cache purposes (Stage 10
 /// Rec 1): the `Accept` default for the destination plus
 /// `Accept-Encoding`, plus the script's headers with forbidden
 /// names stripped — the same set `build_request` sends, minus
-/// the headers the browser adds itself afterwards (`User-Agent`,
-/// `Referer`, `Cookie`). `Origin` IS included, with exactly the
-/// value the wire carries: CORS-mode requests send it (see
+/// `Referer` and `Cookie`. `Origin` IS included, with exactly
+/// the value the wire carries: CORS-mode requests send it (see
 /// `origin_header_for`), no-cors requests send none — so a
 /// server `Vary: Origin` selects the variant the wire actually
-/// got. A stored `Vary` naming one of the remaining UA-added
-/// headers never matches (see `cache.rs`).
-fn cache_request_headers(request: &ResourceRequest) -> header::HeaderMap {
+/// got. Stage 1D: the identity headers (`User-Agent`,
+/// `Accept-Language`, `Sec-Fetch-*`, Chromium-profile `Sec-CH-UA*`)
+/// are included with exactly the wire values too, so a
+/// `Vary: User-Agent` / `Vary: Accept-Language` / client-hint
+/// variant is selected honestly instead of matching on
+/// "absent" across a UA-profile switch. A stored `Vary` naming
+/// one of the remaining UA-added headers never matches (see
+/// `cache.rs`).
+fn cache_request_headers(
+    request: &ResourceRequest,
+    scheduler: &Scheduler,
+    target_url: &str,
+) -> header::HeaderMap {
     let accept = match request.destination {
         Destination::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         Destination::Stylesheet => "text/css,*/*;q=0.1",
@@ -1972,6 +2011,11 @@ fn cache_request_headers(request: &ResourceRequest) -> header::HeaderMap {
         | Destination::Stream
         | Destination::WebSocket
         | Destination::Other => "*/*",
+        // Stage 4: a frame navigation asks for HTML like
+        // a top-level document.
+        Destination::Iframe => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
     };
     let mut headers = header::HeaderMap::new();
     if let Ok(value) = accept.parse() {
@@ -2005,6 +2049,23 @@ fn cache_request_headers(request: &ResourceRequest) -> header::HeaderMap {
         if let (Ok(name), Ok(value)) = (
             header::HeaderName::from_bytes(name.as_bytes()),
             header::HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    // Stage 1D: identity headers last, exactly as
+    // `build_request` sends them (script-set `User-Agent` /
+    // `Accept-Language` never wins over the browser's own).
+    let initiator = initiator_for_request(request, scheduler);
+    for (name, value) in identity_headers(
+        target_url,
+        initiator.as_deref(),
+        request.destination,
+        request.mode,
+    ) {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(&value),
         ) {
             headers.insert(name, value);
         }
@@ -2247,9 +2308,9 @@ async fn serve_redirect(
 /// box, xjs bundles) — proven by byte comparison against the
 /// live site (round95). Joel's call: use a Chrome UA on Google's
 /// own search pages only; every other host keeps `Pluto/0.10.46`.
-/// Host-scoped, never global. The Chrome string is the exact one
-/// the probe used, so the modern payload it returns is the one
-/// proven, not assumed. (Record 101 closed the JS side too:
+/// Host-scoped, never global. (The probe's Chrome 131 string has
+/// since been bumped with the catalog to Chrome 158, same shape.)
+/// (Record 101 closed the JS side too:
 /// `navigator.userAgent` now reports the same per-origin string
 /// through `user_agent_for_url`, so wire and script agree.)
 /// Record 101: the UA decision as a string function, so the JS
@@ -2262,14 +2323,17 @@ async fn serve_redirect(
 /// except Google's hardcoded Chrome string, and evidence
 /// (2026-12-14 probe) showed sites do answer differently by
 /// UA (github.com served Pluto's UA roughly half the bytes
-/// it served Chrome's). Modes: `Pluto` (default, Google
-/// exception kept), `Chrome`, `Firefox`, plus per-host
-/// overrides that win over the global mode. Wire and
-/// `navigator.userAgent` read the same decision through
-/// [`user_agent_for_url`].
+/// it served Chrome's). Originally three modes (`Pluto`
+/// default with the Google exception kept, `Chrome`,
+/// `Firefox`); now the full [`UaProfile`] switcher catalog
+/// (desktop + mobile), plus per-host overrides that win over
+/// the global profile. The legacy mode API remains as a
+/// compat wrapper. Wire and `navigator.userAgent` read the
+/// same decision through [`user_agent_for_url`].
 ///
-/// State is process-wide, initialised from `PLUTO_UA_MODE` /
-/// `PLUTO_UA_OVERRIDES` (`host=chrome;host2=firefox`) so a
+/// State is process-wide, initialised from `PLUTO_UA_PROFILE`
+/// (falling back to legacy `PLUTO_UA_MODE`) /
+/// `PLUTO_UA_OVERRIDES` (`host=windows-chrome;host2=firefox`) so a
 /// renderer child inherits the shell's setting at spawn;
 /// the shell updates both the live state and the env on a
 /// settings change, so the wire switches immediately and
@@ -2301,131 +2365,820 @@ impl UserAgentMode {
         }
     }
 
-    fn ua_string(self) -> &'static str {
+    /// The catalog profile this legacy mode selects.
+    pub fn profile(self) -> UaProfile {
+        match self {
+            UserAgentMode::Pluto => UaProfile::Pluto,
+            UserAgentMode::Chrome => UaProfile::ChromeLinux,
+            UserAgentMode::Firefox => UaProfile::FirefoxLinux,
+        }
+    }
+
+}
+
+/// One selectable User-Agent identity from the switcher catalog:
+/// the Pluto default, twelve desktop profiles and eight mobile
+/// profiles, in menu order ([`UaProfile::ALL`]). The profile is
+/// the single source for the wire `User-Agent`, the low-entropy
+/// client hints, and the script-visible identity
+/// (`navigator.userAgent` / `platform` / `vendor`), so the three
+/// can never claim different browsers. Versions follow Erin's
+/// reference menu: Chrome 158, Firefox 161 (153 ESR), Safari 26,
+/// Edge 145.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UaProfile {
+    #[default]
+    Pluto,
+    // Desktop, menu order.
+    FirefoxWindows,
+    FirefoxLinux,
+    FirefoxFreeBsd,
+    SafariMacOs,
+    EdgeWindows,
+    ChromeWindows,
+    FirefoxEsrWindows,
+    ChromeMacOs,
+    ChromeLinux,
+    FirefoxMacOs,
+    WebKitLinux,
+    WebKitWindows,
+    // Mobile, menu order.
+    FirefoxAndroidPhone,
+    ChromeAndroidPhone,
+    FirefoxAndroidTablet,
+    ChromeAndroidTablet,
+    SafariIPhone,
+    SafariIPad,
+    ChromeIPhone,
+    FirefoxIPhone,
+}
+
+/// Low-entropy client hints (`Sec-CH-UA` / `-Mobile` /
+/// `-Platform`) for a Chromium-family profile. `platform` is the
+/// bare token (`"Windows"`); the header form quotes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientHints {
+    pub brands: &'static str,
+    pub mobile: bool,
+    pub platform: &'static str,
+}
+
+impl UaProfile {
+    /// Every profile, in menu order: default, desktop, mobile.
+    pub const ALL: &'static [UaProfile] = &[
+        UaProfile::Pluto,
+        UaProfile::FirefoxWindows,
+        UaProfile::FirefoxLinux,
+        UaProfile::FirefoxFreeBsd,
+        UaProfile::SafariMacOs,
+        UaProfile::EdgeWindows,
+        UaProfile::ChromeWindows,
+        UaProfile::FirefoxEsrWindows,
+        UaProfile::ChromeMacOs,
+        UaProfile::ChromeLinux,
+        UaProfile::FirefoxMacOs,
+        UaProfile::WebKitLinux,
+        UaProfile::WebKitWindows,
+        UaProfile::FirefoxAndroidPhone,
+        UaProfile::ChromeAndroidPhone,
+        UaProfile::FirefoxAndroidTablet,
+        UaProfile::ChromeAndroidTablet,
+        UaProfile::SafariIPhone,
+        UaProfile::SafariIPad,
+        UaProfile::ChromeIPhone,
+        UaProfile::FirefoxIPhone,
+    ];
+
+    /// Stable persistence key (prefs / env / overrides).
+    pub fn key(self) -> &'static str {
+        match self {
+            UaProfile::Pluto => "pluto",
+            UaProfile::FirefoxWindows => "windows-firefox",
+            UaProfile::FirefoxLinux => "linux-firefox",
+            UaProfile::FirefoxFreeBsd => "freebsd-firefox",
+            UaProfile::SafariMacOs => "macos-safari",
+            UaProfile::EdgeWindows => "windows-edge",
+            UaProfile::ChromeWindows => "windows-chrome",
+            UaProfile::FirefoxEsrWindows => "windows-firefox-esr",
+            UaProfile::ChromeMacOs => "macos-chrome",
+            UaProfile::ChromeLinux => "linux-chrome",
+            UaProfile::FirefoxMacOs => "macos-firefox",
+            UaProfile::WebKitLinux => "linux-webkit",
+            UaProfile::WebKitWindows => "windows-webkit",
+            UaProfile::FirefoxAndroidPhone => "android-phone-firefox",
+            UaProfile::ChromeAndroidPhone => "android-phone-chrome",
+            UaProfile::FirefoxAndroidTablet => "android-tablet-firefox",
+            UaProfile::ChromeAndroidTablet => "android-tablet-chrome",
+            UaProfile::SafariIPhone => "iphone-safari",
+            UaProfile::SafariIPad => "ipad-safari",
+            UaProfile::ChromeIPhone => "iphone-chrome",
+            UaProfile::FirefoxIPhone => "iphone-firefox",
+        }
+    }
+
+    /// Parse a [`UaProfile::key`], plus the legacy mode keys
+    /// (`"chrome"` / `"firefox"` / `"pluto"`) so old prefs, env
+    /// and override strings keep working.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key.trim().to_ascii_lowercase().as_str() {
+            "pluto" => UaProfile::Pluto,
+            "chrome" => UaProfile::ChromeLinux,
+            "firefox" => UaProfile::FirefoxLinux,
+            "windows-firefox" => UaProfile::FirefoxWindows,
+            "linux-firefox" => UaProfile::FirefoxLinux,
+            "freebsd-firefox" => UaProfile::FirefoxFreeBsd,
+            "macos-safari" => UaProfile::SafariMacOs,
+            "windows-edge" => UaProfile::EdgeWindows,
+            "windows-chrome" => UaProfile::ChromeWindows,
+            "windows-firefox-esr" => UaProfile::FirefoxEsrWindows,
+            "macos-chrome" => UaProfile::ChromeMacOs,
+            "linux-chrome" => UaProfile::ChromeLinux,
+            "macos-firefox" => UaProfile::FirefoxMacOs,
+            "linux-webkit" => UaProfile::WebKitLinux,
+            "windows-webkit" => UaProfile::WebKitWindows,
+            "android-phone-firefox" => UaProfile::FirefoxAndroidPhone,
+            "android-phone-chrome" => UaProfile::ChromeAndroidPhone,
+            "android-tablet-firefox" => UaProfile::FirefoxAndroidTablet,
+            "android-tablet-chrome" => UaProfile::ChromeAndroidTablet,
+            "iphone-safari" => UaProfile::SafariIPhone,
+            "ipad-safari" => UaProfile::SafariIPad,
+            "iphone-chrome" => UaProfile::ChromeIPhone,
+            "iphone-firefox" => UaProfile::FirefoxIPhone,
+            _ => return None,
+        })
+    }
+
+    /// Menu label, exactly as shown in the switcher.
+    pub fn label(self) -> &'static str {
+        match self {
+            UaProfile::Pluto => "Default",
+            UaProfile::FirefoxWindows => "Windows / Firefox 161",
+            UaProfile::FirefoxLinux => "Linux / Firefox 161",
+            UaProfile::FirefoxFreeBsd => "FreeBSD / Firefox 161",
+            UaProfile::SafariMacOs => "Mac OS X / Safari 26",
+            UaProfile::EdgeWindows => "Windows / Edge 145",
+            UaProfile::ChromeWindows => "Windows / Chrome 158",
+            UaProfile::FirefoxEsrWindows => "Windows / Firefox 153 ESR",
+            UaProfile::ChromeMacOs => "Mac OS X / Chrome 158",
+            UaProfile::ChromeLinux => "Linux / Chrome 158",
+            UaProfile::FirefoxMacOs => "Mac OS X / Firefox 161",
+            UaProfile::WebKitLinux => "Linux / WebKit",
+            UaProfile::WebKitWindows => "Windows / WebKit (legacy Safari)",
+            UaProfile::FirefoxAndroidPhone => "Android Phone / Firefox 161",
+            UaProfile::ChromeAndroidPhone => "Android Phone / Chrome 158",
+            UaProfile::FirefoxAndroidTablet => "Android Tablet / Firefox 161",
+            UaProfile::ChromeAndroidTablet => "Android Tablet / Chrome 158",
+            UaProfile::SafariIPhone => "iPhone / Safari 26",
+            UaProfile::SafariIPad => "iPad / Safari 26",
+            UaProfile::ChromeIPhone => "iPhone / Chrome 158",
+            UaProfile::FirefoxIPhone => "iPhone / Firefox 161",
+        }
+    }
+
+    /// Menu section: `"default"`, `"desktop"` or `"mobile"`.
+    pub fn section(self) -> &'static str {
+        match self {
+            UaProfile::Pluto => "default",
+            UaProfile::FirefoxAndroidPhone
+            | UaProfile::ChromeAndroidPhone
+            | UaProfile::FirefoxAndroidTablet
+            | UaProfile::ChromeAndroidTablet
+            | UaProfile::SafariIPhone
+            | UaProfile::SafariIPad
+            | UaProfile::ChromeIPhone
+            | UaProfile::FirefoxIPhone => "mobile",
+            _ => "desktop",
+        }
+    }
+
+    /// Browser family key: `"pluto"`, `"chrome"`, `"firefox"`,
+    /// `"safari"`, `"edge"` or `"webkit"`.
+    pub fn family(self) -> &'static str {
+        match self {
+            UaProfile::Pluto => "pluto",
+            UaProfile::FirefoxWindows
+            | UaProfile::FirefoxLinux
+            | UaProfile::FirefoxFreeBsd
+            | UaProfile::FirefoxEsrWindows
+            | UaProfile::FirefoxMacOs
+            | UaProfile::FirefoxAndroidPhone
+            | UaProfile::FirefoxAndroidTablet
+            | UaProfile::FirefoxIPhone => "firefox",
+            UaProfile::SafariMacOs | UaProfile::SafariIPhone | UaProfile::SafariIPad => {
+                "safari"
+            }
+            UaProfile::EdgeWindows => "edge",
+            UaProfile::ChromeWindows
+            | UaProfile::ChromeMacOs
+            | UaProfile::ChromeLinux
+            | UaProfile::ChromeAndroidPhone
+            | UaProfile::ChromeAndroidTablet
+            | UaProfile::ChromeIPhone => "chrome",
+            UaProfile::WebKitLinux | UaProfile::WebKitWindows => "webkit",
+        }
+    }
+
+    /// OS key: `"windows"`, `"linux"`, `"freebsd"`, `"macos"`,
+    /// `"android"`, `"ios"`, or `"pluto"` for the default.
+    pub fn os(self) -> &'static str {
+        match self {
+            UaProfile::Pluto => "pluto",
+            UaProfile::FirefoxWindows
+            | UaProfile::EdgeWindows
+            | UaProfile::ChromeWindows
+            | UaProfile::FirefoxEsrWindows
+            | UaProfile::WebKitWindows => "windows",
+            UaProfile::FirefoxLinux | UaProfile::ChromeLinux | UaProfile::WebKitLinux => {
+                "linux"
+            }
+            UaProfile::FirefoxFreeBsd => "freebsd",
+            UaProfile::SafariMacOs | UaProfile::ChromeMacOs | UaProfile::FirefoxMacOs => {
+                "macos"
+            }
+            UaProfile::FirefoxAndroidPhone
+            | UaProfile::ChromeAndroidPhone
+            | UaProfile::FirefoxAndroidTablet
+            | UaProfile::ChromeAndroidTablet => "android",
+            UaProfile::SafariIPhone
+            | UaProfile::SafariIPad
+            | UaProfile::ChromeIPhone
+            | UaProfile::FirefoxIPhone => "ios",
+        }
+    }
+
+    /// The wire `User-Agent` / `navigator.userAgent` string.
+    pub fn ua_string(self) -> &'static str {
         match self {
             // Record 133: flows from the workspace version, so
             // it can never drift from the `version` output.
-            UserAgentMode::Pluto => concat!("Pluto/", env!("CARGO_PKG_VERSION")),
-            UserAgentMode::Chrome => CHROME_UA,
-            UserAgentMode::Firefox => {
-                "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0"
+            UaProfile::Pluto => concat!("Pluto/", env!("CARGO_PKG_VERSION")),
+            UaProfile::FirefoxWindows => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
             }
+            UaProfile::FirefoxLinux => {
+                "Mozilla/5.0 (X11; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0"
+            }
+            UaProfile::FirefoxFreeBsd => {
+                "Mozilla/5.0 (X11; FreeBSD amd64; rv:161.0) Gecko/20100101 Firefox/161.0"
+            }
+            UaProfile::SafariMacOs => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+            }
+            UaProfile::EdgeWindows => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 Edg/145.0.0.0"
+            }
+            UaProfile::ChromeWindows => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+            }
+            UaProfile::FirefoxEsrWindows => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
+            }
+            UaProfile::ChromeMacOs => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+            }
+            UaProfile::ChromeLinux => {
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+            }
+            UaProfile::FirefoxMacOs => {
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0"
+            }
+            UaProfile::WebKitLinux => {
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+            }
+            // Legacy Safari for Windows, as it last shipped.
+            UaProfile::WebKitWindows => {
+                "Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/534.57.2 (KHTML, like Gecko) Version/5.1.7 Safari/534.57.2"
+            }
+            UaProfile::FirefoxAndroidPhone => {
+                "Mozilla/5.0 (Android 16; Mobile; rv:161.0) Gecko/161.0 Firefox/161.0"
+            }
+            UaProfile::ChromeAndroidPhone => {
+                "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"
+            }
+            UaProfile::FirefoxAndroidTablet => {
+                "Mozilla/5.0 (Android 16; Tablet; rv:161.0) Gecko/161.0 Firefox/161.0"
+            }
+            UaProfile::ChromeAndroidTablet => {
+                "Mozilla/5.0 (Linux; Android 16; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+            }
+            UaProfile::SafariIPhone => {
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/605.1.15"
+            }
+            UaProfile::SafariIPad => {
+                "Mozilla/5.0 (iPad; CPU OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/605.1.15"
+            }
+            UaProfile::ChromeIPhone => {
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0.0.0 Mobile/15E148 Safari/605.1.15"
+            }
+            UaProfile::FirefoxIPhone => {
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/161.0 Mobile/15E148 Safari/605.1.15"
+            }
+        }
+    }
+
+    /// True for the mobile section (phones and tablets). Note
+    /// the client-hints `mobile` flag is narrower: tablets
+    /// report `?0`, as real Chrome tablets do.
+    pub fn is_mobile(self) -> bool {
+        self.section() == "mobile"
+    }
+
+    /// `navigator.platform` for this profile.
+    pub fn navigator_platform(self) -> &'static str {
+        match self.os() {
+            "windows" => "Win32",
+            "macos" => "MacIntel",
+            "linux" => "Linux x86_64",
+            "freebsd" => "FreeBSD amd64",
+            "android" => "Linux armv8l",
+            "ios" => match self {
+                UaProfile::SafariIPad => "iPad",
+                _ => "iPhone",
+            },
+            // Pluto claims no platform of its own.
+            _ => "",
+        }
+    }
+
+    /// `navigator.vendor` for this profile.
+    pub fn vendor(self) -> &'static str {
+        match self.family() {
+            "chrome" | "edge" => "Google Inc.",
+            "safari" | "webkit" => "Apple Computer, Inc.",
+            // Firefox and Pluto report an empty vendor.
+            _ => "",
+        }
+    }
+
+    /// Compact toolbar label, e.g. `"Chrome/Win"`.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            UaProfile::Pluto => "Pluto",
+            UaProfile::FirefoxWindows => "Firefox/Win",
+            UaProfile::FirefoxLinux => "Firefox/Linux",
+            UaProfile::FirefoxFreeBsd => "Firefox/FreeBSD",
+            UaProfile::SafariMacOs => "Safari/Mac",
+            UaProfile::EdgeWindows => "Edge/Win",
+            UaProfile::ChromeWindows => "Chrome/Win",
+            UaProfile::FirefoxEsrWindows => "Firefox ESR/Win",
+            UaProfile::ChromeMacOs => "Chrome/Mac",
+            UaProfile::ChromeLinux => "Chrome/Linux",
+            UaProfile::FirefoxMacOs => "Firefox/Mac",
+            UaProfile::WebKitLinux => "WebKit/Linux",
+            UaProfile::WebKitWindows => "WebKit/Win",
+            UaProfile::FirefoxAndroidPhone => "Firefox/Android",
+            UaProfile::ChromeAndroidPhone => "Chrome/Android",
+            UaProfile::FirefoxAndroidTablet => "Firefox/Android Tab",
+            UaProfile::ChromeAndroidTablet => "Chrome/Android Tab",
+            UaProfile::SafariIPhone => "Safari/iPhone",
+            UaProfile::SafariIPad => "Safari/iPad",
+            UaProfile::ChromeIPhone => "Chrome/iPhone",
+            UaProfile::FirefoxIPhone => "Firefox/iPhone",
+        }
+    }
+
+    /// Low-entropy client hints, for Chromium-family desktop
+    /// and Android profiles only. Firefox, Safari/WebKit and
+    /// Pluto send no `Sec-CH-UA*`; neither does iOS Chrome
+    /// (CriOS is WebKit underneath and sends none).
+    pub fn client_hints(self) -> Option<ClientHints> {
+        const CHROME_BRANDS: &str =
+            "\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not-A.Brand\";v=\"99\"";
+        const EDGE_BRANDS: &str =
+            "\"Chromium\";v=\"145\", \"Microsoft Edge\";v=\"145\", \"Not-A.Brand\";v=\"99\"";
+        Some(match self {
+            UaProfile::ChromeWindows => ClientHints {
+                brands: CHROME_BRANDS,
+                mobile: false,
+                platform: "Windows",
+            },
+            UaProfile::ChromeMacOs => ClientHints {
+                brands: CHROME_BRANDS,
+                mobile: false,
+                platform: "macOS",
+            },
+            UaProfile::ChromeLinux => ClientHints {
+                brands: CHROME_BRANDS,
+                mobile: false,
+                platform: "Linux",
+            },
+            UaProfile::EdgeWindows => ClientHints {
+                brands: EDGE_BRANDS,
+                mobile: false,
+                platform: "Windows",
+            },
+            UaProfile::ChromeAndroidPhone => ClientHints {
+                brands: CHROME_BRANDS,
+                mobile: true,
+                platform: "Android",
+            },
+            UaProfile::ChromeAndroidTablet => ClientHints {
+                brands: CHROME_BRANDS,
+                mobile: false,
+                platform: "Android",
+            },
+            _ => return None,
+        })
+    }
+
+    /// The legacy three-mode view of this profile, for compat
+    /// callers only: Chromium family (Chrome, Edge) reads as
+    /// `Chrome`, Firefox as `Firefox`, and Pluto / Safari /
+    /// WebKit collapse to `Pluto`. The profile itself is the
+    /// authoritative identity.
+    pub fn mode(self) -> UserAgentMode {
+        match self.family() {
+            "chrome" | "edge" => UserAgentMode::Chrome,
+            "firefox" => UserAgentMode::Firefox,
+            _ => UserAgentMode::Pluto,
         }
     }
 }
 
-const CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// A deterministic pseudo-random catalog profile for `seed`,
+/// never [`UaProfile::Pluto`] (the switcher's "Random" pick).
+/// SplitMix64, so the same seed always picks the same profile
+/// and no new dependency is needed.
+pub fn random_ua_profile(seed: u64) -> UaProfile {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let pool = &UaProfile::ALL[1..];
+    pool[(z % pool.len() as u64) as usize]
+}
+
+/// Stage 1D (UA/wire coherence): the ONE language source.
+/// `navigator.language` / `navigator.languages` in pluto-js
+/// read [`LANGUAGE`] / [`LANGUAGES`] and the wire sends
+/// [`ACCEPT_LANGUAGE`] on every request Pluto builds
+/// (navigations, subresources, `fetch()`, CORS preflights,
+/// WebSocket handshakes), so script and wire can never claim
+/// different locales. Pluto has no locale plumbing yet; when
+/// it lands, this is the single place that changes.
+pub const LANGUAGE: &str = "en-US";
+pub const LANGUAGES: [&str; 2] = ["en-US", "en"];
+pub const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 struct UserAgentState {
-    mode: UserAgentMode,
-    overrides: HashMap<String, UserAgentMode>,
+    profile: UaProfile,
+    overrides: HashMap<String, UaProfile>,
 }
 
 fn user_agent_state() -> &'static std::sync::RwLock<UserAgentState> {
     static STATE: std::sync::OnceLock<std::sync::RwLock<UserAgentState>> =
         std::sync::OnceLock::new();
     STATE.get_or_init(|| {
-        let mode = std::env::var("PLUTO_UA_MODE")
+        // `PLUTO_UA_PROFILE` (catalog key) wins; the legacy
+        // `PLUTO_UA_MODE` (`chrome` / `firefox` / `pluto`) is
+        // the fallback so older shells keep working.
+        let profile = std::env::var("PLUTO_UA_PROFILE")
             .ok()
-            .and_then(|v| UserAgentMode::from_key(&v))
+            .and_then(|v| UaProfile::from_key(&v))
+            .or_else(|| {
+                std::env::var("PLUTO_UA_MODE")
+                    .ok()
+                    .and_then(|v| UserAgentMode::from_key(&v))
+                    .map(UserAgentMode::profile)
+            })
             .unwrap_or_default();
         let overrides = std::env::var("PLUTO_UA_OVERRIDES")
             .map(|v| parse_ua_overrides(&v))
             .unwrap_or_default();
-        std::sync::RwLock::new(UserAgentState { mode, overrides })
+        std::sync::RwLock::new(UserAgentState { profile, overrides })
     })
 }
 
-/// Parse `host=chrome;other.example=firefox` override lists.
-pub fn parse_ua_overrides(text: &str) -> HashMap<String, UserAgentMode> {
+/// Parse `host=windows-chrome;other.example=firefox` override
+/// lists. Legacy mode values (`chrome` / `firefox` / `pluto`)
+/// parse to their catalog profiles.
+pub fn parse_ua_overrides(text: &str) -> HashMap<String, UaProfile> {
     let mut out = HashMap::new();
     for entry in text.split(';') {
-        if let Some((host, mode)) = entry.split_once('=')
-            && let Some(mode) = UserAgentMode::from_key(mode)
+        if let Some((host, profile)) = entry.split_once('=')
+            && let Some(profile) = UaProfile::from_key(profile)
         {
-            out.insert(host.trim().to_ascii_lowercase(), mode);
+            out.insert(host.trim().to_ascii_lowercase(), profile);
         }
     }
     out
 }
 
 /// Serialise overrides back to the env/prefs string form,
-/// sorted for stable files.
-pub fn format_ua_overrides(overrides: &HashMap<String, UserAgentMode>) -> String {
+/// sorted for stable files. Values are catalog keys, so a
+/// legacy `host=chrome` round-trips as `host=linux-chrome`.
+pub fn format_ua_overrides(overrides: &HashMap<String, UaProfile>) -> String {
     let mut entries: Vec<String> = overrides
         .iter()
-        .map(|(host, mode)| format!("{host}={}", mode.key()))
+        .map(|(host, profile)| format!("{host}={}", profile.key()))
         .collect();
     entries.sort();
     entries.join(";")
 }
 
+pub fn set_user_agent_profile(profile: UaProfile) {
+    user_agent_state().write().unwrap().profile = profile;
+}
+
+pub fn user_agent_profile() -> UaProfile {
+    user_agent_state().read().unwrap().profile
+}
+
+/// Compat wrapper: select the legacy mode's catalog profile.
 pub fn set_user_agent_mode(mode: UserAgentMode) {
-    user_agent_state().write().unwrap().mode = mode;
+    set_user_agent_profile(mode.profile());
 }
 
+/// Compat wrapper: the legacy mode view of the live profile
+/// (see [`UaProfile::mode`]).
 pub fn user_agent_mode() -> UserAgentMode {
-    user_agent_state().read().unwrap().mode
+    user_agent_profile().mode()
 }
 
-pub fn set_user_agent_overrides(overrides: HashMap<String, UserAgentMode>) {
+pub fn set_user_agent_overrides(overrides: HashMap<String, UaProfile>) {
     user_agent_state().write().unwrap().overrides = overrides;
 }
 
-pub fn user_agent_overrides() -> HashMap<String, UserAgentMode> {
+pub fn user_agent_overrides() -> HashMap<String, UaProfile> {
     user_agent_state().read().unwrap().overrides.clone()
 }
 
 /// The UA decision, pure: per-host override (exact host or a
-/// parent domain of it) wins, then the global mode; `Pluto`
-/// mode keeps the record-95 Google exception.
-pub fn user_agent_for_url_with(
+/// parent domain of it) wins, then the global profile; the
+/// `Pluto` profile keeps the record-95 Google exception
+/// (claiming Linux Chrome there). Returns the EFFECTIVE
+/// profile actually claimed for this URL, so every identity
+/// surface — wire UA, client hints, `navigator.*` — derives
+/// from the same decision and cannot disagree.
+pub fn user_agent_profile_for_url_with(
     url: &str,
-    mode: UserAgentMode,
-    overrides: &HashMap<String, UserAgentMode>,
-) -> &'static str {
+    profile: UaProfile,
+    overrides: &HashMap<String, UaProfile>,
+) -> UaProfile {
     let host = url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
     if let Some(host) = &host {
         // Longest matching override host wins.
-        let mut best: Option<(&String, &UserAgentMode)> = None;
-        for (override_host, override_mode) in overrides {
+        let mut best: Option<(&String, &UaProfile)> = None;
+        for (override_host, override_profile) in overrides {
             if (host == override_host
                 || host
                     .strip_suffix(override_host.as_str())
                     .is_some_and(|prefix| prefix.ends_with('.')))
                 && best.is_none_or(|(h, _)| override_host.len() > h.len())
             {
-                best = Some((override_host, override_mode));
+                best = Some((override_host, override_profile));
             }
         }
-        if let Some((_, override_mode)) = best {
-            return override_mode.ua_string();
+        if let Some((_, override_profile)) = best {
+            return *override_profile;
         }
     }
-    match mode {
-        UserAgentMode::Pluto => {
-            let is_google = host
-                .as_deref()
-                .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"));
-            if is_google {
-                CHROME_UA
-            } else {
-                UserAgentMode::Pluto.ua_string()
-            }
-        }
-        other => other.ua_string(),
+    if profile == UaProfile::Pluto
+        && host
+            .as_deref()
+            .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+    {
+        UaProfile::ChromeLinux
+    } else {
+        profile
     }
+}
+
+/// The effective profile claimed for `url` under the live
+/// global profile + overrides (see
+/// [`user_agent_profile_for_url_with`]).
+pub fn user_agent_profile_for_url(url: &str) -> UaProfile {
+    let state = user_agent_state().read().unwrap();
+    user_agent_profile_for_url_with(url, state.profile, &state.overrides)
+}
+
+pub fn user_agent_for_url_with(
+    url: &str,
+    profile: UaProfile,
+    overrides: &HashMap<String, UaProfile>,
+) -> &'static str {
+    user_agent_profile_for_url_with(url, profile, overrides).ua_string()
 }
 
 pub fn user_agent_for_url(url: &str) -> &'static str {
-    let state = user_agent_state().read().unwrap();
-    user_agent_for_url_with(url, state.mode, &state.overrides)
+    user_agent_profile_for_url(url).ua_string()
 }
 
+/// The legacy mode view of the effective profile for `url`
+/// (see [`UaProfile::mode`]).
+pub fn user_agent_mode_for_url_with(
+    url: &str,
+    profile: UaProfile,
+    overrides: &HashMap<String, UaProfile>,
+) -> UserAgentMode {
+    user_agent_profile_for_url_with(url, profile, overrides).mode()
+}
+
+pub fn user_agent_mode_for_url(url: &str) -> UserAgentMode {
+    user_agent_profile_for_url(url).mode()
+}
+
+/// Client hints for `url`, pure form: derived from the same
+/// effective profile as the UA, so a per-host override or the
+/// Google exception moves the hints with the UA.
+pub fn client_hints_for_url_with(
+    url: &str,
+    profile: UaProfile,
+    overrides: &HashMap<String, UaProfile>,
+) -> Option<ClientHints> {
+    user_agent_profile_for_url_with(url, profile, overrides).client_hints()
+}
+
+/// Client hints for `url` under the live global profile +
+/// overrides; `None` when the claimed profile sends none.
+pub fn client_hints_for_url(url: &str) -> Option<ClientHints> {
+    user_agent_profile_for_url(url).client_hints()
+}
+
+#[cfg(test)]
 fn user_agent_for(url: &Uri) -> &'static str {
     user_agent_for_url(&url.to_string())
+}
+
+/// Stage 1D: the browser-identity headers for one request —
+/// `User-Agent`, `Accept-Language`, Fetch-Metadata
+/// (`Sec-Fetch-Dest` / `-Mode` / `-Site`, plus `-User: ?1`
+/// on navigations), and — ONLY when the effective UA profile
+/// for the target is Chromium-family desktop/Android — the
+/// low-entropy client hints (`Sec-CH-UA` / `-Mobile` /
+/// `-Platform`) matching the claimed profile and the JS
+/// `navigator.userAgentData` brands. Firefox, Safari/WebKit
+/// and Pluto profiles send no client hints. No other
+/// identity is invented: no fake `window.chrome`, no fake
+/// plugins.
+///
+/// `initiator` is the URL/origin that caused the request:
+/// the document origin for subresources / `fetch()` /
+/// preflights / WebSockets, the previous document URL for a
+/// navigation, or `None` for a browser-initiated navigation
+/// with no initiator (`Sec-Fetch-Site: none`). An opaque or
+/// unparseable initiator is `cross-site`, never same-origin.
+///
+/// Pure form (explicit profile + overrides) so tests never
+/// mutate the process-global UA state.
+pub fn identity_headers_with(
+    target_url: &str,
+    initiator: Option<&str>,
+    destination: Destination,
+    mode: RequestMode,
+    profile: UaProfile,
+    overrides: &HashMap<String, UaProfile>,
+) -> Vec<(&'static str, String)> {
+    let effective = user_agent_profile_for_url_with(target_url, profile, overrides);
+    let mut headers = vec![
+        ("user-agent", effective.ua_string().to_string()),
+        ("accept-language", ACCEPT_LANGUAGE.to_string()),
+        (
+            "sec-fetch-dest",
+            sec_fetch_dest(destination).to_string(),
+        ),
+        (
+            "sec-fetch-mode",
+            sec_fetch_mode(destination, mode).to_string(),
+        ),
+        (
+            "sec-fetch-site",
+            sec_fetch_site(target_url, initiator).to_string(),
+        ),
+    ];
+    if destination == Destination::Document && mode == RequestMode::Navigate {
+        headers.push(("sec-fetch-user", "?1".to_string()));
+    }
+    if let Some(hints) = effective.client_hints() {
+        headers.push(("sec-ch-ua", hints.brands.to_string()));
+        headers.push((
+            "sec-ch-ua-mobile",
+            if hints.mobile { "?1" } else { "?0" }.to_string(),
+        ));
+        headers.push((
+            "sec-ch-ua-platform",
+            format!("\"{}\"", hints.platform),
+        ));
+    }
+    headers
+}
+
+/// [`identity_headers_with`] under the live global UA
+/// profile + overrides — the form every wire path calls.
+pub fn identity_headers(
+    target_url: &str,
+    initiator: Option<&str>,
+    destination: Destination,
+    mode: RequestMode,
+) -> Vec<(&'static str, String)> {
+    let state = user_agent_state().read().unwrap();
+    identity_headers_with(
+        target_url,
+        initiator,
+        destination,
+        mode,
+        state.profile,
+        &state.overrides,
+    )
+}
+
+/// Fetch-Metadata destination for Pluto's `Destination`:
+/// the spec token for the resource kind actually being
+/// fetched. `fetch()` / streams / WebSocket handshakes /
+/// anything else are `empty` (the WebSocket-ness rides
+/// `Sec-Fetch-Mode: websocket`, as Chrome sends it).
+fn sec_fetch_dest(destination: Destination) -> &'static str {
+    match destination {
+        Destination::Document => "document",
+        Destination::Stylesheet => "style",
+        Destination::Script => "script",
+        Destination::Image => "image",
+        Destination::Font => "font",
+        Destination::Audio => "audio",
+        Destination::Video => "video",
+        Destination::Fetch
+        | Destination::Stream
+        | Destination::WebSocket
+        | Destination::Other => "empty",
+        Destination::Iframe => "iframe",
+    }
+}
+
+fn sec_fetch_mode(destination: Destination, mode: RequestMode) -> &'static str {
+    if destination == Destination::WebSocket {
+        return "websocket";
+    }
+    match mode {
+        RequestMode::Navigate => "navigate",
+        RequestMode::NoCors => "no-cors",
+        RequestMode::SameOrigin => "same-origin",
+        RequestMode::Cors => "cors",
+    }
+}
+
+/// Schemeful site relation between the initiator and the
+/// target: `none` (no initiator — browser-initiated
+/// navigation), `same-origin`, `same-site` (same scheme,
+/// same registrable domain via the PSL — the jar's rule),
+/// else `cross-site`. `ws`/`wss` targets compare as
+/// `http`/`https` against the document origin.
+fn sec_fetch_site(target_url: &str, initiator: Option<&str>) -> &'static str {
+    let Some(initiator) = initiator else {
+        return "none";
+    };
+    let (Ok(target), Ok(source)) = (Url::parse(target_url), Url::parse(initiator)) else {
+        return "cross-site";
+    };
+    let (Some(target_host), Some(source_host)) = (target.host_str(), source.host_str())
+    else {
+        return "cross-site";
+    };
+    let target_scheme = match target.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        other => other,
+    };
+    let source_scheme = match source.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        other => other,
+    };
+    let target_port = target
+        .port()
+        .or(match target_scheme {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        });
+    let source_port = source
+        .port()
+        .or(match source_scheme {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        });
+    if target_scheme == source_scheme
+        && target_host.eq_ignore_ascii_case(source_host)
+        && target_port == source_port
+    {
+        return "same-origin";
+    }
+    if target_scheme == source_scheme
+        && registrable_domain(target_host) == registrable_domain(source_host)
+    {
+        return "same-site";
+    }
+    "cross-site"
+}
+
+/// Registrable domain (eTLD+1) via the Public Suffix List;
+/// the bare lowercased host when the PSL has none (IPs,
+/// `localhost`) — the same rule `jar.rs` uses for same-site.
+fn registrable_domain(host: &str) -> String {
+    let lower = host.to_ascii_lowercase();
+    psl::domain_str(&lower).unwrap_or(&lower).to_string()
 }
 
 fn build_request(
@@ -2457,12 +3210,19 @@ fn build_request(
         | Destination::Stream
         | Destination::WebSocket
         | Destination::Other => "*/*",
+        // Stage 4: a frame navigation asks for HTML like
+        // a top-level document.
+        Destination::Iframe => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        }
     };
     let mut headers = header::HeaderMap::new();
-    headers.insert(
-        header::USER_AGENT,
-        header::HeaderValue::from_static(user_agent_for(url)),
-    );
+    // Stage 1D: `User-Agent` is NOT inserted here — the whole
+    // identity set (UA, Accept-Language, Sec-Fetch-*,
+    // Chromium-profile Sec-CH-UA*) goes in AFTER the script
+    // headers below, so a script-set `User-Agent` /
+    // `Accept-Language` can never override the browser's own
+    // claim (`Sec-*` names are already forbidden to script).
     headers.insert(
         header::ACCEPT,
         accept
@@ -2513,6 +3273,27 @@ fn build_request(
             header::HeaderValue::from_str(value),
         ) {
             headers.insert(name, value);
+        }
+    }
+    // Stage 1D: browser-identity headers, derived fresh for
+    // THIS hop's URL (a cross-origin redirect hop re-derives
+    // `Sec-Fetch-Site` and the effective UA profile for the new
+    // host) and inserted after script headers so they always
+    // win. See `identity_headers`.
+    {
+        let initiator = initiator_for_request(request, scheduler);
+        for (name, value) in identity_headers(
+            &url.to_string(),
+            initiator.as_deref(),
+            request.destination,
+            request.mode,
+        ) {
+            if let (Ok(name), Ok(value)) = (
+                header::HeaderName::from_bytes(name.as_bytes()),
+                header::HeaderValue::from_str(&value),
+            ) {
+                headers.insert(name, value);
+            }
         }
     }
     // Stage 10 Rec 1: revalidation — the stored entry's
@@ -2663,7 +3444,7 @@ mod tests {
     /// else — including lookalike hosts — keeps `Pluto/0.10.46`.
     #[test]
     fn record95_user_agent_scoped_to_google_com() {
-        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
         let google = "https://www.google.com/".parse::<Uri>().unwrap();
         assert_eq!(user_agent_for(&google), chrome);
         let bare = "https://google.com/search?q=x".parse::<Uri>().unwrap();
@@ -2691,7 +3472,7 @@ mod tests {
     /// is not Google.
     #[test]
     fn record101_user_agent_for_url_matches_wire() {
-        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
         assert_eq!(user_agent_for_url("https://www.google.com/"), chrome);
         assert_eq!(user_agent_for_url("https://google.com/search?q=x"), chrome);
         assert_eq!(user_agent_for_url("https://maps.google.com/"), chrome);
@@ -2732,30 +3513,30 @@ mod tests {
         let none = HashMap::new();
         let pluto = format!("Pluto/{}", env!("CARGO_PKG_VERSION"));
         assert_eq!(
-            user_agent_for_url_with("https://example.com/", UserAgentMode::Pluto, &none),
+            user_agent_for_url_with("https://example.com/", UaProfile::Pluto, &none),
             pluto
         );
         assert!(
-            user_agent_for_url_with("https://www.google.com/", UserAgentMode::Pluto, &none)
+            user_agent_for_url_with("https://www.google.com/", UaProfile::Pluto, &none)
                 .contains("Chrome/"),
-            "record-95 Google exception stays in Pluto mode"
+            "record-95 Google exception stays in the Pluto profile"
         );
         assert!(
-            user_agent_for_url_with("https://example.com/", UserAgentMode::Chrome, &none)
+            user_agent_for_url_with("https://example.com/", UaProfile::ChromeLinux, &none)
                 .contains("Chrome/")
         );
         assert!(
-            user_agent_for_url_with("https://www.google.com/", UserAgentMode::Firefox, &none)
+            user_agent_for_url_with("https://www.google.com/", UaProfile::FirefoxLinux, &none)
                 .contains("Firefox/"),
-            "explicit mode wins over the Google exception"
+            "explicit profile wins over the Google exception"
         );
 
         let overrides = parse_ua_overrides("github.com=chrome;example.com=firefox;bad=nope");
-        assert_eq!(overrides.len(), 2, "invalid mode entry skipped");
+        assert_eq!(overrides.len(), 2, "invalid profile entry skipped");
         assert!(
             user_agent_for_url_with(
                 "https://api.github.com/",
-                UserAgentMode::Pluto,
+                UaProfile::Pluto,
                 &overrides
             )
             .contains("Chrome/"),
@@ -2764,7 +3545,7 @@ mod tests {
         assert!(
             user_agent_for_url_with(
                 "https://notgithub.com/",
-                UserAgentMode::Pluto,
+                UaProfile::Pluto,
                 &overrides
             )
             .starts_with("Pluto/"),
@@ -2772,10 +3553,524 @@ mod tests {
         );
         assert_eq!(
             format_ua_overrides(&overrides),
-            "example.com=firefox;github.com=chrome"
+            "example.com=linux-firefox;github.com=linux-chrome"
         );
         assert_eq!(UserAgentMode::from_key("CHROME"), Some(UserAgentMode::Chrome));
         assert_eq!(UserAgentMode::from_key("safari"), None);
+    }
+
+    /// UA switcher catalog: keys, menu labels and sections in
+    /// menu order, unique keys/labels, key round-trip, and the
+    /// legacy mode keys.
+    #[test]
+    fn ua_profile_catalog_keys_labels_sections() {
+        let expected: [(&str, &str, &str); 21] = [
+            ("pluto", "Default", "default"),
+            ("windows-firefox", "Windows / Firefox 161", "desktop"),
+            ("linux-firefox", "Linux / Firefox 161", "desktop"),
+            ("freebsd-firefox", "FreeBSD / Firefox 161", "desktop"),
+            ("macos-safari", "Mac OS X / Safari 26", "desktop"),
+            ("windows-edge", "Windows / Edge 145", "desktop"),
+            ("windows-chrome", "Windows / Chrome 158", "desktop"),
+            ("windows-firefox-esr", "Windows / Firefox 153 ESR", "desktop"),
+            ("macos-chrome", "Mac OS X / Chrome 158", "desktop"),
+            ("linux-chrome", "Linux / Chrome 158", "desktop"),
+            ("macos-firefox", "Mac OS X / Firefox 161", "desktop"),
+            ("linux-webkit", "Linux / WebKit", "desktop"),
+            ("windows-webkit", "Windows / WebKit (legacy Safari)", "desktop"),
+            ("android-phone-firefox", "Android Phone / Firefox 161", "mobile"),
+            ("android-phone-chrome", "Android Phone / Chrome 158", "mobile"),
+            ("android-tablet-firefox", "Android Tablet / Firefox 161", "mobile"),
+            ("android-tablet-chrome", "Android Tablet / Chrome 158", "mobile"),
+            ("iphone-safari", "iPhone / Safari 26", "mobile"),
+            ("ipad-safari", "iPad / Safari 26", "mobile"),
+            ("iphone-chrome", "iPhone / Chrome 158", "mobile"),
+            ("iphone-firefox", "iPhone / Firefox 161", "mobile"),
+        ];
+        assert_eq!(UaProfile::ALL.len(), expected.len());
+        let mut keys = std::collections::HashSet::new();
+        let mut labels = std::collections::HashSet::new();
+        for (profile, (key, label, section)) in UaProfile::ALL.iter().zip(expected) {
+            assert_eq!(profile.key(), key);
+            assert_eq!(profile.label(), label);
+            assert_eq!(profile.section(), section);
+            assert_eq!(profile.is_mobile(), section == "mobile", "{key}");
+            assert!(keys.insert(key), "duplicate key {key}");
+            assert!(labels.insert(label), "duplicate label {label}");
+            assert_eq!(UaProfile::from_key(key), Some(*profile), "{key}");
+            assert!(!profile.short_label().is_empty(), "{key}");
+            assert!(!profile.family().is_empty(), "{key}");
+            assert!(!profile.os().is_empty(), "{key}");
+        }
+        // Legacy keys from the three-mode era.
+        assert_eq!(UaProfile::from_key("chrome"), Some(UaProfile::ChromeLinux));
+        assert_eq!(UaProfile::from_key("firefox"), Some(UaProfile::FirefoxLinux));
+        assert_eq!(UaProfile::from_key("pluto"), Some(UaProfile::Pluto));
+        assert_eq!(UaProfile::from_key(" Chrome "), Some(UaProfile::ChromeLinux));
+        assert_eq!(UaProfile::from_key("safari"), None);
+        assert_eq!(UaProfile::from_key(""), None);
+        // Compat mode derivation.
+        assert_eq!(UaProfile::ChromeWindows.mode(), UserAgentMode::Chrome);
+        assert_eq!(UaProfile::EdgeWindows.mode(), UserAgentMode::Chrome);
+        assert_eq!(UaProfile::FirefoxIPhone.mode(), UserAgentMode::Firefox);
+        assert_eq!(UaProfile::SafariMacOs.mode(), UserAgentMode::Pluto);
+        assert_eq!(UserAgentMode::Chrome.profile(), UaProfile::ChromeLinux);
+        assert_eq!(UserAgentMode::Firefox.profile(), UaProfile::FirefoxLinux);
+        assert_eq!(UaProfile::ChromeWindows.short_label(), "Chrome/Win");
+    }
+
+    /// Every profile's UA carries its family token and the
+    /// version/platform tokens its label promises.
+    #[test]
+    fn ua_profile_ua_strings_carry_family_tokens() {
+        for profile in UaProfile::ALL {
+            let ua = profile.ua_string();
+            let token = match (profile.family(), profile.os()) {
+                ("pluto", _) => "Pluto/",
+                ("chrome", "ios") => "CriOS/158.0.0.0",
+                ("chrome", _) => "Chrome/158.0.0.0",
+                ("firefox", "ios") => "FxiOS/161.0",
+                ("firefox", _) if *profile == UaProfile::FirefoxEsrWindows => {
+                    "Firefox/153.0"
+                }
+                ("firefox", _) => "Firefox/161.0",
+                ("safari", "ios") => "Version/26.0 Mobile/15E148 Safari/605.1.15",
+                ("safari", _) => "Version/26.0 Safari/605.1.15",
+                ("edge", _) => "Edg/145.0.0.0",
+                ("webkit", _) => "AppleWebKit/",
+                other => panic!("unexpected family/os {other:?}"),
+            };
+            assert!(ua.contains(token), "{}: {ua} lacks {token}", profile.key());
+        }
+        assert!(UaProfile::FirefoxEsrWindows.ua_string().contains("rv:153.0"));
+        assert!(UaProfile::FirefoxWindows.ua_string().contains("rv:161.0"));
+        assert!(UaProfile::FirefoxFreeBsd
+            .ua_string()
+            .contains("(X11; FreeBSD amd64; rv:161.0)"));
+        assert!(UaProfile::ChromeAndroidPhone
+            .ua_string()
+            .contains("Mobile Safari/537.36"));
+        assert!(UaProfile::FirefoxAndroidPhone.ua_string().contains("; Mobile;"));
+        assert!(UaProfile::FirefoxAndroidTablet.ua_string().contains("; Tablet;"));
+        assert!(
+            !UaProfile::ChromeAndroidTablet.ua_string().contains("Mobile"),
+            "tablet Chrome sends no Mobile token"
+        );
+        // Script-visible identity agrees with the profile.
+        assert_eq!(UaProfile::ChromeWindows.navigator_platform(), "Win32");
+        assert_eq!(UaProfile::ChromeWindows.vendor(), "Google Inc.");
+        assert_eq!(UaProfile::SafariIPhone.navigator_platform(), "iPhone");
+        assert_eq!(UaProfile::SafariIPad.navigator_platform(), "iPad");
+        assert_eq!(UaProfile::SafariMacOs.vendor(), "Apple Computer, Inc.");
+        assert_eq!(UaProfile::FirefoxLinux.vendor(), "");
+        assert_eq!(UaProfile::FirefoxLinux.navigator_platform(), "Linux x86_64");
+    }
+
+    /// Client hints exist exactly for Chromium desktop/Android
+    /// and agree with the profile's OS and form factor.
+    #[test]
+    fn ua_profile_client_hints_agree_with_profile() {
+        let win = UaProfile::ChromeWindows.client_hints().unwrap();
+        assert_eq!(win.platform, "Windows");
+        assert!(!win.mobile);
+        assert_eq!(
+            win.brands,
+            "\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not-A.Brand\";v=\"99\""
+        );
+        assert_eq!(UaProfile::ChromeMacOs.client_hints().unwrap().platform, "macOS");
+        assert_eq!(UaProfile::ChromeLinux.client_hints().unwrap().platform, "Linux");
+        let edge = UaProfile::EdgeWindows.client_hints().unwrap();
+        assert_eq!(edge.platform, "Windows");
+        assert!(edge.brands.contains("\"Microsoft Edge\";v=\"145\""), "{}", edge.brands);
+        let phone = UaProfile::ChromeAndroidPhone.client_hints().unwrap();
+        assert_eq!(phone.platform, "Android");
+        assert!(phone.mobile);
+        let tablet = UaProfile::ChromeAndroidTablet.client_hints().unwrap();
+        assert_eq!(tablet.platform, "Android");
+        assert!(!tablet.mobile, "tablet Chrome reports ?0");
+        for profile in UaProfile::ALL {
+            let chromium_hints = matches!(
+                profile,
+                UaProfile::ChromeWindows
+                    | UaProfile::ChromeMacOs
+                    | UaProfile::ChromeLinux
+                    | UaProfile::EdgeWindows
+                    | UaProfile::ChromeAndroidPhone
+                    | UaProfile::ChromeAndroidTablet
+            );
+            assert_eq!(
+                profile.client_hints().is_some(),
+                chromium_hints,
+                "{}",
+                profile.key()
+            );
+        }
+    }
+
+    /// Overrides and the Google exception move UA and hints
+    /// together, through the one profile decision.
+    #[test]
+    fn ua_override_and_google_exception_drive_hints() {
+        let none = HashMap::new();
+        // Google exception only in the Pluto profile, claiming
+        // Linux Chrome with matching hints.
+        assert_eq!(
+            user_agent_profile_for_url_with(
+                "https://www.google.com/",
+                UaProfile::Pluto,
+                &none
+            ),
+            UaProfile::ChromeLinux
+        );
+        let google_hints =
+            client_hints_for_url_with("https://www.google.com/", UaProfile::Pluto, &none)
+                .unwrap();
+        assert_eq!(google_hints.platform, "Linux");
+        assert!(!google_hints.mobile);
+        assert_eq!(
+            client_hints_for_url_with("https://example.com/", UaProfile::Pluto, &none),
+            None
+        );
+        for profile in [UaProfile::FirefoxLinux, UaProfile::SafariMacOs] {
+            assert_eq!(
+                user_agent_profile_for_url_with(
+                    "https://www.google.com/",
+                    profile,
+                    &none
+                ),
+                profile,
+                "no Google exception outside Pluto"
+            );
+            assert_eq!(
+                client_hints_for_url_with(
+                    "https://www.google.com/",
+                    profile,
+                    &none
+                ),
+                None
+            );
+        }
+
+        // Per-host override wins over the global profile for
+        // both UA and hints, in both directions.
+        let overrides =
+            parse_ua_overrides("example.com=windows-chrome;google.com=linux-firefox");
+        assert_eq!(
+            user_agent_profile_for_url_with(
+                "https://www.example.com/",
+                UaProfile::Pluto,
+                &overrides
+            ),
+            UaProfile::ChromeWindows
+        );
+        assert_eq!(
+            client_hints_for_url_with(
+                "https://www.example.com/",
+                UaProfile::Pluto,
+                &overrides
+            )
+            .unwrap()
+            .platform,
+            "Windows"
+        );
+        assert!(
+            user_agent_for_url_with(
+                "https://www.google.com/",
+                UaProfile::ChromeWindows,
+                &overrides
+            )
+            .contains("Firefox/161.0"),
+            "override beats global profile and Google exception"
+        );
+        assert_eq!(
+            client_hints_for_url_with(
+                "https://www.google.com/",
+                UaProfile::ChromeWindows,
+                &overrides
+            ),
+            None,
+            "Firefox override sends no hints"
+        );
+
+        // The wire identity set carries the same hints.
+        let headers = identity_headers_with(
+            "https://example.com/",
+            None,
+            Destination::Document,
+            RequestMode::Navigate,
+            UaProfile::ChromeAndroidPhone,
+            &none,
+        );
+        let get = |name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("user-agent"), Some(UaProfile::ChromeAndroidPhone.ua_string()));
+        assert_eq!(get("sec-ch-ua-mobile"), Some("?1"));
+        assert_eq!(get("sec-ch-ua-platform"), Some("\"Android\""));
+        assert!(get("sec-ch-ua").is_some_and(|b| b.contains("Google Chrome")));
+        let headers = identity_headers_with(
+            "https://example.com/",
+            None,
+            Destination::Document,
+            RequestMode::Navigate,
+            UaProfile::FirefoxWindows,
+            &none,
+        );
+        assert!(
+            headers.iter().all(|(n, _)| !n.starts_with("sec-ch-ua")),
+            "Firefox profile sends no client hints: {headers:?}"
+        );
+    }
+
+    /// Stage 1D: the identity set on every wire path —
+    /// Accept-Language from the one language source (the
+    /// same constants `navigator.language(s)` read),
+    /// truthful Fetch-Metadata per destination/mode/site,
+    /// `Sec-Fetch-User` only on navigations, and client
+    /// hints only for Chromium claims. Pure form: no
+    /// process-global UA state is touched.
+    #[test]
+    fn stage1d_identity_headers_coherent() {
+        let none = HashMap::new();
+        let get = |headers: &[(&str, String)], name: &str| {
+            headers
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.clone())
+        };
+
+        // Browser-initiated navigation, Pluto profile: site
+        // `none`, user `?1`, no client hints, Pluto UA.
+        let headers = identity_headers_with(
+            "https://example.com/",
+            None,
+            Destination::Document,
+            RequestMode::Navigate,
+            UaProfile::Pluto,
+            &none,
+        );
+        assert_eq!(
+            get(&headers, "user-agent").as_deref(),
+            Some(UaProfile::Pluto.ua_string())
+        );
+        assert_eq!(
+            get(&headers, "accept-language").as_deref(),
+            Some("en-US,en;q=0.9")
+        );
+        assert_eq!(ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        assert_eq!(LANGUAGE, "en-US");
+        assert_eq!(LANGUAGES, ["en-US", "en"]);
+        assert_eq!(get(&headers, "sec-fetch-dest").as_deref(), Some("document"));
+        assert_eq!(get(&headers, "sec-fetch-mode").as_deref(), Some("navigate"));
+        assert_eq!(get(&headers, "sec-fetch-site").as_deref(), Some("none"));
+        assert_eq!(get(&headers, "sec-fetch-user").as_deref(), Some("?1"));
+        assert!(headers.iter().all(|(n, _)| !n.starts_with("sec-ch-ua")));
+
+        // Link navigation from another site, Chrome profile:
+        // cross-site, hints match the claimed UA version.
+        let headers = identity_headers_with(
+            "https://example.com/page",
+            Some("https://news.example.org/article"),
+            Destination::Document,
+            RequestMode::Navigate,
+            UaProfile::ChromeLinux,
+            &none,
+        );
+        assert_eq!(get(&headers, "sec-fetch-site").as_deref(), Some("cross-site"));
+        assert_eq!(get(&headers, "sec-fetch-user").as_deref(), Some("?1"));
+        let ua = get(&headers, "user-agent").unwrap();
+        let major = ua
+            .split("Chrome/")
+            .nth(1)
+            .and_then(|rest| rest.split('.').next())
+            .unwrap()
+            .to_string();
+        assert!(
+            get(&headers, "sec-ch-ua")
+                .is_some_and(|b| b.contains(&format!("\"Google Chrome\";v=\"{major}\""))),
+            "hint version must match claimed UA: {headers:?}"
+        );
+        assert_eq!(get(&headers, "sec-ch-ua-mobile").as_deref(), Some("?0"));
+        assert_eq!(
+            get(&headers, "sec-ch-ua-platform").as_deref(),
+            Some("\"Linux\"")
+        );
+
+        // Subresource destinations + modes + site relations.
+        for (destination, mode, target, initiator, dest, fetch_mode, site) in [
+            (
+                Destination::Stylesheet,
+                RequestMode::NoCors,
+                "https://example.com/app.css",
+                "https://example.com",
+                "style",
+                "no-cors",
+                "same-origin",
+            ),
+            (
+                Destination::Script,
+                RequestMode::NoCors,
+                "https://cdn.example.com/app.js",
+                "https://example.com",
+                "script",
+                "no-cors",
+                "same-site",
+            ),
+            (
+                Destination::Image,
+                RequestMode::NoCors,
+                "https://images.other.net/x.png",
+                "https://example.com",
+                "image",
+                "no-cors",
+                "cross-site",
+            ),
+            (
+                Destination::Font,
+                RequestMode::Cors,
+                "https://example.com/f.woff2",
+                "https://example.com",
+                "font",
+                "cors",
+                "same-origin",
+            ),
+            (
+                Destination::Fetch,
+                RequestMode::Cors,
+                "https://api.example.com/data",
+                "https://example.com",
+                "empty",
+                "cors",
+                "same-site",
+            ),
+            (
+                Destination::Audio,
+                RequestMode::NoCors,
+                "https://example.com/a.mp3",
+                "https://example.com",
+                "audio",
+                "no-cors",
+                "same-origin",
+            ),
+            (
+                Destination::Video,
+                RequestMode::NoCors,
+                "https://example.com/v.mp4",
+                "https://example.com",
+                "video",
+                "no-cors",
+                "same-origin",
+            ),
+            // Schemeful same-site: https page -> http target
+            // on the SAME host is cross-site, not same-origin.
+            (
+                Destination::Image,
+                RequestMode::NoCors,
+                "http://example.com/x.png",
+                "https://example.com",
+                "image",
+                "no-cors",
+                "cross-site",
+            ),
+            // Opaque initiator: never same-origin.
+            (
+                Destination::Fetch,
+                RequestMode::Cors,
+                "https://example.com/data",
+                "null",
+                "empty",
+                "cors",
+                "cross-site",
+            ),
+            // WebSocket handshake: dest empty, mode websocket,
+            // wss compares as https against the document.
+            (
+                Destination::WebSocket,
+                RequestMode::Cors,
+                "wss://example.com/socket",
+                "https://example.com",
+                "empty",
+                "websocket",
+                "same-origin",
+            ),
+        ] {
+            let headers = identity_headers_with(
+                target,
+                Some(initiator),
+                destination,
+                mode,
+                UaProfile::FirefoxLinux,
+                &none,
+            );
+            assert_eq!(
+                get(&headers, "sec-fetch-dest").as_deref(),
+                Some(dest),
+                "{destination:?} {target}"
+            );
+            assert_eq!(
+                get(&headers, "sec-fetch-mode").as_deref(),
+                Some(fetch_mode),
+                "{destination:?} {target}"
+            );
+            assert_eq!(
+                get(&headers, "sec-fetch-site").as_deref(),
+                Some(site),
+                "{destination:?} {target} from {initiator}"
+            );
+            assert_eq!(
+                get(&headers, "sec-fetch-user"),
+                None,
+                "Sec-Fetch-User is navigation-only"
+            );
+            assert!(
+                get(&headers, "user-agent")
+                    .is_some_and(|ua| ua.contains("Firefox/")),
+                "Firefox profile UA: {headers:?}"
+            );
+            assert!(
+                headers.iter().all(|(n, _)| !n.starts_with("sec-ch-ua")),
+                "Firefox sends no client hints: {headers:?}"
+            );
+            assert_eq!(
+                get(&headers, "accept-language").as_deref(),
+                Some(ACCEPT_LANGUAGE)
+            );
+        }
+
+        // Google exception: Pluto profile claims Chrome on
+        // google.com, so hints ride along there — and only
+        // there.
+        let headers = identity_headers_with(
+            "https://www.google.com/",
+            None,
+            Destination::Document,
+            RequestMode::Navigate,
+            UaProfile::Pluto,
+            &none,
+        );
+        assert!(
+            get(&headers, "user-agent")
+                .is_some_and(|ua| ua.contains("Chrome/")),
+            "Google exception UA: {headers:?}"
+        );
+        assert!(get(&headers, "sec-ch-ua").is_some());
+    }
+
+    /// Random pick: deterministic per seed, never Pluto, and
+    /// actually spreads across the catalog.
+    #[test]
+    fn ua_random_profile_deterministic_never_pluto() {
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..10_000u64 {
+            let pick = random_ua_profile(seed);
+            assert_ne!(pick, UaProfile::Pluto, "seed {seed}");
+            assert_eq!(pick, random_ua_profile(seed), "seed {seed} not deterministic");
+            seen.insert(pick);
+        }
+        assert!(seen.len() > 10, "only {} distinct picks", seen.len());
     }
 
     /// Local server: every request gets a canned response by path.

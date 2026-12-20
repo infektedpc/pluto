@@ -117,11 +117,66 @@ interface archive {
     post-json: func(url: string, bearer-token: string, json-body: string) -> result<string, string>;
 }
 
+/// Browser identity (User-Agent) profiles + switching.
+/// Linked only when the signed manifest asks for the
+/// `identity` permission. The host owns the profile catalog
+/// and the actual User-Agent sent on the wire; the extension
+/// only reads state and asks the host to switch. `section`
+/// groups profiles in the popup ("Default" / "Desktop" /
+/// "Mobile" in the first-party catalog). A host with no
+/// identity provider linked answers with an empty profile
+/// list, an empty state, and honest errors from every
+/// setter — never a fabricated switch.
+interface identity {
+    record ua-profile {
+        key: string,
+        label: string,
+        section: string,
+        active: bool,
+    }
+
+    record identity-state {
+        active-key: string,
+        override-for-domain: bool,
+        random-mode: bool,
+        current-domain: string,
+        current-ua: string,
+    }
+
+    /// Every profile the host offers, in catalog order.
+    list-profiles: func() -> list<ua-profile>;
+
+    /// The current identity state: active profile key, the
+    /// per-domain override and random-mode switches, the
+    /// current tab's domain, and the User-Agent string the
+    /// browser is actually sending right now.
+    get-state: func() -> identity-state;
+
+    /// Switch the active profile by catalog key. An unknown
+    /// key is an error, never a silent no-op. Ok carries a
+    /// human-readable confirmation for the popup.
+    set-active: func(key: string) -> result<string, string>;
+
+    /// When on, the active profile applies only to the
+    /// current domain instead of globally.
+    set-override-for-domain: func(enabled: bool) -> result<string, string>;
+
+    /// When on, the host picks a random profile per
+    /// navigation (host policy; the extension only flips
+    /// the switch).
+    set-random-mode: func(enabled: bool) -> result<string, string>;
+
+    /// Ask the host to open its identity preferences UI.
+    /// A host without one answers with an honest error.
+    open-preferences: func() -> result<string, string>;
+}
+
 /// The top-level world every extension targets.
 world browser-extension {
     import tabs;
     import ui;
     import archive;
+    import identity;
 
     /// Called once, right after the extension is instantiated.
     export on-load: func();
