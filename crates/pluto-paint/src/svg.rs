@@ -39,11 +39,22 @@
 //! `gradient href` inheritance, `spreadMethod` other than `pad`,
 //! `stroke-dasharray` (renders solid), `preserveAspectRatio`
 //! `slice` alignment is honoured but the overflowing content is
-//! clipped to the viewport (correct), nested `<svg>` `viewBox`
-//! (its `x`/`y`/`transform` apply; its `viewBox` is ignored),
-//! external `<use>` (same-document only — Rec 10), `<symbol>`
-//! `width`/`height` on `<use>` (the symbol paints at its
-//! intrinsic size).
+//! clipped to the viewport (correct), external `<use>`
+//! (same-document only — Rec 10).
+//!
+//! Standalone SVG images (`<img src=*.svg>`, CSS
+//! `background-image: url(*.svg)`, SVG data URIs — all decoded by
+//! [`decode_svg_image`]) have no document cascade, so the walk
+//! resolves paint itself when an element has no computed style:
+//! presentation attributes, the SVG's own `<style>` element
+//! (compound / descendant / child selectors), inline `style=""`,
+//! and inheritance from ancestors (`<g fill=...>`, `color` for
+//! `currentColor`, group `opacity`, …) — in that cascade order.
+//! Without this every shape painted with the initial fill
+//! (black), which turned the Wikipedia portal's sister-project
+//! logos and wordmark into black rectangles: their white /
+//! coloured paths all came out black. Inline `<svg>` in a
+//! document keeps using the real cascade's computed styles.
 
 use crate::path::{
     FillRule, PathError, SvgPath, VectorVertex, flatten_path, parse_fill_rule, parse_line_cap,
@@ -56,7 +67,9 @@ use pluto_css::{
     Affine, ClipPath, Gradient, GradientKind, GradientStop, RadialExtent, RadialShape, Value,
 };
 use pluto_html::{Dom, NodeId as DomId};
-use pluto_layout::{DisplayKind, DominantBaseline, FontStyle, NodeStyle, Paint, TextAnchor};
+use pluto_layout::{
+    DisplayKind, DominantBaseline, FontStyle, NodeStyle, Paint, TextAnchor, Visibility,
+};
 use slotmap::Key as _;
 use slotmap::SparseSecondaryMap;
 use std::collections::HashMap;
@@ -784,6 +797,17 @@ fn parse_gradient_def(
     dom: &Dom,
     id: DomId,
     styles: &SparseSecondaryMap<DomId, NodeStyle>,
+    sheet: &pluto_css::Stylesheet,
+) -> Option<GradientDef> {
+    parse_gradient_def_depth(dom, id, styles, sheet, 0)
+}
+
+fn parse_gradient_def_depth(
+    dom: &Dom,
+    id: DomId,
+    styles: &SparseSecondaryMap<DomId, NodeStyle>,
+    sheet: &pluto_css::Stylesheet,
+    depth: usize,
 ) -> Option<GradientDef> {
     let tag = dom.tag(id)?;
     let units = match dom.attr(id, "gradientUnits") {
@@ -826,24 +850,38 @@ fn parse_gradient_def(
             })
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
-        // `stop-color` is a presentation attribute (Phase 1 folds
-        // it into the computed style); the attribute wins when
-        // present, the style is the fallback.
-        let color = dom
-            .attr(child, "stop-color")
-            .and_then(parse_css_color)
-            .or_else(|| {
-                styles
-                    .get(child)
-                    .map(|ns| ns.computed.stop_color)
-                    .map(|c| [c[0], c[1], c[2], 255])
-            })
-            .unwrap_or([0, 0, 0, 255]);
-        let opacity = dom
-            .attr(child, "stop-opacity")
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
+        // `stop-color` / `stop-opacity`: with a computed style
+        // the document cascade already resolved them; standalone
+        // they come from the presentation attribute, the SVG's
+        // `<style>` rules, or inline `style="stop-color:…"` (the
+        // form Inkscape / Adobe exports use) via the mini-cascade.
+        let (color, opacity) = if let Some(ns) = styles.get(child) {
+            let c = ns.computed.stop_color;
+            (
+                [c[0], c[1], c[2], 255],
+                standalone_decl_value(dom, child, "stop-opacity").unwrap_or(1.0),
+            )
+        } else {
+            let mut color = [0, 0, 0, 255];
+            let mut opacity = 1.0f32;
+            for (property, value) in standalone_decls(dom, child, sheet) {
+                match property.as_str() {
+                    "stop-color" => {
+                        if let Some((Paint::Color(rgb), alpha)) = value_paint(&value) {
+                            color = [rgb[0], rgb[1], rgb[2], (alpha * 255.0) as u8];
+                        }
+                    }
+                    "stop-opacity" => {
+                        if let Some(n) = value_number(&value) {
+                            opacity = n;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (color, opacity)
+        };
+        let opacity = opacity.clamp(0.0, 1.0);
         stops.push(GradientStop {
             offset,
             // Record 114: stop colors are parsed `Value`s now;
@@ -859,6 +897,24 @@ fn parse_gradient_def(
         });
     }
     if stops.is_empty() {
+        // `<linearGradient href="#other">` with no stops of its
+        // own inherits the referenced gradient's stops (and its
+        // transform when it sets none) — the sprite-sheet form.
+        if depth < 8
+            && let Some(frag) = svg_href(dom, id)
+                .and_then(|h| h.strip_prefix('#').map(str::to_string))
+            && let Some(target) = find_element_by_id(dom, &frag)
+            && target != id
+            && let Some(mut def) =
+                parse_gradient_def_depth(dom, target, styles, sheet, depth + 1)
+        {
+            def.kind = kind;
+            def.units = units;
+            if dom.attr(id, "gradientTransform").is_some() {
+                def.transform = transform;
+            }
+            return Some(def);
+        }
         return None;
     }
     stops.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
@@ -940,6 +996,637 @@ fn resolve_paint(
     }
 }
 
+
+/// Inherited / resolved paint state for one SVG element: the
+/// values the shape and text walks paint with. For inline SVG
+/// these come from the computed style; for a standalone SVG
+/// image (no document cascade — see the module docs) they are
+/// resolved here from presentation attributes, the SVG's own
+/// `<style>` element, inline `style=""`, and inheritance.
+#[derive(Debug, Clone)]
+struct SvgInherited {
+    fill: Paint,
+    stroke: Paint,
+    /// Alpha carried by a `fill: rgba(...)` / `#rrggbbaa` value
+    /// itself (`Paint` has no alpha channel); multiplies
+    /// `fill_opacity` at paint time.
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    stroke_width: f32,
+    /// The element's `color` — what `currentColor` resolves to.
+    color: [u8; 3],
+    fill_opacity: f32,
+    stroke_opacity: f32,
+    /// Accumulated `opacity` product from the root down to (and
+    /// including) this element. Group opacity is really
+    /// offscreen compositing; the per-shape product differs only
+    /// where translucent siblings overlap (documented).
+    opacity: f32,
+    display_none: bool,
+    visibility_hidden: bool,
+    fill_rule_evenodd: bool,
+    cap: lyon::tessellation::LineCap,
+    join: lyon::tessellation::LineJoin,
+    miter_limit: f32,
+    font_size: f32,
+    font_family: String,
+    bold: bool,
+    italic: bool,
+    letter_spacing: f32,
+    anchor: TextAnchor,
+    baseline: DominantBaseline,
+    /// True inside a `<use>` clone: inheritance there flows
+    /// from the `<use>` element, not the target's document
+    /// ancestors, so a computed style that merely carries the
+    /// inherited/initial value must not override the use's
+    /// paint (the sprite-icon `fill` on `<use>` pattern).
+    from_use: bool,
+}
+
+impl Default for SvgInherited {
+    fn default() -> Self {
+        Self {
+            // SVG initial values: fill black, stroke none.
+            fill: Paint::Color([0, 0, 0]),
+            stroke: Paint::None,
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            stroke_width: 1.0,
+            color: [0, 0, 0],
+            fill_opacity: 1.0,
+            stroke_opacity: 1.0,
+            opacity: 1.0,
+            display_none: false,
+            visibility_hidden: false,
+            fill_rule_evenodd: false,
+            cap: lyon::tessellation::LineCap::Butt,
+            join: lyon::tessellation::LineJoin::Miter,
+            miter_limit: 4.0,
+            font_size: 16.0,
+            font_family: "sans-serif".to_string(),
+            bold: false,
+            italic: false,
+            letter_spacing: 0.0,
+            anchor: TextAnchor::Start,
+            baseline: DominantBaseline::Auto,
+            from_use: false,
+        }
+    }
+}
+
+/// A bare number / percentage / px length from a CSS value
+/// (`opacity: .5`, `fill-opacity: 50%`, `stroke-width: 2px`).
+/// Percentages come back as fractions.
+fn value_number(value: &Value) -> Option<f32> {
+    match value {
+        Value::Length(v) => Some(*v),
+        Value::Percentage(v) => Some(v / 100.0),
+        Value::Raw(raw) | Value::Keyword(raw) => {
+            let raw = raw.trim();
+            raw.parse::<f32>()
+                .ok()
+                .or_else(|| raw.strip_suffix('%')?.trim().parse::<f32>().ok().map(|v| v / 100.0))
+                .or_else(|| raw.strip_suffix("px")?.trim().parse::<f32>().ok())
+        }
+        _ => None,
+    }
+}
+
+/// A `fill` / `stroke` CSS value as a [`Paint`] plus the alpha
+/// the value itself carries. `url(#id) <fallback>` keeps the
+/// paint-server reference (the fallback only paints when the
+/// reference is invalid, which `resolve_paint` already turns
+/// into no paint — a documented gap).
+fn value_paint(value: &Value) -> Option<(Paint, f32)> {
+    match value {
+        Value::Color(r, g, b) => Some((Paint::Color([*r, *g, *b]), 1.0)),
+        Value::ColorA(r, g, b, a) => Some((Paint::Color([*r, *g, *b]), a.clamp(0.0, 1.0))),
+        Value::Url(url) => Some((Paint::Url(url.clone()), 1.0)),
+        Value::Keyword(k) if k.eq_ignore_ascii_case("none") => Some((Paint::None, 1.0)),
+        Value::Keyword(k) if k.eq_ignore_ascii_case("currentcolor") => {
+            Some((Paint::CurrentColor, 1.0))
+        }
+        Value::Keyword(k) if k.eq_ignore_ascii_case("transparent") => {
+            Some((Paint::Color([0, 0, 0]), 0.0))
+        }
+        Value::Raw(raw) => {
+            let raw = raw.trim();
+            if let Some(rest) = raw.strip_prefix("url(")
+                && let Some(end) = rest.find(')')
+            {
+                let url = rest[..end].trim().trim_matches(['"', '\'']);
+                return Some((Paint::Url(url.to_string()), 1.0));
+            }
+            parse_css_color(raw).map(|c| {
+                (
+                    Paint::Color([c[0], c[1], c[2]]),
+                    c[3] as f32 / 255.0,
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Apply one declaration to the resolved state. `parent` is the
+/// inherited state (for `inherit` / relative font sizes);
+/// `own_opacity` collects this element's own `opacity` (the
+/// accumulated product is finished by the caller, so a later
+/// cascade winner replaces rather than multiplies).
+fn apply_svg_decl(
+    state: &mut SvgInherited,
+    parent: &SvgInherited,
+    own_opacity: &mut f32,
+    property: &str,
+    value: &Value,
+) {
+    let keyword = match value {
+        Value::Keyword(k) => Some(k.to_ascii_lowercase()),
+        Value::Raw(r) => Some(r.trim().to_ascii_lowercase()),
+        _ => None,
+    };
+    match property {
+        "fill" => {
+            if keyword.as_deref() == Some("inherit") {
+                state.fill = parent.fill.clone();
+                state.fill_alpha = parent.fill_alpha;
+            } else if let Some((paint, alpha)) = value_paint(value) {
+                state.fill = paint;
+                state.fill_alpha = alpha;
+            }
+        }
+        "stroke" => {
+            if keyword.as_deref() == Some("inherit") {
+                state.stroke = parent.stroke.clone();
+                state.stroke_alpha = parent.stroke_alpha;
+            } else if let Some((paint, alpha)) = value_paint(value) {
+                state.stroke = paint;
+                state.stroke_alpha = alpha;
+            }
+        }
+        "color" => {
+            if keyword.as_deref() == Some("inherit") {
+                state.color = parent.color;
+            } else if let Some((Paint::Color(rgb), _)) = value_paint(value) {
+                state.color = rgb;
+            }
+        }
+        "stroke-width" => {
+            if let Some(n) = value_number(value) {
+                state.stroke_width = n.max(0.0);
+            }
+        }
+        "opacity" => {
+            if let Some(n) = value_number(value) {
+                *own_opacity = n.clamp(0.0, 1.0);
+            }
+        }
+        "fill-opacity" => {
+            if let Some(n) = value_number(value) {
+                state.fill_opacity = n.clamp(0.0, 1.0);
+            }
+        }
+        "stroke-opacity" => {
+            if let Some(n) = value_number(value) {
+                state.stroke_opacity = n.clamp(0.0, 1.0);
+            }
+        }
+        "display" => {
+            state.display_none = keyword.as_deref() == Some("none");
+        }
+        "visibility" => match keyword.as_deref() {
+            Some("hidden" | "collapse") => state.visibility_hidden = true,
+            Some("visible") => state.visibility_hidden = false,
+            _ => {}
+        },
+        "fill-rule" => match keyword.as_deref() {
+            Some("evenodd") => state.fill_rule_evenodd = true,
+            Some("nonzero") => state.fill_rule_evenodd = false,
+            _ => {}
+        },
+        "stroke-linecap" => {
+            state.cap = parse_line_cap(keyword.as_deref());
+        }
+        "stroke-linejoin" => {
+            state.join = parse_line_join(keyword.as_deref());
+        }
+        "stroke-miterlimit" => {
+            if let Some(n) = value_number(value) {
+                state.miter_limit = n.max(1.0);
+            }
+        }
+        "font-size" => {
+            let size = match value {
+                Value::Length(v) => Some(*v),
+                Value::Em(v) => Some(v * parent.font_size),
+                Value::Rem(v) => Some(v * 16.0),
+                Value::Percentage(v) => Some(v / 100.0 * parent.font_size),
+                _ => value_number(value),
+            };
+            if let Some(size) = size.filter(|s| *s > 0.0) {
+                state.font_size = size;
+            }
+        }
+        "font-family" => {
+            let family = match value {
+                Value::Raw(r) => r.trim().trim_matches(['"', '\'']).to_string(),
+                Value::Keyword(k) => k.clone(),
+                _ => String::new(),
+            };
+            if !family.is_empty() {
+                // First family of the stack, like the layout pass.
+                state.font_family = family
+                    .split(',')
+                    .next()
+                    .unwrap_or("sans-serif")
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .to_string();
+            }
+        }
+        "font-weight" => match keyword.as_deref() {
+            Some("bold" | "bolder") => state.bold = true,
+            Some("normal" | "lighter") => state.bold = false,
+            Some(k) => {
+                if let Ok(n) = k.parse::<u32>() {
+                    state.bold = n >= 600;
+                }
+            }
+            None => {}
+        },
+        "font-style" => match keyword.as_deref() {
+            Some("italic" | "oblique") => state.italic = true,
+            Some("normal") => state.italic = false,
+            _ => {}
+        },
+        "letter-spacing" => {
+            if let Some(n) = value_number(value) {
+                state.letter_spacing = n;
+            }
+        }
+        "text-anchor" => match keyword.as_deref() {
+            Some("middle") => state.anchor = TextAnchor::Middle,
+            Some("end") => state.anchor = TextAnchor::End,
+            Some("start") => state.anchor = TextAnchor::Start,
+            _ => {}
+        },
+        "dominant-baseline" => match keyword.as_deref() {
+            Some("middle") => state.baseline = DominantBaseline::Middle,
+            Some("central") => state.baseline = DominantBaseline::Central,
+            Some("hanging") => state.baseline = DominantBaseline::Hanging,
+            Some(_) => state.baseline = DominantBaseline::Auto,
+            None => {}
+        },
+        _ => {}
+    }
+}
+
+/// Does one compound selector match this element? Type / class /
+/// id / universal / attribute selectors; pseudo-classes other
+/// than `:root` do not match (a standalone image has no
+/// interaction state).
+fn compound_matches(dom: &Dom, id: DomId, compound: &pluto_css::CompoundSelector) -> bool {
+    compound.parts.iter().all(|part| match part {
+        pluto_css::SimpleSelector::Universal => true,
+        pluto_css::SimpleSelector::Type(t) => {
+            dom.tag(id).is_some_and(|tag| tag.eq_ignore_ascii_case(t))
+        }
+        pluto_css::SimpleSelector::Class(c) => dom
+            .attr(id, "class")
+            .is_some_and(|v| v.split_whitespace().any(|w| w == c)),
+        pluto_css::SimpleSelector::Id(want) => dom.attr(id, "id") == Some(want.as_str()),
+        pluto_css::SimpleSelector::Attribute {
+            name,
+            op,
+            value,
+            case_sensitive,
+        } => {
+            let Some(actual) = dom.attr(id, name) else {
+                return false;
+            };
+            let Some(want) = value else { return true };
+            let (actual, want) = if *case_sensitive == Some(false) {
+                (actual.to_ascii_lowercase(), want.to_ascii_lowercase())
+            } else {
+                (actual.to_string(), want.clone())
+            };
+            match op {
+                pluto_css::AttrOp::Exists => true,
+                pluto_css::AttrOp::Equals => actual == want,
+                pluto_css::AttrOp::Includes => {
+                    actual.split_whitespace().any(|w| w == want)
+                }
+                pluto_css::AttrOp::Dash => {
+                    actual == want || actual.starts_with(&format!("{want}-"))
+                }
+                pluto_css::AttrOp::Prefix => !want.is_empty() && actual.starts_with(&want),
+                pluto_css::AttrOp::Suffix => !want.is_empty() && actual.ends_with(&want),
+                pluto_css::AttrOp::Substring => {
+                    !want.is_empty() && actual.contains(&want)
+                }
+            }
+        }
+        pluto_css::SimpleSelector::PseudoClass(pluto_css::PseudoClass::Root) => {
+            dom.tag(id) == Some("svg")
+        }
+        _ => false,
+    })
+}
+
+/// Does a complex selector match this element? Right-to-left
+/// over descendant / child / sibling combinators.
+fn svg_selector_matches(dom: &Dom, id: DomId, sel: &pluto_css::Selector) -> bool {
+    if sel.pseudo_element.is_some() || sel.compounds.is_empty() {
+        return false;
+    }
+    fn matches_from(dom: &Dom, id: DomId, sel: &pluto_css::Selector, idx: usize) -> bool {
+        if !compound_matches(dom, id, &sel.compounds[idx]) {
+            return false;
+        }
+        if idx == 0 {
+            return true;
+        }
+        match sel.combinators[idx - 1] {
+            pluto_css::Combinator::Child => dom
+                .composed_parent(id)
+                .is_some_and(|p| matches_from(dom, p, sel, idx - 1)),
+            pluto_css::Combinator::Descendant => {
+                let mut cur = dom.composed_parent(id);
+                while let Some(p) = cur {
+                    if matches_from(dom, p, sel, idx - 1) {
+                        return true;
+                    }
+                    cur = dom.composed_parent(p);
+                }
+                false
+            }
+            pluto_css::Combinator::NextSibling
+            | pluto_css::Combinator::SubsequentSibling => {
+                let Some(parent) = dom.composed_parent(id) else {
+                    return false;
+                };
+                let siblings = dom.children(parent);
+                let Some(pos) = siblings.iter().position(|&s| s == id) else {
+                    return false;
+                };
+                let next_only =
+                    sel.combinators[idx - 1] == pluto_css::Combinator::NextSibling;
+                siblings[..pos]
+                    .iter()
+                    .rev()
+                    .take(if next_only { 1 } else { pos })
+                    .any(|&s| dom.tag(s).is_some() && matches_from(dom, s, sel, idx - 1))
+            }
+        }
+    }
+    matches_from(dom, id, sel, sel.compounds.len() - 1)
+}
+
+/// Every declaration that applies to this element in a
+/// standalone SVG, in ascending cascade order: presentation
+/// attributes (specificity 0, below author rules), then the
+/// SVG's own `<style>` rules (specificity, then source order),
+/// then inline `style=""`. `!important` lifts a declaration
+/// above non-important ones of every tier; inline important
+/// beats rule important. `@media` / `@supports` rules are
+/// skipped — a standalone image decodes with no viewport or
+/// colour-scheme context (light defaults).
+fn standalone_decls(
+    dom: &Dom,
+    id: DomId,
+    sheet: &pluto_css::Stylesheet,
+) -> Vec<(String, Value)> {
+    // (important, tier, specificity, source order, property, value)
+    let mut decls: Vec<(bool, u8, (u32, u32, u32), u32, String, Value)> = Vec::new();
+    for property in [
+        "fill",
+        "stroke",
+        "stroke-width",
+        "color",
+        "opacity",
+        "fill-opacity",
+        "stroke-opacity",
+        "display",
+        "visibility",
+        "fill-rule",
+        "stroke-linecap",
+        "stroke-linejoin",
+        "stroke-miterlimit",
+        "font-size",
+        "font-family",
+        "font-weight",
+        "font-style",
+        "letter-spacing",
+        "text-anchor",
+        "dominant-baseline",
+        "stop-color",
+        "stop-opacity",
+    ] {
+        if let Some(attr) = dom.attr(id, property)
+            && !attr.trim().is_empty()
+        {
+            decls.push((
+                false,
+                0,
+                (0, 0, 0),
+                0,
+                property.to_string(),
+                pluto_css::parse_value(attr.trim()),
+            ));
+        }
+    }
+    for rule in &sheet.rules {
+        if rule.media.is_some() || rule.supports.is_some() {
+            continue;
+        }
+        let specificity = rule
+            .selectors
+            .iter()
+            .filter(|sel| svg_selector_matches(dom, id, sel))
+            .map(|sel| sel.specificity())
+            .max();
+        let Some(specificity) = specificity else {
+            continue;
+        };
+        for decl in &rule.declarations {
+            decls.push((
+                decl.important,
+                1,
+                specificity,
+                rule.source_order,
+                decl.property.clone(),
+                decl.value.clone(),
+            ));
+        }
+    }
+    if let Some(attr) = dom.attr(id, "style")
+        && !attr.trim().is_empty()
+    {
+        let inline = pluto_css::Stylesheet::parse(&format!("* {{ {attr} }}"));
+        for rule in &inline.rules {
+            for decl in &rule.declarations {
+                decls.push((
+                    decl.important,
+                    2,
+                    (0, 0, 0),
+                    u32::MAX,
+                    decl.property.clone(),
+                    decl.value.clone(),
+                ));
+            }
+        }
+    }
+    decls.sort_by_key(|(important, tier, specificity, order, _, _)| {
+        (*important, *tier, *specificity, *order)
+    });
+    decls
+        .into_iter()
+        .map(|(_, _, _, _, property, value)| (property, value))
+        .collect()
+}
+
+/// The text of every `<style>` element in the subtree, in
+/// document order — a standalone SVG's own stylesheet (the
+/// `.st0 { fill: #fff }` classes Adobe / Inkscape exports and
+/// Wikimedia logos carry). CDATA wrappers are stripped.
+fn collect_style_text(dom: &Dom, id: DomId, out: &mut String) {
+    if dom.tag(id) == Some("style") {
+        for &child in dom.children(id) {
+            if let Some(text) = dom.text(child) {
+                let text = text.trim();
+                let text = text
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|t| t.strip_suffix("]]>"))
+                    .unwrap_or(text);
+                out.push_str(text);
+                out.push('\n');
+            }
+        }
+        return;
+    }
+    for &child in dom.children(id) {
+        collect_style_text(dom, child, out);
+    }
+}
+
+/// Resolve one element's paint state from its parent's: the
+/// computed style when the document cascade ran (inline SVG),
+/// the standalone mini-cascade when it did not (SVG image).
+fn resolve_svg_inherited(
+    dom: &Dom,
+    id: DomId,
+    styles: &SparseSecondaryMap<DomId, NodeStyle>,
+    sheet: &pluto_css::Stylesheet,
+    parent: &SvgInherited,
+) -> SvgInherited {
+    let mut state = parent.clone();
+    state.display_none = false;
+    let mut own_opacity = 1.0f32;
+    if let Some(ns) = styles.get(id) {
+        let s = &ns.computed;
+        // Inside a `<use>` clone, an element with no paint
+        // declaration of its own (presentation attribute or
+        // inline style) inherits from the `<use>`, so the
+        // computed value — resolved against the target's
+        // document ancestors — does not override the inherited
+        // state. (A document stylesheet rule targeting the
+        // cloned element itself is the accepted casualty; the
+        // walk cannot see that sheet.)
+        let own_decl = |property: &str| {
+            dom.attr(id, property).is_some()
+                || dom.attr(id, "style").is_some_and(|style| {
+                    style
+                        .split(';')
+                        .any(|d| d.split(':').next().is_some_and(|p| p.trim() == property))
+                })
+        };
+        if !(parent.from_use && !own_decl("fill")) {
+            state.fill = s.fill.clone();
+        }
+        if !(parent.from_use && !own_decl("stroke")) {
+            state.stroke = s.stroke.clone();
+        }
+        state.fill_alpha = 1.0;
+        state.stroke_alpha = 1.0;
+        state.stroke_width = s.stroke_width;
+        if !(parent.from_use && !own_decl("color")) {
+            state.color = s.color;
+        }
+        state.display_none = s.display == DisplayKind::None;
+        if !(parent.from_use && !own_decl("visibility")) {
+            state.visibility_hidden = s.visibility != Visibility::Visible;
+        }
+        state.font_size = s.font_size;
+        state.font_family = s.font_family.clone();
+        state.bold = s.bold;
+        state.italic = s.font_style != FontStyle::Normal;
+        state.letter_spacing = s.letter_spacing;
+        state.anchor = s.text_anchor;
+        state.baseline = s.dominant_baseline;
+        // `fill-opacity` / `stroke-opacity` have no computed
+        // field: the presentation attribute (or inline style)
+        // on this element, else the inherited value.
+        for (property, slot) in [
+            ("fill-opacity", &mut state.fill_opacity),
+            ("stroke-opacity", &mut state.stroke_opacity),
+        ] {
+            if let Some(v) = standalone_decl_value(dom, id, property) {
+                *slot = v.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(v) = dom.attr(id, "fill-rule") {
+            state.fill_rule_evenodd = v.trim() == "evenodd";
+        }
+        if dom.attr(id, "stroke-linecap").is_some() {
+            state.cap = parse_line_cap(dom.attr(id, "stroke-linecap"));
+        }
+        if dom.attr(id, "stroke-linejoin").is_some() {
+            state.join = parse_line_join(dom.attr(id, "stroke-linejoin"));
+        }
+        if let Some(v) = dom
+            .attr(id, "stroke-miterlimit")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        {
+            state.miter_limit = v.max(1.0);
+        }
+        // CSS `opacity` (computed) beats the presentation
+        // attribute; the attribute applies when no CSS set it
+        // (computed 1.0 — an explicit CSS `opacity: 1` over an
+        // attribute is the accepted edge).
+        own_opacity = if s.opacity != 1.0 {
+            s.opacity
+        } else {
+            attr_f32(dom, id, "opacity", 1.0, 1.0)
+        };
+    } else {
+        for (property, value) in standalone_decls(dom, id, sheet) {
+            apply_svg_decl(&mut state, parent, &mut own_opacity, &property, &value);
+        }
+    }
+    state.opacity = parent.opacity * own_opacity.clamp(0.0, 1.0);
+    state
+}
+
+/// One numeric property from an element's presentation
+/// attribute or inline style (inline wins), for the computed-
+/// style path's properties the cascade does not model.
+fn standalone_decl_value(dom: &Dom, id: DomId, property: &str) -> Option<f32> {
+    if let Some(attr) = dom.attr(id, "style") {
+        let inline = pluto_css::Stylesheet::parse(&format!("* {{ {attr} }}"));
+        for rule in &inline.rules {
+            for decl in &rule.declarations {
+                if decl.property == property
+                    && let Some(n) = value_number(&decl.value)
+                {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    dom.attr(id, property)
+        .and_then(|v| value_number(&pluto_css::parse_value(v.trim())))
+}
+
 /// Collect one `<svg>` subtree's paintable content. `viewport`
 /// is the svg box's used size (the basis for `userSpaceOnUse`
 /// percentages and for `%` geometry). Shapes and text runs are
@@ -955,13 +1642,20 @@ pub fn collect_svg_content(
     // the subtree, including `<defs>`; a clipPath elsewhere in
     // the document resolves through the id fallback in
     // `resolve_clip`).
+    // The SVG's own `<style>` element: the standalone-image
+    // cascade's author sheet (unused where computed styles
+    // exist — the document cascade already applied it).
+    let mut style_text = String::new();
+    collect_style_text(dom, svg_id, &mut style_text);
+    let sheet = pluto_css::Stylesheet::parse(&style_text);
     let mut gradients: HashMap<String, GradientDef> = HashMap::new();
-    collect_gradients(dom, svg_id, styles, &mut gradients);
+    collect_gradients(dom, svg_id, styles, &sheet, &mut gradients);
     let mut clip_defs: HashMap<String, DomId> = HashMap::new();
     collect_clip_defs(dom, svg_id, &mut clip_defs);
     let mut ctx = WalkCtx {
         dom,
         styles,
+        sheet: &sheet,
         viewport,
         gradients: &gradients,
         clip_defs: &clip_defs,
@@ -978,8 +1672,14 @@ pub fn collect_svg_content(
     // a nested <svg> is, and `walk_shapes` translates it). The
     // root's own `clip-path` still applies to its children.
     let root_clips = ctx.element_clips(svg_id, Affine::identity(), Some([0.0, 0.0, viewport.0, viewport.1]));
-    for &child in dom.children(svg_id) {
-        ctx.walk(child, Affine::identity(), &root_clips);
+    // Paint set on the root `<svg>` itself (`fill`, `color`,
+    // `style=""`, a `<style>` rule) inherits into its children.
+    let root_state =
+        resolve_svg_inherited(dom, svg_id, styles, &sheet, &SvgInherited::default());
+    if !root_state.display_none {
+        for &child in dom.children(svg_id) {
+            ctx.walk(child, Affine::identity(), &root_clips, &root_state);
+        }
     }
     SvgContent {
         shapes: ctx.shapes,
@@ -1013,15 +1713,16 @@ fn collect_gradients(
     dom: &Dom,
     id: DomId,
     styles: &SparseSecondaryMap<DomId, NodeStyle>,
+    sheet: &pluto_css::Stylesheet,
     out: &mut HashMap<String, GradientDef>,
 ) {
     if matches!(dom.tag(id), Some("linearGradient" | "radialGradient"))
         && let Some(name) = dom.attr(id, "id")
-            && let Some(def) = parse_gradient_def(dom, id, styles) {
+            && let Some(def) = parse_gradient_def(dom, id, styles, sheet) {
                 out.entry(name.to_string()).or_insert(def);
             }
     for &child in dom.children(id) {
-        collect_gradients(dom, child, styles, out);
+        collect_gradients(dom, child, styles, sheet, out);
     }
 }
 
@@ -1119,6 +1820,8 @@ fn number_list(value: Option<&str>, basis: f32) -> Vec<f32> {
 struct WalkCtx<'a> {
     dom: &'a Dom,
     styles: &'a SparseSecondaryMap<DomId, NodeStyle>,
+    /// The SVG's own `<style>` sheet (standalone cascade).
+    sheet: &'a pluto_css::Stylesheet,
     viewport: (f32, f32),
     gradients: &'a HashMap<String, GradientDef>,
     clip_defs: &'a HashMap<String, DomId>,
@@ -1312,13 +2015,22 @@ impl WalkCtx<'_> {
         }
     }
 
-    fn walk(&mut self, id: DomId, transform: Affine, clips: &[SvgClip]) {
+    fn walk(
+        &mut self,
+        id: DomId,
+        transform: Affine,
+        clips: &[SvgClip],
+        inherited: &SvgInherited,
+    ) {
         let Some(tag) = self.dom.tag(id) else {
             return;
         };
-        if let Some(ns) = self.styles.get(id)
-            && ns.computed.display == DisplayKind::None
-        {
+        // This element's resolved paint state: computed style
+        // for inline SVG, the standalone mini-cascade (presentation
+        // attributes + `<style>` + inline style + inheritance)
+        // for an SVG image. `display: none` prunes the subtree.
+        let state = resolve_svg_inherited(self.dom, id, self.styles, self.sheet, inherited);
+        if state.display_none {
             return;
         }
         // `<use href="#id">` clones the referenced element
@@ -1339,14 +2051,23 @@ impl WalkCtx<'_> {
             t = Affine::translate(x, y).then(t);
             let mut own = clips.to_vec();
             own.extend(self.element_clips(id, t, None));
+            // `width`/`height` on `<use>` size a `<symbol>` /
+            // `<svg>` target's viewport (default 100%).
+            let use_w = attr_f32(self.dom, id, "width", self.viewport.0, self.viewport.0);
+            let use_h = attr_f32(self.dom, id, "height", self.viewport.1, self.viewport.1);
             self.use_stack.push(target);
-            self.walk_use_target(target, t, &own);
+            // Paint set on the `<use>` inherits into the clone
+            // where the target does not set its own.
+            self.walk_use_target(target, t, &own, &state, (use_w, use_h));
             self.use_stack.pop();
             return;
         }
         // `<svg><image>`: rect + href; the display list resolves
         // the href (see `collect_svg_content`'s caller).
         if tag == "image" {
+            if state.visibility_hidden {
+                return;
+            }
             let Some(href) = svg_href(self.dom, id) else { return };
             if href.trim().is_empty() {
                 return;
@@ -1378,20 +2099,46 @@ impl WalkCtx<'_> {
         // Grouping elements: compose transform + clip, recurse.
         if matches!(tag, "g" | "a" | "switch" | "svg") {
             let mut t = transform;
+            let mut own = clips.to_vec();
             if tag == "svg" {
+                // Nested `<svg>`: x/y place it, width/height size
+                // its viewport, viewBox maps its user units into
+                // that viewport, and overflow clips to it.
                 let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
                 let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
-                if x != 0.0 || y != 0.0 {
-                    t = Affine::translate(x, y).then(t);
+                let w = attr_f32(self.dom, id, "width", self.viewport.0, self.viewport.0);
+                let h = attr_f32(self.dom, id, "height", self.viewport.1, self.viewport.1);
+                if let Some(tr) = self.dom.attr(id, "transform") {
+                    t = parse_svg_transform(tr).then(t);
                 }
-            }
-            if let Some(tr) = self.dom.attr(id, "transform") {
+                t = Affine::translate(x, y).then(t);
+                if self.dom.attr(id, "width").is_some()
+                    || self.dom.attr(id, "height").is_some()
+                {
+                    own.push(SvgClip {
+                        paths: vec![(
+                            transform_path(&path_from_rect(0.0, 0.0, w, h, 0.0, 0.0), t),
+                            FillRule::NonZero,
+                        )],
+                    });
+                }
+                if let Some(view_box) =
+                    self.dom.attr(id, "viewBox").and_then(parse_view_box)
+                {
+                    let view = view_box_transform(
+                        w,
+                        h,
+                        Some(view_box),
+                        self.dom.attr(id, "preserveAspectRatio"),
+                    );
+                    t = view.then(t);
+                }
+            } else if let Some(tr) = self.dom.attr(id, "transform") {
                 t = parse_svg_transform(tr).then(t);
             }
-            let mut own = clips.to_vec();
             own.extend(self.element_clips(id, t, None));
             for &child in self.dom.children(id) {
-                self.walk(child, t, &own);
+                self.walk(child, t, &own, &state);
             }
             return;
         }
@@ -1405,7 +2152,7 @@ impl WalkCtx<'_> {
             // Bbox unknown until shaped; OBB clip on text uses
             // the shaped bounds via a second pass below.
             let start = self.texts.len();
-            self.collect_text(id, t, &own);
+            self.collect_text(id, t, &own, &state);
             let text_clips = {
                 let bbox = text_runs_bbox(&self.texts[start..]);
                 self.element_clips(id, t, bbox)
@@ -1430,16 +2177,14 @@ impl WalkCtx<'_> {
         if t != Affine::identity() {
             path = transform_path(&path, t);
         }
-        let style = self.styles.get(id).map(|ns| ns.computed.clone());
-        let (fill_paint, stroke_paint, stroke_width, style_color) = match &style {
-            Some(s) => (s.fill.clone(), s.stroke.clone(), s.stroke_width, s.color),
-            None => (Paint::Color([0, 0, 0]), Paint::None, 1.0, [0, 0, 0]),
-        };
-        let opacity = attr_f32(self.dom, id, "opacity", 1.0, 1.0);
-        let fill_opacity = opacity * attr_f32(self.dom, id, "fill-opacity", 1.0, 1.0);
-        let stroke_opacity = opacity * attr_f32(self.dom, id, "stroke-opacity", 1.0, 1.0);
-        let fill = resolve_paint(&fill_paint, style_color, fill_opacity, self.gradients);
-        let stroke = resolve_paint(&stroke_paint, style_color, stroke_opacity, self.gradients);
+        if state.visibility_hidden {
+            return;
+        }
+        let fill_opacity = state.opacity * state.fill_opacity * state.fill_alpha;
+        let stroke_opacity = state.opacity * state.stroke_opacity * state.stroke_alpha;
+        let fill = resolve_paint(&state.fill, state.color, fill_opacity, self.gradients);
+        let stroke =
+            resolve_paint(&state.stroke, state.color, stroke_opacity, self.gradients);
         if matches!(fill, SvgPaint::None) && matches!(stroke, SvgPaint::None) {
             return;
         }
@@ -1452,15 +2197,15 @@ impl WalkCtx<'_> {
             stroke,
             fill_opacity,
             stroke_opacity,
-            stroke_width,
-            fill_rule: parse_fill_rule(self.dom.attr(id, "fill-rule")),
-            cap: parse_line_cap(self.dom.attr(id, "stroke-linecap")),
-            join: parse_line_join(self.dom.attr(id, "stroke-linejoin")),
-            miter_limit: self
-                .dom
-                .attr(id, "stroke-miterlimit")
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .unwrap_or(4.0),
+            stroke_width: state.stroke_width,
+            fill_rule: if state.fill_rule_evenodd {
+                FillRule::EvenOdd
+            } else {
+                FillRule::NonZero
+            },
+            cap: state.cap,
+            join: state.join,
+            miter_limit: state.miter_limit,
             clips: own,
             order,
         });
@@ -1468,28 +2213,73 @@ impl WalkCtx<'_> {
 
     /// Walk a `<use>` target as content: containers expand like
     /// groups; a shape/text/image goes through the main walk.
-    fn walk_use_target(&mut self, id: DomId, transform: Affine, clips: &[SvgClip]) {
+    fn walk_use_target(
+        &mut self,
+        id: DomId,
+        transform: Affine,
+        clips: &[SvgClip],
+        inherited: &SvgInherited,
+        use_size: (f32, f32),
+    ) {
         let Some(tag) = self.dom.tag(id) else { return };
         if matches!(tag, "symbol" | "defs" | "g" | "a" | "switch" | "svg") {
+            // The target's own paint state resolves over the
+            // `<use>` element's (inheritance into the clone).
+            let mut use_state = inherited.clone();
+            use_state.from_use = true;
+            let state =
+                resolve_svg_inherited(self.dom, id, self.styles, self.sheet, &use_state);
+            if state.display_none {
+                return;
+            }
             let mut t = transform;
-            if tag == "svg" {
-                let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
-                let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
-                if x != 0.0 || y != 0.0 {
+            let mut own = clips.to_vec();
+            if matches!(tag, "symbol" | "svg") {
+                // A symbol / svg target establishes a viewport of
+                // the `<use>` width/height; its viewBox maps into
+                // it (the sprite-icon form: viewBox 0 0 24 24
+                // used at 16x16). Without a viewBox the content
+                // paints at its intrinsic user units.
+                if tag == "svg" {
+                    let x = attr_f32(self.dom, id, "x", 0.0, self.viewport.0);
+                    let y = attr_f32(self.dom, id, "y", 0.0, self.viewport.1);
                     t = Affine::translate(x, y).then(t);
+                }
+                if let Some(view_box) =
+                    self.dom.attr(id, "viewBox").and_then(parse_view_box)
+                {
+                    own.push(SvgClip {
+                        paths: vec![(
+                            transform_path(
+                                &path_from_rect(0.0, 0.0, use_size.0, use_size.1, 0.0, 0.0),
+                                t,
+                            ),
+                            FillRule::NonZero,
+                        )],
+                    });
+                    let view = view_box_transform(
+                        use_size.0,
+                        use_size.1,
+                        Some(view_box),
+                        self.dom.attr(id, "preserveAspectRatio"),
+                    );
+                    t = view.then(t);
                 }
             }
             if let Some(tr) = self.dom.attr(id, "transform") {
                 t = parse_svg_transform(tr).then(t);
             }
-            let mut own = clips.to_vec();
             own.extend(self.element_clips(id, t, None));
+            let mut state = state;
+            state.from_use = true;
             for &child in self.dom.children(id) {
-                self.walk(child, t, &own);
+                self.walk(child, t, &own, &state);
             }
             return;
         }
-        self.walk(id, transform, clips);
+        let mut inherited = inherited.clone();
+        inherited.from_use = true;
+        self.walk(id, transform, clips, &inherited);
     }
 
     /// Collect one `<text>` element's runs (record 182).
@@ -1497,7 +2287,13 @@ impl WalkCtx<'_> {
     /// `<tspan>` (nested tspans flatten in document order).
     /// Cursor state (current x/y) threads through segments; an
     /// absolute `x` starts a new anchor chunk.
-    fn collect_text(&mut self, text_id: DomId, transform: Affine, clips: &[SvgClip]) {
+    fn collect_text(
+        &mut self,
+        text_id: DomId,
+        transform: Affine,
+        clips: &[SvgClip],
+        inherited: &SvgInherited,
+    ) {
         // (element, text, is_first_segment_of_element)
         let mut segments: Vec<(DomId, String)> = Vec::new();
         fn gather(dom: &Dom, id: DomId, out: &mut Vec<(DomId, String)>) {
@@ -1569,35 +2365,29 @@ impl WalkCtx<'_> {
             }
             let run_x = cursor_x.unwrap_or(0.0) + dxs.first().copied().unwrap_or(0.0);
             let run_y = cursor_y + dys.first().copied().unwrap_or(0.0);
-            // Font + fill from the segment element's computed
-            // style (inherited through the cascade), with
-            // attribute fallbacks for style-less standalone SVG.
-            let style = self.styles.get(*el).map(|ns| ns.computed.clone());
-            let (font_size, family, bold, italic, letter_spacing, anchor, baseline) =
-                match &style {
-                    Some(s) => (
-                        s.font_size,
-                        s.font_family.clone(),
-                        s.bold,
-                        s.font_style != FontStyle::Normal,
-                        s.letter_spacing,
-                        s.text_anchor,
-                        s.dominant_baseline,
-                    ),
-                    None => (
-                        attr_f32(self.dom, *el, "font-size", 16.0, 1.0),
-                        self.dom.attr(*el, "font-family").unwrap_or("sans-serif").to_string(),
-                        matches!(self.dom.attr(*el, "font-weight"), Some("bold" | "bolder")),
-                        matches!(self.dom.attr(*el, "font-style"), Some("italic" | "oblique")),
-                        0.0,
-                        match self.dom.attr(*el, "text-anchor") {
-                            Some("middle") => TextAnchor::Middle,
-                            Some("end") => TextAnchor::End,
-                            _ => TextAnchor::Start,
-                        },
-                        DominantBaseline::Auto,
-                    ),
-                };
+            // Font + fill from the segment element's resolved
+            // state: computed style inline, standalone cascade
+            // (presentation attributes, `<style>`, inline style,
+            // inheritance from the `<text>` element) in an image.
+            let seg = if *el == text_id {
+                inherited.clone()
+            } else {
+                resolve_svg_inherited(self.dom, *el, self.styles, self.sheet, inherited)
+            };
+            if seg.display_none || seg.visibility_hidden {
+                cursor_x = Some(run_x);
+                cursor_y = run_y;
+                continue;
+            }
+            let (font_size, family, bold, italic, letter_spacing, anchor, baseline) = (
+                seg.font_size,
+                seg.font_family.clone(),
+                seg.bold,
+                seg.italic,
+                seg.letter_spacing,
+                seg.anchor,
+                seg.baseline,
+            );
             let font_size = font_size.max(0.1);
             let shaped_size = font_size * scale;
             let (shaped, width) = crate::canvas::shape_svg_text(
@@ -1679,22 +2469,13 @@ impl WalkCtx<'_> {
                 DominantBaseline::Central => font_size * 0.35,
                 DominantBaseline::Hanging => font_size * 0.8,
             };
-            let (fill_paint, stroke_paint, style_color) = match &style {
-                Some(s) => (s.fill.clone(), s.stroke.clone(), s.color),
-                None => (
-                    self.dom.attr(*el, "fill").and_then(parse_css_color).map(|c| Paint::Color([c[0], c[1], c[2]])).unwrap_or(Paint::Color([0, 0, 0])),
-                    Paint::None,
-                    [0, 0, 0],
-                ),
-            };
-            let opacity = attr_f32(self.dom, *el, "opacity", 1.0, 1.0);
-            let fill_opacity = opacity * attr_f32(self.dom, *el, "fill-opacity", 1.0, 1.0);
-            let mut fill = resolve_paint(&fill_paint, style_color, fill_opacity, self.gradients);
+            let fill_opacity = seg.opacity * seg.fill_opacity * seg.fill_alpha;
+            let mut fill = resolve_paint(&seg.fill, seg.color, fill_opacity, self.gradients);
             if matches!(fill, SvgPaint::None) {
                 // Stroke-only text: glyph outlines are not
                 // available; paint in the stroke colour as fill
                 // rather than dropping the text (documented).
-                fill = resolve_paint(&stroke_paint, style_color, fill_opacity, self.gradients);
+                fill = resolve_paint(&seg.stroke, seg.color, fill_opacity, self.gradients);
             }
             if matches!(fill, SvgPaint::None) || glyphs.is_empty() {
                 cursor_x = Some(run_x + width);
@@ -1860,12 +2641,14 @@ pub fn svg_element_bbox(
     // mutating the DOM, so document: bbox includes the
     // element's own transform.
     let mut gradients: HashMap<String, GradientDef> = HashMap::new();
-    collect_gradients(dom, id, styles, &mut gradients);
+    let sheet = pluto_css::Stylesheet::default();
+    collect_gradients(dom, id, styles, &sheet, &mut gradients);
     let mut clip_defs: HashMap<String, DomId> = HashMap::new();
     collect_clip_defs(dom, id, &mut clip_defs);
     let mut ctx = WalkCtx {
         dom,
         styles,
+        sheet: &sheet,
         viewport,
         gradients: &gradients,
         clip_defs: &clip_defs,
@@ -1876,7 +2659,7 @@ pub fn svg_element_bbox(
         clip_stack: Vec::new(),
         order: 0,
     };
-    ctx.walk(id, Affine::identity(), &[]);
+    ctx.walk(id, Affine::identity(), &[], &SvgInherited::default());
     let mut out: Option<[f32; 4]> = None;
     let mut union = |b: [f32; 4]| {
         out = Some(match out {
@@ -1916,12 +2699,14 @@ pub fn svg_text_length(
     viewport: (f32, f32),
 ) -> Option<f32> {
     let mut gradients: HashMap<String, GradientDef> = HashMap::new();
-    collect_gradients(dom, id, styles, &mut gradients);
+    let sheet = pluto_css::Stylesheet::default();
+    collect_gradients(dom, id, styles, &sheet, &mut gradients);
     let mut clip_defs: HashMap<String, DomId> = HashMap::new();
     collect_clip_defs(dom, id, &mut clip_defs);
     let mut ctx = WalkCtx {
         dom,
         styles,
+        sheet: &sheet,
         viewport,
         gradients: &gradients,
         clip_defs: &clip_defs,
@@ -1932,7 +2717,7 @@ pub fn svg_text_length(
         clip_stack: Vec::new(),
         order: 0,
     };
-    ctx.walk(id, Affine::identity(), &[]);
+    ctx.walk(id, Affine::identity(), &[], &SvgInherited::default());
     if ctx.texts.is_empty() {
         return None;
     }
@@ -2409,9 +3194,10 @@ pub fn looks_like_svg(bytes: &[u8]) -> bool {
     }
     // Skip an XML declaration and comments/doctype before the root.
     loop {
-        if let Some(after) = rest.strip_prefix("<?xml") {
-            match after.find("?>") {
-                Some(end) => rest = after[end + 2..].trim_start(),
+        if rest.starts_with("<?") {
+            // XML declaration / `xml-stylesheet` PI.
+            match rest.find("?>") {
+                Some(end) => rest = rest[end + 2..].trim_start(),
                 None => return false,
             }
         } else if rest.starts_with("<!--") {
@@ -2420,7 +3206,22 @@ pub fn looks_like_svg(bytes: &[u8]) -> bool {
                 None => return false,
             }
         } else if rest.starts_with("<!DOCTYPE") || rest.starts_with("<!doctype") {
-            match rest.find('>') {
+            // Skip to the closing `>`, honouring an internal
+            // subset (`[ <!ENTITY …> ]`) whose `>`s are not it.
+            let mut depth = 0i32;
+            let mut end = None;
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    '>' if depth <= 0 => {
+                        end = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match end {
                 Some(end) => rest = rest[end + 1..].trim_start(),
                 None => return false,
             }
@@ -2431,17 +3232,29 @@ pub fn looks_like_svg(bytes: &[u8]) -> bool {
     rest.starts_with("<svg") && rest[4..].starts_with(|c: char| c.is_whitespace() || c == '>')
 }
 
-/// Decode standalone SVG bytes (an `<img src=*.svg>`, Rec 12)
-/// into an RGBA bitmap at the SVG's intrinsic size: `width` /
-/// `height` attributes when present, else the `viewBox` size,
-/// else the 300×150 default. The bytes go through the same
-/// `collect_svg_content` + rasteriser as inline SVG (no styles
-/// — an external SVG has no document stylesheet, so the initial
-/// values apply); `<foreignObject>` content is skipped in this
-/// route (its boxes belong to a document layout, which an
-/// external image has none of). The full Stage 9 fetch gates
-/// already ran before the bytes reached here — this is decode
-/// only, never a fetch bypass.
+/// Decode standalone SVG bytes (an `<img src=*.svg>`, CSS
+/// `background-image` / data-URI SVG, Rec 12) into an RGBA
+/// bitmap at the SVG's intrinsic size: `width` / `height`
+/// attributes when present (CSS units converted at 96dpi,
+/// percentages fall back to the viewBox), else the `viewBox`
+/// size, else the 300×150 default; one dimension plus a
+/// viewBox keeps the aspect ratio. The bytes go through the
+/// same `collect_svg_content` + rasteriser as inline SVG, with
+/// the SVG document's OWN cascade resolved by the standalone
+/// mini-cascade in `collect_svg_content` (presentation
+/// attributes, its `<style>` elements, inline `style=""`,
+/// inheritance). The page's stylesheet never reaches in,
+/// exactly as in a browser — but the SVG's own paint
+/// declarations absolutely apply: an empty style map with no
+/// mini-cascade (the old code) made every shape fall back to
+/// the initial black fill / no stroke, so coloured/white
+/// artwork painted as black rectangles (Wikipedia wordmark +
+/// sister icons, on-box 2026-12-20). `<foreignObject>`
+/// content is skipped in this route (its boxes belong to a
+/// document layout, which an external image has none of). The
+/// full Stage 9 fetch gates already ran before the bytes
+/// reached here — this is decode only, never a fetch
+/// bypass.
 pub fn decode_svg_image(bytes: &[u8]) -> Result<DecodedImage, crate::image::ImageError> {
     use crate::image::ImageError;
     let text = String::from_utf8_lossy(bytes);
@@ -2452,23 +3265,48 @@ pub fn decode_svg_image(bytes: &[u8]) -> Result<DecodedImage, crate::image::Imag
         .find(|&id| dom.tag(id) == Some("svg"))
         .ok_or(ImageError::Empty)?;
     let parse_len = |name: &str| -> Option<f32> {
-        dom.attr(svg_id, name)
-            .and_then(|v| v.trim().parse::<f32>().ok())
+        let raw = dom.attr(svg_id, name)?.trim().to_ascii_lowercase();
+        // Absolute CSS units at 96dpi; `%` / `em` have no basis
+        // in a standalone image and fall back to the viewBox.
+        let (num, factor) = [
+            ("px", 1.0),
+            ("pt", 96.0 / 72.0),
+            ("pc", 16.0),
+            ("mm", 96.0 / 25.4),
+            ("cm", 96.0 / 2.54),
+            ("in", 96.0),
+        ]
+        .iter()
+        .find_map(|(unit, f)| raw.strip_suffix(unit).map(|n| (n, *f)))
+        .unwrap_or((raw.as_str(), 1.0));
+        num.trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| v * factor)
             .filter(|v| *v > 0.0)
     };
     let view_box = dom.attr(svg_id, "viewBox").and_then(parse_view_box);
-    let w = parse_len("width")
-        .or_else(|| view_box.map(|vb| vb[2]))
-        .unwrap_or(300.0);
-    let h = parse_len("height")
-        .or_else(|| view_box.map(|vb| vb[3]))
-        .unwrap_or(150.0);
+    let (w, h) = match (parse_len("width"), parse_len("height"), view_box) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(vb)) => (w, w * vb[3] / vb[2]),
+        (None, Some(h), Some(vb)) => (h * vb[2] / vb[3], h),
+        (Some(w), None, None) => (w, 150.0),
+        (None, Some(h), None) => (300.0, h),
+        (None, None, Some(vb)) => (vb[2], vb[3]),
+        (None, None, None) => (300.0, 150.0),
+    };
     let (w, h) = (w.round().max(1.0) as u32, h.round().max(1.0) as u32);
     if (w as usize).saturating_mul(h as usize) > MAX_RASTER_PIXELS {
         return Err(ImageError::TooLarge(
             (w as usize) * (h as usize) * 4,
         ));
     }
+    // Empty style map on purpose: no document cascade ran, so
+    // `collect_svg_content` resolves paint with its standalone
+    // mini-cascade (the SVG's own `<style>` elements,
+    // presentation attributes, inline `style=""`,
+    // inheritance). Feeding it a pre-resolved map here would
+    // bypass that cascade.
     let styles = SparseSecondaryMap::default();
     let content = collect_svg_content(&dom, svg_id, &styles, (w as f32, h as f32));
     let view = view_box_transform(
@@ -2998,12 +3836,33 @@ mod tests {
         assert!(looks_like_svg(svg));
         let img = decode_svg_image(svg).expect("SVG decodes");
         assert_eq!((img.width, img.height), (20, 10));
-        // No document stylesheet rides an external SVG, so the
-        // `fill="red"` presentation attribute does not apply here
-        // (initial fill is black) — the assert is that the rect
-        // painted at all (opaque), not its colour.
-        assert_eq!(img.rgba[3], 255, "top-left pixel is opaque");
-        assert_eq!(img.rgba[0], 0, "initial fill is black, not red");
+        // The PAGE's stylesheet never rides an external SVG, but
+        // the SVG's own cascade does: the `fill="red"`
+        // presentation attribute applies (2026-12-20 fix — an
+        // empty style map with no mini-cascade painted every
+        // external SVG shape with the initial black fill:
+        // Wikipedia's wordmark/sister icons as black rectangles
+        // on-box).
+        assert_eq!(&img.rgba[0..4], &[255, 0, 0, 255], "red rect, not black");
+    }
+
+    #[test]
+    fn decode_svg_image_applies_own_style_sheet_inheritance_and_none() {
+        // <style> class rule (white ground — the shape that used
+        // to paint the whole icon black), inherited fill from
+        // <g>, inline style, and fill=none + stroke.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10"><style>.ground { fill: #ffffff; } .ink { fill: rgb(0, 0, 255); }</style><rect class="ground" x="0" y="0" width="40" height="10"/><g fill="#00ff00"><rect x="2" y="2" width="6" height="6"/></g><rect class="ink" x="12" y="2" width="6" height="6"/><rect x="22" y="2" width="6" height="6" style="fill: #ff00ff"/><rect x="32" y="1" width="6" height="8" fill="none" stroke="#000000" stroke-width="2"/></svg>"##;
+        let img = decode_svg_image(svg).expect("SVG decodes");
+        let px = |x: usize, y: usize| {
+            let i = (y * img.width as usize + x) * 4;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+        };
+        assert_eq!(px(0, 0), [255, 255, 255, 255], "style-sheet white ground");
+        assert_eq!(px(5, 5), [0, 255, 0, 255], "inherited g fill");
+        assert_eq!(px(15, 5), [0, 0, 255, 255], "class rule fill");
+        assert_eq!(px(25, 5), [255, 0, 255, 255], "inline style fill");
+        assert_eq!(px(35, 5), [255, 255, 255, 255], "fill=none centre stays ground");
+        assert_eq!(px(32, 5), [0, 0, 0, 255], "stroke paints");
     }
 
     #[test]
@@ -3011,6 +3870,114 @@ mod tests {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 6"><circle cx="4" cy="3" r="3" fill="blue"/></svg>"#;
         let img = decode_svg_image(svg).expect("SVG decodes");
         assert_eq!((img.width, img.height), (8, 6));
+    }
+
+    fn px(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * img.width + x) * 4) as usize;
+        [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]]
+    }
+
+    #[test]
+    fn decode_svg_image_paints_own_styles_not_black() {
+        // A Wikipedia-portal-style logo: white background path,
+        // class-styled shapes from the SVG's own `<style>`,
+        // inherited group fill, inline style, currentColor, a
+        // stroke-only ring, and a display:none layer. Every one
+        // of these painted black (or at all) before the
+        // standalone cascade.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="20" viewBox="0 0 60 20">
+          <style>.bg{fill:#ffffff}.brand{fill:#3366cc} g .dot{fill:#00aa00}</style>
+          <rect class="bg" x="0" y="0" width="60" height="20"/>
+          <rect class="brand" x="2" y="2" width="10" height="10"/>
+          <g fill="#ff8800"><rect x="14" y="2" width="10" height="10"/>
+            <circle class="dot" cx="29" cy="7" r="4"/></g>
+          <rect x="36" y="2" width="10" height="10" style="fill:#8800ff"/>
+          <g color="#123456"><rect x="48" y="2" width="10" height="10" fill="currentColor"/></g>
+          <rect x="2" y="14" width="56" height="5" fill="#000000" display="none"/>
+        </svg>"##;
+        let img = decode_svg_image(svg).expect("SVG decodes");
+        assert_eq!(px(&img, 0, 0), [255, 255, 255, 255], "white bg, not black rect");
+        assert_eq!(px(&img, 5, 5), [0x33, 0x66, 0xcc, 255], "class fill from <style>");
+        assert_eq!(px(&img, 18, 5), [255, 136, 0, 255], "inherited g fill");
+        assert_eq!(px(&img, 29, 7), [0, 170, 0, 255], "descendant selector");
+        assert_eq!(px(&img, 40, 5), [136, 0, 255, 255], "inline style fill");
+        assert_eq!(px(&img, 52, 5), [0x12, 0x34, 0x56, 255], "currentColor");
+        assert_eq!(px(&img, 30, 16), [255, 255, 255, 255], "display:none layer skipped");
+    }
+
+    #[test]
+    fn decode_svg_image_stroke_none_and_opacity() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+          <rect x="2" y="2" width="16" height="16" fill="none" stroke="#ff0000" stroke-width="2"/>
+          <g opacity="0.5"><rect x="6" y="6" width="8" height="8" fill="#0000ff"/></g>
+        </svg>"##;
+        let img = decode_svg_image(svg).expect("SVG decodes");
+        assert_eq!(px(&img, 2, 10), [255, 0, 0, 255], "stroke paints");
+        assert_eq!(px(&img, 4, 4)[3], 0, "fill=none interior stays transparent");
+        assert_eq!(px(&img, 10, 10), [0, 0, 255, 128], "group opacity applies");
+    }
+
+    #[test]
+    fn decode_svg_image_gradient_stop_styles_and_href() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10" viewBox="0 0 20 10">
+          <defs>
+            <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0" style="stop-color:#ff0000"/>
+              <stop offset="1" stop-color="#0000ff"/>
+            </linearGradient>
+            <linearGradient id="g2" href="#g" x1="0" y1="0" x2="0" y2="1"/>
+          </defs>
+          <rect x="0" y="0" width="10" height="10" fill="url(#g)"/>
+          <rect x="10" y="0" width="10" height="10" fill="url(#g2)"/>
+        </svg>"##;
+        let img = decode_svg_image(svg).expect("SVG decodes");
+        let left = px(&img, 0, 5);
+        assert!(left[0] > 200 && left[2] < 60, "red stop via style: {left:?}");
+        let top = px(&img, 15, 0);
+        assert!(top[0] > 200 && top[2] < 60, "href-inherited stops: {top:?}");
+    }
+
+    #[test]
+    fn symbol_use_scales_view_box_to_use_size() {
+        // Sprite form: symbol viewBox 0 0 24 24 used at 12x12,
+        // fill inherited from the `<use>`.
+        let content = collect(
+            "<svg width=100 height=100><defs>\
+             <symbol id='i' viewBox='0 0 24 24'><rect x='0' y='0' width='24' height='24'/></symbol></defs>\
+             <use href='#i' x=10 y=20 width=12 height=12 fill='#00ff00'/></svg>",
+        );
+        assert_eq!(content.shapes.len(), 1);
+        let bbox = content.shapes[0].path.bounds().unwrap();
+        assert_eq!((bbox[0], bbox[1], bbox[2], bbox[3]), (10.0, 20.0, 12.0, 12.0));
+        assert!(
+            matches!(content.shapes[0].fill, SvgPaint::Solid(c) if c[1] > 0.9),
+            "use fill inherits into symbol: {:?}",
+            content.shapes[0].fill
+        );
+    }
+
+    #[test]
+    fn nested_svg_view_box_scales_content() {
+        let content = collect(
+            "<svg width=100 height=100>\
+             <svg x=10 y=10 width=50 height=50 viewBox='0 0 100 100'>\
+             <rect x=0 y=0 width=100 height=100 fill=red/></svg></svg>",
+        );
+        assert_eq!(content.shapes.len(), 1);
+        let bbox = content.shapes[0].path.bounds().unwrap();
+        assert_eq!((bbox[0], bbox[1], bbox[2], bbox[3]), (10.0, 10.0, 50.0, 50.0));
+    }
+
+    #[test]
+    fn decode_svg_image_intrinsic_units_and_aspect() {
+        let img = decode_svg_image(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="1in" viewBox="0 0 200 100"><rect width="200" height="100" fill="red"/></svg>"#,
+        )
+        .expect("SVG decodes");
+        assert_eq!((img.width, img.height), (96, 48), "inches + viewBox aspect");
+        assert!(looks_like_svg(
+            b"<?xml version=\"1.0\"?><!DOCTYPE svg [ <!ENTITY x \"y\"> ]><svg></svg>"
+        ));
     }
 
     #[test]
@@ -3148,6 +4115,7 @@ pub fn resolve_document_clip(
     bbox: [f32; 4],
 ) -> Vec<SvgClip> {
     let gradients: HashMap<String, GradientDef> = HashMap::new();
+    let sheet = pluto_css::Stylesheet::default();
     let mut clip_defs: HashMap<String, DomId> = HashMap::new();
     if let Some(root) = dom.root() {
         collect_clip_defs(dom, root, &mut clip_defs);
@@ -3155,6 +4123,7 @@ pub fn resolve_document_clip(
     let mut ctx = WalkCtx {
         dom,
         styles,
+        sheet: &sheet,
         viewport,
         gradients: &gradients,
         clip_defs: &clip_defs,
