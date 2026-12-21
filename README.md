@@ -9,7 +9,10 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.56** (web-compat + UA switcher). Pluto is under active
+Current version: **0.10.57** (on-box painting partials: SVG cascade/mask
+icons, scroll-repaint identity, load-progress guards; Bright & Cool
+new-tab/welcome, gradient tabs, gradient address-bar loading fill).
+Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.
 

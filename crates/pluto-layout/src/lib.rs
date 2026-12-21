@@ -1304,6 +1304,20 @@ pub struct ComputedStyle {
     pub background_repeat: BackgroundRepeat,
     /// `background-position` `(x, y)` (Stage 11 Rec 3).
     pub background_position: (BackgroundPosition, BackgroundPosition),
+    /// `mask-image` URL (2026-12-20, icon-mask pattern):
+    /// `background-color: currentColor; mask: url(icon.svg)
+    /// no-repeat center / contain` painted a solid black square
+    /// while mask was unmodelled (the background fill painted
+    /// unmasked). Paint now masks the background fill by this
+    /// image's alpha; borders/shadows/content are not masked
+    /// (named partial — the icon pattern has none of those).
+    pub mask_image: Option<String>,
+    /// `mask-size` (same value space as `background-size`).
+    pub mask_size: BackgroundSize,
+    /// `mask-repeat`.
+    pub mask_repeat: BackgroundRepeat,
+    /// `mask-position` `(x, y)`.
+    pub mask_position: (BackgroundPosition, BackgroundPosition),
     /// `z-index`: `None` = `auto` (no explicit stacking level).
     pub z_index: Option<i32>,
     /// `opacity`, clamped to `0..=1` (initial 1.0).
@@ -1462,6 +1476,10 @@ impl ComputedStyle {
             background_size: BackgroundSize::Auto,
             background_repeat: BackgroundRepeat::Repeat,
             background_position: (BackgroundPosition::Start, BackgroundPosition::Start),
+            mask_image: None,
+            mask_size: BackgroundSize::Auto,
+            mask_repeat: BackgroundRepeat::Repeat,
+            mask_position: (BackgroundPosition::Start, BackgroundPosition::Start),
             z_index: None,
             opacity: 1.0,
             transform: Vec::new(),
@@ -1680,6 +1698,48 @@ impl ComputedStyle {
         if let Some(url) = &self.background_image {
             add("background-image", format!("url({url})"));
         }
+        // Mask family (2026-12-20): computed readout matches the
+        // cascade, both spellings for the image.
+        if let Some(url) = &self.mask_image {
+            add("mask-image", format!("url({url})"));
+            add("-webkit-mask-image", format!("url({url})"));
+        }
+        add(
+            "mask-size",
+            match self.mask_size {
+                BackgroundSize::Cover => "cover".to_string(),
+                BackgroundSize::Contain => "contain".to_string(),
+                BackgroundSize::Auto => "auto".to_string(),
+                BackgroundSize::Lengths(w, h) => {
+                    let fmt_dim = |d: Dim| match d {
+                        Dim::Px(v) => format!("{}px", fmt_num(v)),
+                        Dim::Pct(v) => format!("{}%", fmt_num(v * 100.0)),
+                        Dim::Vh(v) => format!("{}vh", fmt_num(v * 100.0)),
+                        Dim::Vw(v) => format!("{}vw", fmt_num(v * 100.0)),
+                        _ => "auto".to_string(),
+                    };
+                    match (w, h) {
+                        (Some(w), Some(h)) => format!("{} {}", fmt_dim(w), fmt_dim(h)),
+                        (Some(w), None) => fmt_dim(w),
+                        _ => "auto".to_string(),
+                    }
+                }
+            },
+        );
+        add(
+            "mask-repeat",
+            match self.mask_repeat {
+                BackgroundRepeat::Repeat => "repeat",
+                BackgroundRepeat::NoRepeat => "no-repeat",
+                BackgroundRepeat::RepeatX => "repeat-x",
+                BackgroundRepeat::RepeatY => "repeat-y",
+                BackgroundRepeat::RepeatXY(true, true) => "repeat",
+                BackgroundRepeat::RepeatXY(false, false) => "no-repeat",
+                BackgroundRepeat::RepeatXY(true, false) => "repeat no-repeat",
+                BackgroundRepeat::RepeatXY(false, true) => "no-repeat repeat",
+            }
+            .to_string(),
+        );
         add(
             "text-align",
             match self.text_align {
@@ -3140,6 +3200,14 @@ pub struct LayoutBox {
     /// element has no background image or it has not arrived yet.
     pub background_image: Option<u32>,
     pub background_image_size: Option<(u32, u32)>,
+    /// Resolved `mask-image` resource + intrinsic size
+    /// (2026-12-20), from the same backgrounds map as
+    /// `background_image`. `None` when no mask or not arrived —
+    /// paint suppresses the unmasked background fill while a
+    /// mask is specified but missing, so a slow/failed icon
+    /// never shows as a solid square.
+    pub mask_image: Option<u32>,
+    pub mask_image_size: Option<(u32, u32)>,
     /// `<svg>` / `<canvas>` content marker (Stage 15, M7 Phase 1,
     /// Rec 2): `Some(Svg)` / `Some(Canvas)` exactly when this box
     /// is such an element's atomic leaf, `None` otherwise. Paint
@@ -5460,6 +5528,24 @@ impl LayoutTree {
             let width = marker.chars().count() as f32 * bx.style.font_size * 0.6;
             let mut marker_box = bx.clone();
             marker_box.dom = None;
+            // The marker is generated text only: cloning the item
+            // wholesale repainted its background/border/shadow/
+            // image as a strip left of the item (dark blocks
+            // beside nav items on mozilla/w3).
+            marker_box.style.background = None;
+            marker_box.style.background_alpha = 0.0;
+            marker_box.style.background_gradient = None;
+            marker_box.style.border = Border::none();
+            marker_box.style.box_shadow = Vec::new();
+            marker_box.style.backdrop_filter = Vec::new();
+            marker_box.image = None;
+            marker_box.image_size = None;
+            marker_box.background_image = None;
+            marker_box.background_image_size = None;
+            marker_box.svg_canvas = None;
+            marker_box.video_live = false;
+            marker_box.radii = ResolvedCorners::ZERO;
+            marker_box.clip_shape = None;
             marker_box.x = bx.x - width - 6.0;
             marker_box.width = width;
             marker_box.height = bx.style.font_size * bx.style.line_height;
@@ -6022,18 +6108,79 @@ impl LayoutTree {
         })
     }
 
-    /// Total content height (bottom of the lowest box).
-    pub fn content_height(&self) -> f32 {
-        self.boxes
+    /// Scrollable content extent per axis: the farthest box edge
+    /// that can actually be scrolled to (2026-12-20). A box
+    /// contributes only the part inside its effective clip —
+    /// content clipped by an `overflow: hidden/clip`/scroll
+    /// ancestor (a carousel slide, a closed dropdown) contributes
+    /// only up to its clip edge, and a box clipped away entirely
+    /// on an axis contributes nothing there. Viewport-fixed boxes
+    /// and their descendants never contribute (their coords are
+    /// viewport-space). Counting every box's raw bottom inflated
+    /// the page height with a long blank tail (w3.org footer
+    /// clipped above a blank tail, Wikipedia inflated height,
+    /// on-box). Own `clip-path` is visual only and does not
+    /// shrink scrollable overflow, so a box carrying one ignores
+    /// its clip rect here.
+    fn content_extent(&self) -> (f32, f32) {
+        // DOM ids inside a viewport-fixed subtree (the fixed box
+        // plus descendants, via the parent chain).
+        let mut fixed: HashSet<DomId> = self
+            .boxes
             .iter()
-            .map(|b| b.y + b.height)
-            .fold(0.0, f32::max)
+            .filter(|b| b.is_viewport_fixed)
+            .filter_map(|b| b.dom)
+            .collect();
+        if !fixed.is_empty() {
+            // Boxes collect parent-first, so one pass propagates.
+            for b in &self.boxes {
+                if let (Some(dom), Some(parent)) = (b.dom, b.parent)
+                    && fixed.contains(&parent)
+                {
+                    fixed.insert(dom);
+                }
+            }
+        }
+        let mut extent = (0.0f32, 0.0f32);
+        for b in &self.boxes {
+            if b.is_viewport_fixed || b.dom.is_some_and(|d| fixed.contains(&d)) {
+                continue;
+            }
+            if b.parent.is_some_and(|parent| fixed.contains(&parent)) {
+                continue;
+            }
+            let (mut right, mut bottom) = (b.x + b.width, b.y + b.height);
+            if let Some(c) = b.clip.filter(|_| b.style.clip_path.is_none()) {
+                right = right.min(c[0] + c[2]);
+                bottom = bottom.min(c[1] + c[3]);
+                // Fully clipped away on an axis: no contribution
+                // there (the min above could still be the clip
+                // edge for a box entirely past it, and a box
+                // entirely before it keeps its own far edge).
+                if b.x >= c[0] + c[2] || right <= c[0] {
+                    right = 0.0;
+                }
+                if b.y >= c[1] + c[3] || bottom <= c[1] {
+                    bottom = 0.0;
+                }
+            }
+            extent.0 = extent.0.max(right);
+            extent.1 = extent.1.max(bottom);
+        }
+        extent
     }
 
-    /// Total content width (right edge of the rightmost box), the
-    /// horizontal counterpart of [`content_height`].
+    /// Total content height: the bottom of the lowest box that
+    /// contributes to the viewport's scrollable overflow.
+    pub fn content_height(&self) -> f32 {
+        self.content_extent().1
+    }
+
+    /// Total content width (right edge of the rightmost
+    /// scrollable-overflow box), the horizontal counterpart of
+    /// [`content_height`].
     pub fn content_width(&self) -> f32 {
-        self.boxes.iter().map(|b| b.x + b.width).fold(0.0, f32::max)
+        self.content_extent().0
     }
 
     /// Maximum scroll offset of one scroll container, per axis
@@ -8393,6 +8540,18 @@ impl<'a, 't> Builder<'a, 't> {
                 // took vertical space like a plain block and text
                 // never wrapped around it.
                 _ if style.float != Float::None => {
+                    self.flush_spans(spans, atomics, style_parent, out);
+                    if let Some(node) = self.build_node(child, style_parent) {
+                        out.push(node);
+                    }
+                }
+                // Flex/grid items blockify (CSS Flexbox §4): an
+                // inline child of a flex/grid container is its
+                // own item box, never folded into a shared text
+                // leaf — folding merged footer/nav links into
+                // one leaf, ignoring their flex sizing and
+                // clipping their text ("Hom"/"Contac" on w3).
+                DisplayKind::Inline if is_flex_grid => {
                     self.flush_spans(spans, atomics, style_parent, out);
                     if let Some(node) = self.build_node(child, style_parent) {
                         out.push(node);
@@ -13560,6 +13719,13 @@ fn collect_boxes(
         .and_then(|url| images.backgrounds.get(url))
         .map(|info| (Some(info.resource), Some((info.width, info.height))))
         .unwrap_or((None, None));
+    let (mask_image, mask_image_size) = m
+        .style
+        .mask_image
+        .as_ref()
+        .and_then(|url| images.backgrounds.get(url))
+        .map(|info| (Some(info.resource), Some((info.width, info.height))))
+        .unwrap_or((None, None));
     // M6 Phase 1: this box's own transform, origin-resolved
     // against its border box (`transform-origin` % is of the
     // width/height), composed after the parent chain's matrix:
@@ -13654,6 +13820,8 @@ fn collect_boxes(
         image_size,
         background_image,
         background_image_size,
+        mask_image,
+        mask_image_size,
         svg_canvas: m.svg_canvas,
         video_live,
         parent: parent_dom,
@@ -15776,6 +15944,12 @@ fn reset_non_inherited(style: &mut ComputedStyle) {
     style.inset = init.inset;
     style.background = None;
     style.background_alpha = 1.0;
+    // Mask is not inherited: a cloned parent style must not mask
+    // every child with the parent's icon (2026-12-20).
+    style.mask_image = None;
+    style.mask_size = BackgroundSize::Auto;
+    style.mask_repeat = BackgroundRepeat::Repeat;
+    style.mask_position = (BackgroundPosition::Start, BackgroundPosition::Start);
     style.overflow_x = OverflowKind::Visible;
     style.overflow_y = OverflowKind::Visible;
     style.position = PositionKind::Static;
@@ -17128,13 +17302,16 @@ fn resolve_calc_vars(
 /// ignored). A shorthand resets the position, repeat and size
 /// it does not name to their initial values, like the
 /// longhands it replaces.
-fn parse_background_shorthand_rest(
+fn parse_image_shorthand_rest(
     raw: &str,
-    style: &mut ComputedStyle,
+    font_size: f32,
     root_font_size: f32,
     viewport: (f32, f32),
+) -> (
+    (BackgroundPosition, BackgroundPosition),
+    BackgroundRepeat,
+    BackgroundSize,
 ) {
-    let font_size = style.font_size;
     let parse_pos = |tok: &str, axis_is_x: bool| -> Option<BackgroundPosition> {
         match tok {
             "left" if axis_is_x => Some(BackgroundPosition::Start),
@@ -17211,14 +17388,15 @@ fn parse_background_shorthand_rest(
             ),
         },
     };
-    style.background_position = (x, y);
+    let position = (x, y);
     // Repeat: one keyword, or two `repeat`/`no-repeat` axes.
     // Anything unmodelled (`space`/`round`) leaves the initial.
+    let mut repeat = BackgroundRepeat::Repeat;
     match repeat_tokens.as_slice() {
-        ["repeat"] => style.background_repeat = BackgroundRepeat::Repeat,
-        ["no-repeat"] => style.background_repeat = BackgroundRepeat::NoRepeat,
-        ["repeat-x"] => style.background_repeat = BackgroundRepeat::RepeatX,
-        ["repeat-y"] => style.background_repeat = BackgroundRepeat::RepeatY,
+        ["repeat"] => repeat = BackgroundRepeat::Repeat,
+        ["no-repeat"] => repeat = BackgroundRepeat::NoRepeat,
+        ["repeat-x"] => repeat = BackgroundRepeat::RepeatX,
+        ["repeat-y"] => repeat = BackgroundRepeat::RepeatY,
         [a, b] => {
             let axis = |tok: &str| match tok {
                 "repeat" => Some(true),
@@ -17226,15 +17404,15 @@ fn parse_background_shorthand_rest(
                 _ => None,
             };
             if let (Some(x), Some(y)) = (axis(a), axis(b)) {
-                style.background_repeat = BackgroundRepeat::RepeatXY(x, y);
+                repeat = BackgroundRepeat::RepeatXY(x, y);
             }
         }
-        [] => style.background_repeat = BackgroundRepeat::Repeat,
+        [] => repeat = BackgroundRepeat::Repeat,
         _ => {}
     }
     // Size (only after `/`): `cover` / `contain` / lengths.
-    if !size_tokens.is_empty() {
-        style.background_size = match size_tokens.as_slice() {
+    let size = if !size_tokens.is_empty() {
+        match size_tokens.as_slice() {
             ["cover"] => BackgroundSize::Cover,
             ["contain"] => BackgroundSize::Contain,
             [first, second, ..] => {
@@ -17247,9 +17425,126 @@ fn parse_background_shorthand_rest(
                 BackgroundSize::Lengths(w, None)
             }
             _ => BackgroundSize::Auto,
-        };
+        }
     } else {
-        style.background_size = BackgroundSize::Auto;
+        BackgroundSize::Auto
+    };
+    (position, repeat, size)
+}
+
+/// `background-size` / `mask-size` value (2026-12-20: shared by
+/// both families).
+fn image_size_value(
+    value: &Value,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> BackgroundSize {
+    match value {
+        Value::Keyword(k) if k == "cover" => BackgroundSize::Cover,
+        Value::Keyword(k) if k == "contain" => BackgroundSize::Contain,
+        Value::Keyword(k) if k == "auto" => BackgroundSize::Auto,
+        Value::Raw(raw) => {
+            let mut parts = raw.split_whitespace();
+            let first = parts
+                .next()
+                .and_then(|t| dim_value(&parse_value(t), font_size, root_font_size, viewport));
+            let second = parts
+                .next()
+                .and_then(|t| dim_value(&parse_value(t), font_size, root_font_size, viewport));
+            match (first, second) {
+                (Some(w), Some(h)) => BackgroundSize::Lengths(Some(w), Some(h)),
+                (Some(w), None) => BackgroundSize::Lengths(Some(w), None),
+                (None, _) => BackgroundSize::Auto,
+            }
+        }
+        v => match dim_value(v, font_size, root_font_size, viewport) {
+            Some(d) => BackgroundSize::Lengths(Some(d), None),
+            None => BackgroundSize::Auto,
+        },
+    }
+}
+
+/// `background-repeat` / `mask-repeat` value; `None` leaves the
+/// current value (unmodelled keyword).
+fn image_repeat_value(value: &Value) -> Option<BackgroundRepeat> {
+    if let Value::Keyword(k) = value {
+        return Some(match k.as_str() {
+            "no-repeat" => BackgroundRepeat::NoRepeat,
+            "repeat-x" => BackgroundRepeat::RepeatX,
+            "repeat-y" => BackgroundRepeat::RepeatY,
+            _ => BackgroundRepeat::Repeat,
+        });
+    }
+    if let Value::Raw(raw) = value {
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        let axis = |tok: &str| match tok {
+            "repeat" => Some(true),
+            "no-repeat" => Some(false),
+            _ => None,
+        };
+        return match parts.as_slice() {
+            [a, b] => match (axis(a), axis(b)) {
+                (Some(x), Some(y)) => Some(BackgroundRepeat::RepeatXY(x, y)),
+                _ => None,
+            },
+            [a] => match *a {
+                "repeat-x" => Some(BackgroundRepeat::RepeatX),
+                "repeat-y" => Some(BackgroundRepeat::RepeatY),
+                _ => axis(a).map(|x| {
+                    if x {
+                        BackgroundRepeat::Repeat
+                    } else {
+                        BackgroundRepeat::NoRepeat
+                    }
+                }),
+            },
+            _ => None,
+        };
+    }
+    None
+}
+
+/// `background-position` / `mask-position` value.
+fn image_position_value(
+    value: &Value,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+) -> (BackgroundPosition, BackgroundPosition) {
+    let parse_pos = |tok: &str, axis_is_x: bool| -> Option<BackgroundPosition> {
+        match tok {
+            "left" if axis_is_x => Some(BackgroundPosition::Start),
+            "top" if !axis_is_x => Some(BackgroundPosition::Start),
+            "center" => Some(BackgroundPosition::Center),
+            "right" if axis_is_x => Some(BackgroundPosition::End),
+            "bottom" if !axis_is_x => Some(BackgroundPosition::End),
+            _ => dim_value(&parse_value(tok), font_size, root_font_size, viewport)
+                .map(BackgroundPosition::Length),
+        }
+    };
+    match value {
+        Value::Keyword(k) => (
+            parse_pos(k, true).unwrap_or(BackgroundPosition::Start),
+            BackgroundPosition::Center,
+        ),
+        Value::Raw(raw) => {
+            let mut parts = raw.split_whitespace();
+            let first = parts.next().unwrap_or("left");
+            let second = parts.next();
+            let x = parse_pos(first, true).unwrap_or(BackgroundPosition::Start);
+            let y = match second {
+                Some(tok) => parse_pos(tok, false).unwrap_or(BackgroundPosition::Center),
+                None => BackgroundPosition::Center,
+            };
+            (x, y)
+        }
+        v => (
+            dim_value(v, font_size, root_font_size, viewport)
+                .map(BackgroundPosition::Length)
+                .unwrap_or(BackgroundPosition::Start),
+            BackgroundPosition::Center,
+        ),
     }
 }
 
@@ -17549,6 +17844,16 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "background-size" => style.background_size = source.background_size,
         "background-repeat" => style.background_repeat = source.background_repeat,
         "background-position" => style.background_position = source.background_position,
+        "mask" => {
+            style.mask_image = source.mask_image.clone();
+            style.mask_size = source.mask_size;
+            style.mask_repeat = source.mask_repeat;
+            style.mask_position = source.mask_position;
+        }
+        "mask-image" => style.mask_image = source.mask_image.clone(),
+        "mask-size" => style.mask_size = source.mask_size,
+        "mask-repeat" => style.mask_repeat = source.mask_repeat,
+        "mask-position" => style.mask_position = source.mask_position,
         "text-align" => style.text_align = source.text_align,
         "white-space" => style.white_space = source.white_space,
         "vertical-align" => style.vertical_align = source.vertical_align,
@@ -17571,6 +17876,7 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
         "caption-side" => style.caption_side_bottom = source.caption_side_bottom,
         "table-layout" => style.table_layout_fixed = source.table_layout_fixed,
         "list-style-type" => style.list_style_type = source.list_style_type,
+        "list-style" => style.list_style_type = source.list_style_type,
         "content" => style.content = source.content.clone(),
         "contain" => style.contain_layout = source.contain_layout,
         "overflow" => {
@@ -17869,6 +18175,10 @@ fn apply_css_wide(
                 style.background_size = init.background_size;
                 style.background_repeat = init.background_repeat;
                 style.background_position = init.background_position;
+                style.mask_image = init.mask_image;
+                style.mask_size = init.mask_size;
+                style.mask_repeat = init.mask_repeat;
+                style.mask_position = init.mask_position;
                 style.overscroll_behavior_x = init.overscroll_behavior_x;
                 style.overscroll_behavior_y = init.overscroll_behavior_y;
                 style.contain_layout = init.contain_layout;
@@ -18436,13 +18746,49 @@ fn apply_decl(
                 style.background_image = None;
             }
             Value::Raw(raw) => {
+                // Colour token in the shorthand (2026-12-20):
+                // `background: #123 url(hero.png) center / cover`
+                // dropped the colour, so hero bands painted
+                // transparent where the image does not cover.
+                // Only for the `background` shorthand itself —
+                // `background-color` never arrives Raw with a url.
+                if property == "background" {
+                    for tok in raw.split_whitespace() {
+                        if tok.starts_with("url(") || tok.contains('/') {
+                            continue;
+                        }
+                        match parse_value(tok) {
+                            Value::Color(r, g, b) => {
+                                style.background = Some([r, g, b]);
+                                style.background_alpha = 1.0;
+                            }
+                            Value::ColorA(r, g, b, a) => {
+                                style.background = Some([r, g, b]);
+                                style.background_alpha = a.clamp(0.0, 1.0);
+                            }
+                            Value::Keyword(k) if k.eq_ignore_ascii_case("transparent") => {
+                                style.background = None;
+                                style.background_alpha = 0.0;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(url) = pluto_css::extract_css_urls(raw).into_iter().next() {
                     style.background_image = Some(url);
                     style.background_gradient = None;
                     // The rest of the shorthand (position /
                     // size / repeat) used to be dropped — see
-                    // `parse_background_shorthand_rest`.
-                    parse_background_shorthand_rest(raw, style, root_font_size, viewport);
+                    // `parse_image_shorthand_rest`.
+                    let (position, repeat, size) = parse_image_shorthand_rest(
+                        raw,
+                        style.font_size,
+                        root_font_size,
+                        viewport,
+                    );
+                    style.background_position = position;
+                    style.background_repeat = repeat;
+                    style.background_size = size;
                 }
             }
             _ => {}
@@ -18472,115 +18818,75 @@ fn apply_decl(
             _ => {}
         },
         "background-size" => {
-            style.background_size = match value {
-                Value::Keyword(k) if k == "cover" => BackgroundSize::Cover,
-                Value::Keyword(k) if k == "contain" => BackgroundSize::Contain,
-                Value::Keyword(k) if k == "auto" => BackgroundSize::Auto,
-                Value::Raw(raw) => {
-                    let mut parts = raw.split_whitespace();
-                    let first = parts.next().and_then(|t| {
-                        dim_value(&parse_value(t), style.font_size, root_font_size, viewport)
-                    });
-                    let second = parts.next().and_then(|t| {
-                        dim_value(&parse_value(t), style.font_size, root_font_size, viewport)
-                    });
-                    match (first, second) {
-                        (Some(w), Some(h)) => BackgroundSize::Lengths(Some(w), Some(h)),
-                        (Some(w), None) => BackgroundSize::Lengths(Some(w), None),
-                        (None, _) => BackgroundSize::Auto,
-                    }
-                }
-                v => match dim_value(v, style.font_size, root_font_size, viewport) {
-                    Some(d) => BackgroundSize::Lengths(Some(d), None),
-                    None => BackgroundSize::Auto,
-                },
-            };
+            style.background_size =
+                image_size_value(value, style.font_size, root_font_size, viewport);
         }
         "background-repeat" => {
-            if let Value::Keyword(k) = value {
-                style.background_repeat = match k.as_str() {
-                    "no-repeat" => BackgroundRepeat::NoRepeat,
-                    "repeat-x" => BackgroundRepeat::RepeatX,
-                    "repeat-y" => BackgroundRepeat::RepeatY,
-                    _ => BackgroundRepeat::Repeat,
-                };
-            } else if let Value::Raw(raw) = value {
-                // Two-value form (`repeat no-repeat`, `no-repeat
-                // repeat`): each axis repeats independently. A
-                // single keyword cannot arrive here (it parses to
-                // `Keyword` above).
-                let parts: Vec<&str> = raw.split_whitespace().collect();
-                let axis = |tok: &str| match tok {
-                    "repeat" => Some(true),
-                    "no-repeat" => Some(false),
-                    _ => None,
-                };
-                match parts.as_slice() {
-                    [a, b] => {
-                        if let (Some(x), Some(y)) = (axis(a), axis(b)) {
-                            style.background_repeat = BackgroundRepeat::RepeatXY(x, y);
-                        }
-                    }
-                    [a] => match *a {
-                        "repeat-x" => style.background_repeat = BackgroundRepeat::RepeatX,
-                        "repeat-y" => style.background_repeat = BackgroundRepeat::RepeatY,
-                        _ => {
-                            if let Some(x) = axis(a) {
-                                style.background_repeat = if x {
-                                    BackgroundRepeat::Repeat
-                                } else {
-                                    BackgroundRepeat::NoRepeat
-                                };
-                            }
-                        }
-                    },
-                    _ => {}
-                }
+            if let Some(repeat) = image_repeat_value(value) {
+                style.background_repeat = repeat;
             }
         }
         "background-position" => {
-            // Keywords: `left`/`center`/`right` (x),
-            // `top`/`center`/`bottom` (y); one token sets x and
-            // centres y; lengths resolve via `dim_value`.
-            // Multi-token values arrive as `Raw`.
-            let parse_pos = |tok: &str, axis_is_x: bool| -> Option<BackgroundPosition> {
-                match tok {
-                    "left" if axis_is_x => Some(BackgroundPosition::Start),
-                    "top" if !axis_is_x => Some(BackgroundPosition::Start),
-                    "center" => Some(BackgroundPosition::Center),
-                    "right" if axis_is_x => Some(BackgroundPosition::End),
-                    "bottom" if !axis_is_x => Some(BackgroundPosition::End),
-                    // A horizontal keyword in the y slot (or vice
-                    // versa) is invalid CSS: `None` falls back to
-                    // centring at the call site.
-                    _ => dim_value(&parse_value(tok), style.font_size, root_font_size, viewport)
-                        .map(BackgroundPosition::Length),
+            style.background_position =
+                image_position_value(value, style.font_size, root_font_size, viewport);
+        }
+        // Mask family (2026-12-20, icon-mask pattern): same value
+        // space as the background family. `mask` shorthand resets
+        // position/repeat/size like `background` does; a gradient
+        // mask is not modelled (image masks only — the icon
+        // pattern), so a gradient value clears the image rather
+        // than painting the fill unmasked.
+        "mask" => match value {
+            Value::Url(url) => {
+                style.mask_image = Some(url.clone());
+                style.mask_position =
+                    (BackgroundPosition::Start, BackgroundPosition::Start);
+                style.mask_repeat = BackgroundRepeat::Repeat;
+                style.mask_size = BackgroundSize::Auto;
+            }
+            Value::Keyword(k) if k == "none" => {
+                style.mask_image = None;
+            }
+            Value::Raw(raw) => {
+                if let Some(url) = pluto_css::extract_css_urls(raw).into_iter().next() {
+                    style.mask_image = Some(url);
+                    let (position, repeat, size) = parse_image_shorthand_rest(
+                        raw,
+                        style.font_size,
+                        root_font_size,
+                        viewport,
+                    );
+                    style.mask_position = position;
+                    style.mask_repeat = repeat;
+                    style.mask_size = size;
+                } else if raw.trim() == "none" {
+                    style.mask_image = None;
                 }
-            };
-            let (x, y) = match value {
-                Value::Keyword(k) => (
-                    parse_pos(k, true).unwrap_or(BackgroundPosition::Start),
-                    BackgroundPosition::Center,
-                ),
-                Value::Raw(raw) => {
-                    let mut parts = raw.split_whitespace();
-                    let first = parts.next().unwrap_or("left");
-                    let second = parts.next();
-                    let x = parse_pos(first, true).unwrap_or(BackgroundPosition::Start);
-                    let y = match second {
-                        Some(tok) => parse_pos(tok, false).unwrap_or(BackgroundPosition::Center),
-                        None => BackgroundPosition::Center,
-                    };
-                    (x, y)
+            }
+            _ => {}
+        },
+        "mask-image" => match value {
+            Value::Url(url) => style.mask_image = Some(url.clone()),
+            Value::Keyword(k) if k == "none" => style.mask_image = None,
+            Value::Raw(raw) => {
+                if let Some(url) = pluto_css::extract_css_urls(raw).into_iter().next() {
+                    style.mask_image = Some(url);
                 }
-                v => (
-                    dim_value(v, style.font_size, root_font_size, viewport)
-                        .map(BackgroundPosition::Length)
-                        .unwrap_or(BackgroundPosition::Start),
-                    BackgroundPosition::Center,
-                ),
-            };
-            style.background_position = (x, y);
+            }
+            _ => {}
+        },
+        "mask-size" => {
+            style.mask_size =
+                image_size_value(value, style.font_size, root_font_size, viewport);
+        }
+        "mask-repeat" => {
+            if let Some(repeat) = image_repeat_value(value) {
+                style.mask_repeat = repeat;
+            }
+        }
+        "mask-position" => {
+            style.mask_position =
+                image_position_value(value, style.font_size, root_font_size, viewport);
         }
         "text-align" => {
             if let Value::Keyword(k) = value {
@@ -18720,6 +19026,57 @@ fn apply_decl(
                     "anywhere" => OverflowWrap::Anywhere,
                     _ => OverflowWrap::Normal,
                 };
+            }
+        }
+        // `list-style` shorthand (2026-12-20): nav resets spell it
+        // `list-style: none` — only the longhand was modelled, so
+        // w3/mozilla navs kept stray disc bullets. The shorthand
+        // normally expands in pluto-css; a raw one reaching the
+        // cascade (CSSOM setProperty, var substitution) still
+        // honours its type token. Tokens are type / position /
+        // image in any order; position is not modelled, an image
+        // marker approximates to no marker. `none` is ambiguous
+        // (type or image), so an explicit type token wins over it
+        // in either order (`decimal none`, `none decimal`).
+        "list-style" => {
+            let raw = match value {
+                Value::Keyword(k) => Some(k.clone()),
+                Value::Raw(raw) => Some(raw.clone()),
+                Value::Url(_) => Some("url()".to_string()),
+                _ => None,
+            };
+            if let Some(raw) = raw {
+                let mut found: Option<ListStyleType> = None;
+                for tok in raw.split_whitespace() {
+                    match tok.to_ascii_lowercase().as_str() {
+                        "none" => {
+                            if found.is_none() {
+                                found = Some(ListStyleType::None);
+                            }
+                        }
+                        "disc" => found = Some(ListStyleType::Disc),
+                        "circle" => found = Some(ListStyleType::Circle),
+                        "square" => found = Some(ListStyleType::Square),
+                        "decimal" => found = Some(ListStyleType::Decimal),
+                        "lower-alpha" | "lower-latin" => {
+                            found = Some(ListStyleType::LowerAlpha)
+                        }
+                        "upper-alpha" | "upper-latin" => {
+                            found = Some(ListStyleType::UpperAlpha)
+                        }
+                        "lower-roman" => found = Some(ListStyleType::LowerRoman),
+                        "upper-roman" => found = Some(ListStyleType::UpperRoman),
+                        t if t.starts_with("url(") => {
+                            if found.is_none() {
+                                found = Some(ListStyleType::None);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // A shorthand with no type token resets to the
+                // initial disc (e.g. `list-style: inside`).
+                style.list_style_type = found.unwrap_or(ListStyleType::Disc);
             }
         }
         "list-style-type" => {
@@ -26170,6 +26527,69 @@ mod tests {
     }
 
     #[test]
+    fn hidden_attribute_beats_author_display() {
+        // mozilla.org on-box 2026-12-20: the nav menu painted
+        // expanded as huge unstyled blue links. The dropdown
+        // shape is `.panel { display: block; }` + the `hidden`
+        // attribute until JS opens it — author origin beats UA
+        // origin, so a plain UA `[hidden] { display: none; }`
+        // lost and the panel painted. The spec rule is UA
+        // `!important`; only removing the attribute reveals it.
+        // Author `!important` must lose too.
+        let dom = parse_html(
+            r#"<nav><div class="panel" hidden><a href="/x">Products</a></div><div class="panel2" hidden style="display: block !important">Y</div><div class="shown">Z</div></nav>"#,
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .panel { display: block; } .panel2 { display: flex !important; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        for class in ["panel", "panel2"] {
+            let id = find_by_class(&dom, root, class).unwrap();
+            assert!(
+                tree.boxes.iter().all(|b| b.dom != Some(id)),
+                "{class} is [hidden]: author display must not resurrect it"
+            );
+        }
+        let shown = find_by_class(&dom, root, "shown").unwrap();
+        assert!(
+            tree.boxes.iter().any(|b| b.dom == Some(shown)),
+            "unhidden sibling still lays out"
+        );
+    }
+
+    #[test]
+    fn closed_details_hides_non_summary_children() {
+        // HTML rendering rules: a closed <details> renders only
+        // its <summary>; the rest waits for `open`. Without the
+        // UA rule a details menu/accordion painted expanded.
+        // Author display on the child must not resurrect it.
+        let dom = parse_html(
+            r#"<details class="d"><summary class="s">Menu</summary><div class="panel"><a href="/x">Products</a></div></details><details class="d2" open><summary>Open</summary><div class="panel2">Y</div></details>"#,
+        );
+        let sheet = Stylesheet::parse("body { margin: 0; } .panel { display: block; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let root = dom.root().unwrap();
+        let panel = find_by_class(&dom, root, "panel").unwrap();
+        assert!(
+            tree.boxes.iter().all(|b| b.dom != Some(panel)),
+            "closed details panel must build no box"
+        );
+        let summary = find_by_class(&dom, root, "s").unwrap();
+        assert!(
+            tree.boxes.iter().any(|b| b.dom == Some(summary)),
+            "summary still renders"
+        );
+        let panel2 = find_by_class(&dom, root, "panel2").unwrap();
+        assert!(
+            tree.boxes.iter().any(|b| b.dom == Some(panel2)),
+            "open details panel renders"
+        );
+    }
+
+    #[test]
     fn hidden_input_builds_no_box() {
         // HTML spec: `input[type=hidden]` takes no space — the
         // UA `input { min-width: 150px; }` must not lay it out
@@ -27026,6 +27446,78 @@ mod tests {
         let div = box_for(&tree, &dom, "div");
         assert_eq!(div.background_image, None);
         assert_eq!(div.background_image_size, None);
+    }
+
+    #[test]
+    fn mask_icon_pattern_lands_on_box_and_does_not_inherit() {
+        // 2026-12-20 icon-mask pattern, both spellings: shorthand
+        // with position/size/repeat, and -webkit- longhands.
+        let mut images = ImageMap::default();
+        images.backgrounds.insert(
+            "icon.svg".to_string(),
+            ImageInfo {
+                resource: 11,
+                width: 24,
+                height: 24,
+            },
+        );
+        let dom = parse_html(
+            "<html><body><div><span></span></div><p></p></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            "div { width: 24px; height: 24px; background-color: rgb(1, 2, 3); \
+                   mask: url(icon.svg) no-repeat center / contain; } \
+             p { width: 24px; height: 24px; -webkit-mask-image: url(icon.svg); \
+                 -webkit-mask-size: cover; -webkit-mask-repeat: no-repeat; \
+                 -webkit-mask-position: center; } \
+             span { display: block; width: 4px; height: 4px; }",
+        );
+        let tree = LayoutTree::build_with_state_and_images(
+            &dom,
+            &sheet,
+            1024.0,
+            768.0,
+            &ElementState::default(),
+            &images,
+            Theme::Light,
+            1.0,
+        )
+        .expect("layout builds");
+        let div = box_for(&tree, &dom, "div");
+        assert_eq!(div.mask_image, Some(11));
+        assert_eq!(div.mask_image_size, Some((24, 24)));
+        assert_eq!(div.style.mask_image.as_deref(), Some("icon.svg"));
+        assert_eq!(div.style.mask_size, BackgroundSize::Contain);
+        assert_eq!(div.style.mask_repeat, BackgroundRepeat::NoRepeat);
+        assert_eq!(
+            div.style.mask_position,
+            (BackgroundPosition::Center, BackgroundPosition::Center)
+        );
+        // The child does not inherit the mask.
+        let span = box_for(&tree, &dom, "span");
+        assert_eq!(span.style.mask_image, None);
+        assert_eq!(span.mask_image, None);
+        // -webkit- longhands normalize to the same fields.
+        let p = box_for(&tree, &dom, "p");
+        assert_eq!(p.mask_image, Some(11));
+        assert_eq!(p.style.mask_size, BackgroundSize::Cover);
+        assert_eq!(p.style.mask_repeat, BackgroundRepeat::NoRepeat);
+    }
+
+    #[test]
+    fn content_height_ignores_clipped_and_fixed_overflow() {
+        // 2026-12-20 blank tail: a 5000px child inside a 100px
+        // overflow:hidden wrapper (and a fixed box) must not
+        // inflate the page's scrollable height.
+        let dom = parse_html(
+            "<html><body><div class=wrap><div class=tall></div></div>             <div class=foot></div><div class=fixed></div></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; }              .wrap { height: 100px; overflow: hidden; }              .tall { height: 5000px; }              .foot { height: 50px; }              .fixed { position: fixed; top: 4000px; height: 100px; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+            .expect("layout builds");
+        assert_eq!(tree.content_height(), 150.0);
     }
 
     #[test]
@@ -28835,6 +29327,133 @@ mod tests {
         assert!(marker.is_some(), "li has a bullet marker box");
         let marker = marker.unwrap();
         assert!(marker.x < item.x, "marker left of item");
+    }
+
+    #[test]
+    fn list_style_shorthand_none_removes_marker() {
+        // 2026-12-20: nav resets spell it `list-style: none` —
+        // only the longhand was modelled, so navs kept bullets.
+        for css in [
+            "ul { list-style: none; }",
+            "ul { list-style: none inside; }",
+            "li { list-style: none; }",
+        ] {
+            let dom = parse_html(r#"<ul><li>item</li></ul>"#);
+            let sheet = Stylesheet::parse(css);
+            let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
+                .expect("layout builds");
+            let marker = tree.boxes.iter().find(|b| {
+                b.text
+                    .as_ref()
+                    .is_some_and(|t| t.spans.iter().any(|s| s.text.contains('•')))
+            });
+            assert!(marker.is_none(), "{css}: no bullet marker");
+        }
+        // And a type token in the shorthand still marks.
+        let dom = parse_html(r#"<ol><li>item</li></ol>"#);
+        let sheet = Stylesheet::parse("ol { list-style: decimal inside; }");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        assert!(
+            tree.boxes.iter().any(|b| b
+                .text
+                .as_ref()
+                .is_some_and(|t| t.spans.iter().any(|s| s.text.contains("1.")))),
+            "decimal shorthand marker"
+        );
+    }
+
+    #[test]
+    fn list_style_none_shorthand_has_no_marker_or_cloned_background() {
+        // `list-style: none` (the shorthand every nav uses) must
+        // suppress the marker; a real marker must not clone the
+        // item's background/border into a strip left of the item.
+        let dom = parse_html(
+            r#"<ul class="nav"><li>Home</li></ul><ul><li class="i">item</li></ul>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".nav { list-style: none; } .i { background-color: #ff0000; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let markers: Vec<_> = tree
+            .boxes
+            .iter()
+            .filter(|b| {
+                b.text.as_ref().is_some_and(|t| {
+                    t.spans.iter().any(|s| s.text.contains('•'))
+                })
+            })
+            .collect();
+        assert_eq!(markers.len(), 1, "only the plain list item gets a bullet");
+        assert_eq!(
+            markers[0].style.background, None,
+            "marker does not repaint the item background"
+        );
+    }
+
+    #[test]
+    fn content_height_ignores_clipped_and_tall_fixed_overflow() {
+        // Long blank tail (w3/Wikipedia): content clipped by an
+        // overflow:hidden ancestor and viewport-fixed boxes are
+        // not scrollable page content, however tall they are.
+        let dom = parse_html(
+            r#"<div class="clip"><div class="tall"></div></div><div class="fix"></div><p>end</p>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".clip { height: 100px; overflow: hidden; } .tall { height: 5000px; } \
+             .fix { position: fixed; top: 0; height: 4000px; width: 10px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        assert!(
+            tree.content_height() < 600.0,
+            "content_height {} must not count clipped/fixed overflow",
+            tree.content_height()
+        );
+    }
+
+    #[test]
+    fn flex_nowrap_items_keep_min_content_width() {
+        // Footer links clipped to "Hom"/"Contac": a flex item's
+        // automatic minimum size is its min-content, so nowrap
+        // link text must not shrink below its own width.
+        let dom = parse_html(
+            r#"<div class="row"><a class="l">Home</a><a class="l">Contact</a><a class="l">Standards</a></div>"#,
+        );
+        let sheet = Stylesheet::parse(
+            ".row { display: flex; width: 120px; } .l { white-space: nowrap; flex: 1; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let links: Vec<_> = tree
+            .boxes
+            .iter()
+            .filter(|b| b.dom.is_some_and(|id| dom.tag(id) == Some("a")))
+            .collect();
+        assert_eq!(links.len(), 3);
+        for link in &links {
+            let glyph_right = tree
+                .boxes
+                .iter()
+                .filter(|b| b.parent == link.dom)
+                .flat_map(|b| b.glyphs.iter().map(|g| g.x + g.advance))
+                .fold(0.0f32, f32::max);
+            assert!(
+                glyph_right > 0.0,
+                "link glyphs shaped; boxes: {:?}",
+                tree.boxes
+                    .iter()
+                    .map(|b| (b.dom, b.parent, b.x, b.width, b.glyphs.len()))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                link.x + link.width >= glyph_right - 0.5,
+                "link box {}..{} clips glyphs ending at {glyph_right}",
+                link.x,
+                link.x + link.width
+            );
+        }
     }
 
     #[test]
