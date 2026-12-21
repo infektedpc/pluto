@@ -151,8 +151,21 @@ pub const NEW_TAB_URL: &str = "about:newtab";
 /// install, and reachable by typing `about:welcome`.
 pub const WELCOME_URL: &str = "about:welcome";
 /// The address bar's widget id, so opening a new tab can focus
-/// it for immediate typing (Erin, 2026-12-21).
-const ADDRESS_INPUT_ID: &str = "address-input";
+/// it for immediate typing (Erin, 2026-12-21). Deliberately a
+/// *unique* id, never a custom/named one: the input lives
+/// inside a `lazy` widget, and iced's named-state harvest
+/// (`Tree::take_all_named`) steals a named descendant's state
+/// every build — when the lazy hash is unchanged the child is
+/// never re-diffed to restore it, and the next diff downcasts
+/// the wrong state ("Downcast widget state", tree.rs, on-box
+/// 2026-12-21). A unique id is positional, so the state stays
+/// in the tree where the lazy widget expects it.
+fn address_input_id() -> cosmic::iced::core::widget::Id {
+    static ID: std::sync::OnceLock<cosmic::iced::core::widget::Id> =
+        std::sync::OnceLock::new();
+    ID.get_or_init(cosmic::iced::core::widget::Id::unique)
+        .clone()
+}
 
 /// A tab's renderer sandbox state (record 125, M10 Rec 3),
 /// derived from the child's `SandboxReport`, the in-process
@@ -2071,7 +2084,7 @@ impl PlutoBrowser {
         self.menu_open = false;
         self.tab_preview = None;
         self.new_tab(NEW_TAB_URL.to_string());
-        Self::focus_text_input(ADDRESS_INPUT_ID)
+        Self::focus_widget(address_input_id())
     }
 
     /// The 5 tiles shown: user tiles first, then most-visited
@@ -2461,8 +2474,14 @@ impl PlutoBrowser {
     /// (only `TextInput::focus(&mut self)`), so the operation
     /// is built directly via `Task::widget`.
     fn focus_text_input(id: &'static str) -> Task<Message> {
+        Self::focus_widget(id.into())
+    }
+
+    fn focus_widget(
+        id: cosmic::iced::core::widget::Id,
+    ) -> Task<Message> {
         cosmic::iced::runtime::task::widget(
-            cosmic::iced::core::widget::operation::focusable::focus(id.into()),
+            cosmic::iced::core::widget::operation::focusable::focus(id),
         )
     }
 
@@ -9809,7 +9828,7 @@ impl Application for PlutoBrowser {
         // A startup new-tab page focuses the address bar,
         // ready to type, like a user-opened new tab.
         let focus_task = if app.active().is_new_tab() {
-            Self::focus_text_input(ADDRESS_INPUT_ID)
+            Self::focus_widget(address_input_id())
         } else {
             Task::none()
         };
@@ -13550,15 +13569,16 @@ impl Application for PlutoBrowser {
                         active.progress,
                         self.address_glow_fade,
                     ) * 1000.0) as u32,
+                    address_input_id(),
                 ),
-                |(url, permille)| {
+                |(url, permille, input_id)| {
                     let go = widget::button::icon(bundled_icon(include_bytes!(
                         "../assets/icons/go-symbolic.svg"
                     )))
                     .class(icon_button_style())
                     .on_press(Message::Navigate);
                     widget::text_input("Enter URL...", url.clone())
-                        .id(ADDRESS_INPUT_ID.into())
+                        .id(input_id.clone())
                         .on_input(Message::UrlChanged)
                         .on_submit(|_| Message::Navigate)
                         .style(address_bar_style(*permille as f32 / 1000.0))
@@ -15339,6 +15359,48 @@ mod tests {
         let _ = app.update(Message::WindowResized(1600.0, 900.0));
         assert!(app.address_glow_fade.is_none());
         assert_eq!(app.window_size, (1600.0, 900.0));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    // 2026-12-21 on-box: startup panic "Downcast widget state"
+    // (iced tree.rs) after the address bar went lazy. Mirror
+    // UserInterface::build (harvest named state, diff) over the
+    // whole shell view across glow ticks — fill changing and
+    // fill steady — the lazy address bar must survive both.
+    #[test]
+    fn lazy_address_bar_survives_repeated_view_diffs() {
+        let (dir, home, mut app) = test_shell("lazy-address-bar");
+        app.active_mut().progress = Some((10, Some(100)));
+        let mut tree = {
+            let mut element = app.view();
+            let mut tree =
+                cosmic::iced::core::widget::Tree::new(element.as_widget());
+            tree.diff(element.as_widget_mut());
+            tree
+        };
+        for step in 0..8 {
+            // Alternate steady fill (lazy hash unchanged) with
+            // advancing progress/fade (hash changes).
+            if step % 2 == 1 {
+                app.active_mut().progress =
+                    Some((10 + step * 10, Some(100)));
+            }
+            if step == 6 {
+                app.active_mut().progress = None;
+                app.address_glow_fade = Some(0.1);
+            }
+            cosmic::iced::core::widget::tree::NAMED.with(|named| {
+                *named.borrow_mut() = tree.take_all_named();
+            });
+            {
+                let mut element = app.view();
+                tree.diff(element.as_widget_mut());
+            }
+            cosmic::iced::core::widget::tree::NAMED.with(|named| {
+                named.borrow_mut().clear();
+            });
+        }
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
