@@ -63,15 +63,15 @@
 
 use crate::canvas::is_video_blob_id;
 use crate::glyph_key::font_id_map;
-use crate::path::VectorVertex;
 use crate::image::{IMAGE_CACHE_BYTE_CAP, build_mip_chain, mip_chain_bytes, mip_level_for_scale};
+use crate::path::VectorVertex;
 use crate::perf::{self, SpanKind};
 use crate::{
     DecodedImage, DisplayItem, DisplayList, PaintGlyph, Resource, ResourceId, ResourceTable,
     scale_radii, transform_rect,
 };
-use pluto_css::Affine;
 use cosmic_text::{FontSystem, SwashCache, SwashContent};
+use pluto_css::Affine;
 use pluto_css::{FilterFunction, ResolvedClipShape, ResolvedCorners};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -494,6 +494,16 @@ fn image_fs(in: ImageOut) -> @location(0) vec4<f32> {
     let a = texel.a * in.color.a * clip_coverage(in.page);
     if (a <= 0.0) { discard; }
     return vec4<f32>(texel.rgb, a);
+}
+
+// CSS mask tile (2026-12-20): rgb is the element's background
+// colour (the vertex colour), alpha is the mask texel's alpha.
+@fragment
+fn mask_fs(in: ImageOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(tex, tex_sampler, in.uv);
+    let a = texel.a * in.color.a * clip_coverage(in.page);
+    if (a <= 0.0) { discard; }
+    return vec4<f32>(in.color.rgb, a);
 }
 "#;
 
@@ -1479,8 +1489,8 @@ pub fn polygon_clip_sdf(p: [f32; 2], points: &[[f32; 2]], even_odd: bool) -> f32
         let b = points[(i + 1) % points.len()];
         let ab = [b[0] - a[0], b[1] - a[1]];
         let denom = ab[0] * ab[0] + ab[1] * ab[1];
-        let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / denom.max(1e-12))
-            .clamp(0.0, 1.0);
+        let t =
+            (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / denom.max(1e-12)).clamp(0.0, 1.0);
         let q = [a[0] + ab[0] * t, a[1] + ab[1] * t];
         min_d = min_d.min(((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt());
         if (a[1] > p[1]) != (b[1] > p[1]) {
@@ -1500,11 +1510,7 @@ pub fn polygon_clip_sdf(p: [f32; 2], points: &[[f32; 2]], even_odd: bool) -> f32
     } else {
         winding != 0
     };
-    if inside {
-        -min_d
-    } else {
-        min_d
-    }
+    if inside { -min_d } else { min_d }
 }
 
 /// The signed distance from `p` to an ellipse (record 113),
@@ -1513,10 +1519,7 @@ pub fn polygon_clip_sdf(p: [f32; 2], points: &[[f32; 2]], even_odd: bool) -> f32
 /// rect is already empty there; this is the defensive branch).
 pub fn ellipse_clip_sdf(p: [f32; 2], center: [f32; 2], radii: [f32; 2]) -> f32 {
     let rr = [radii[0].max(1e-6), radii[1].max(1e-6)];
-    let q = [
-        (p[0] - center[0]) / rr[0],
-        (p[1] - center[1]) / rr[1],
-    ];
+    let q = [(p[0] - center[0]) / rr[0], (p[1] - center[1]) / rr[1]];
     ((q[0] * q[0] + q[1] * q[1]).sqrt() - 1.0) * rr[0].min(rr[1])
 }
 
@@ -1652,11 +1655,7 @@ fn rounded_vertices_for(
 /// degenerate inner rect (widths covering the whole box) collapses
 /// to a zero-area rect at the box origin, so the ring fills the
 /// box. Transform handling mirrors `rounded_vertices_for`.
-fn border_vertices_for(
-    item: &DisplayItem,
-    transform: &Affine,
-    opacity: f32,
-) -> Vec<BorderVertex> {
+fn border_vertices_for(item: &DisplayItem, transform: &Affine, opacity: f32) -> Vec<BorderVertex> {
     let DisplayItem::Border {
         x,
         y,
@@ -1701,41 +1700,38 @@ fn border_vertices_for(
         (width - wl - wr).max(0.0),
         (height - wt - wb).max(0.0),
     ];
-    let (inner, inner_radii_a, inner_radii_b) =
-        if inner_local[2] <= 0.0 || inner_local[3] <= 0.0 {
-            // Degenerate: the ring fills the box.
-            (
-                transform_rect([*x, *y, 0.0, 0.0], transform),
-                [0.0; 4],
-                [0.0; 4],
-            )
-        } else {
-            let shrink = |r: (f32, f32), dw: f32, dh: f32| {
-                ((r.0 - dw).max(0.0), (r.1 - dh).max(0.0))
-            };
-            let inner_radii = ResolvedCorners {
-                top_left: shrink(radii.top_left, wl, wt),
-                top_right: shrink(radii.top_right, wr, wt),
-                bottom_right: shrink(radii.bottom_right, wr, wb),
-                bottom_left: shrink(radii.bottom_left, wl, wb),
-            };
-            let scaled_inner = scale_radii(inner_radii, transform);
-            (
-                transform_rect(inner_local, transform),
-                [
-                    scaled_inner.top_left.0,
-                    scaled_inner.top_left.1,
-                    scaled_inner.top_right.0,
-                    scaled_inner.top_right.1,
-                ],
-                [
-                    scaled_inner.bottom_right.0,
-                    scaled_inner.bottom_right.1,
-                    scaled_inner.bottom_left.0,
-                    scaled_inner.bottom_left.1,
-                ],
-            )
+    let (inner, inner_radii_a, inner_radii_b) = if inner_local[2] <= 0.0 || inner_local[3] <= 0.0 {
+        // Degenerate: the ring fills the box.
+        (
+            transform_rect([*x, *y, 0.0, 0.0], transform),
+            [0.0; 4],
+            [0.0; 4],
+        )
+    } else {
+        let shrink = |r: (f32, f32), dw: f32, dh: f32| ((r.0 - dw).max(0.0), (r.1 - dh).max(0.0));
+        let inner_radii = ResolvedCorners {
+            top_left: shrink(radii.top_left, wl, wt),
+            top_right: shrink(radii.top_right, wr, wt),
+            bottom_right: shrink(radii.bottom_right, wr, wb),
+            bottom_left: shrink(radii.bottom_left, wl, wb),
         };
+        let scaled_inner = scale_radii(inner_radii, transform);
+        (
+            transform_rect(inner_local, transform),
+            [
+                scaled_inner.top_left.0,
+                scaled_inner.top_left.1,
+                scaled_inner.top_right.0,
+                scaled_inner.top_right.1,
+            ],
+            [
+                scaled_inner.bottom_right.0,
+                scaled_inner.bottom_right.1,
+                scaled_inner.bottom_left.0,
+                scaled_inner.bottom_left.1,
+            ],
+        )
+    };
     let c = dim(*color, opacity);
     let quad = |pos: [f32; 2]| BorderVertex {
         pos: xform(pos, transform),
@@ -1761,13 +1757,17 @@ fn border_vertices_for(
 /// fragment evaluates against. Outer shadows cover the shape (the
 /// box expanded by spread, translated by the offset) inflated by
 /// (quad, shape, shape radii, pad, pad radii) of a shadow.
-type ShadowGeometry = ([f32; 4], [f32; 4], ResolvedCorners, [f32; 4], ResolvedCorners);
+type ShadowGeometry = (
+    [f32; 4],
+    [f32; 4],
+    ResolvedCorners,
+    [f32; 4],
+    ResolvedCorners,
+);
 
 /// `~3σ` of blur falloff; inset shadows cover exactly the padding
 /// box. Pure: unit-tested.
-fn shadow_geometry(
-    item: &DisplayItem,
-) -> Option<ShadowGeometry> {
+fn shadow_geometry(item: &DisplayItem) -> Option<ShadowGeometry> {
     let DisplayItem::BoxShadow {
         x,
         y,
@@ -1795,12 +1795,7 @@ fn shadow_geometry(
             (width - 2.0 * spread).max(0.0),
             (height - 2.0 * spread).max(0.0),
         ];
-        let shape = [
-            shape[0] + offset_x,
-            shape[1] + offset_y,
-            shape[2],
-            shape[3],
-        ];
+        let shape = [shape[0] + offset_x, shape[1] + offset_y, shape[2], shape[3]];
         let shrink = |r: (f32, f32)| ((r.0 - spread).max(0.0), (r.1 - spread).max(0.0));
         let shape_radii = ResolvedCorners {
             top_left: shrink(radii.top_left),
@@ -1837,12 +1832,11 @@ fn shadow_geometry(
 /// exact transformed corners, so the fragment only ever runs
 /// inside the true shape). The colour rides the group opacity
 /// (M6 Phase 2, Rec 6).
-fn shadow_vertices_for(
-    item: &DisplayItem,
-    transform: &Affine,
-    opacity: f32,
-) -> Vec<ShadowVertex> {
-    let DisplayItem::BoxShadow { color, blur, inset, .. } = item else {
+fn shadow_vertices_for(item: &DisplayItem, transform: &Affine, opacity: f32) -> Vec<ShadowVertex> {
+    let DisplayItem::BoxShadow {
+        color, blur, inset, ..
+    } = item
+    else {
         return Vec::new();
     };
     let Some((quad, shape, shape_radii, pad, pad_radii)) = shadow_geometry(item) else {
@@ -1917,6 +1911,9 @@ enum RunKind {
     /// the colour-glyph pipeline sampling the colour atlas.
     ColourGlyph,
     Image,
+    /// CSS mask tiles: same vertex layout/buffer as `Image`, the
+    /// mask fragment (colour × texel alpha).
+    MaskImage,
     Rounded,
     Shadow,
     /// Border rings: outer coverage minus inner coverage.
@@ -1992,7 +1989,7 @@ fn clip_uniform_data(tests: &[ClipTest]) -> ClipUniformData {
                     _pad: 0,
                     points: widened,
                 }
-            },
+            }
             ClipTest::Ellipse { cx, cy, rx, ry } => ClipSlotData {
                 rect: [*cx, *cy, *rx, *ry],
                 radii_a: [0.0; 4],
@@ -2036,12 +2033,7 @@ fn scissor_physical(
     if x1 <= x0 || y1 <= y0 {
         None
     } else {
-        Some((
-            x0 as u32,
-            y0 as u32,
-            (x1 - x0) as u32,
-            (y1 - y0) as u32,
-        ))
+        Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
     }
 }
 
@@ -2132,11 +2124,13 @@ fn make_buffer<T: bytemuck::Pod>(
     if vertices.is_empty() {
         None
     } else {
-        Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        }))
+        Some(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+        )
     }
 }
 
@@ -2530,6 +2524,11 @@ impl Default for GlyphAtlas {
 struct ImageEntryMeta {
     bytes: usize,
     mip_levels: u32,
+    /// Uploaded texture dimensions: a resource id reused at a
+    /// different size (deterministic canvas/video/svg blob ids
+    /// across pages/tabs) must re-upload, not sample the old
+    /// texture at the new size (black/wrong blocks).
+    dimensions: (u32, u32),
     last_used: u64,
     dirty: bool,
     frames_advanced: u32,
@@ -2574,6 +2573,16 @@ impl ImageTextureCache {
         self.entries.contains_key(&id)
     }
 
+    fn dimensions(&self, id: ResourceId) -> Option<(u32, u32)> {
+        self.entries.get(&id).map(|entry| entry.dimensions)
+    }
+
+    fn set_dimensions(&mut self, id: ResourceId, dimensions: (u32, u32)) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.dimensions = dimensions;
+        }
+    }
+
     fn mip_levels(&self, id: ResourceId) -> Option<u32> {
         self.entries.get(&id).map(|entry| entry.mip_levels)
     }
@@ -2597,6 +2606,10 @@ impl ImageTextureCache {
             ImageEntryMeta {
                 bytes,
                 mip_levels,
+                dimensions: self
+                    .entries
+                    .get(&id)
+                    .map_or((0, 0), |old| old.dimensions),
                 last_used: self.generation,
                 dirty: false,
                 frames_advanced: self.entries.get(&id).map_or(0, |old| old.frames_advanced),
@@ -2732,14 +2745,7 @@ fn rect_vertices_for(item: &DisplayItem, transform: &Affine, opacity: f32) -> Ve
         let c = dim(*color, opacity);
         let mut verts: Vec<RectVertex> = Vec::with_capacity(24);
         let quad = |x0: f32, y0: f32, x1: f32, y1: f32, verts: &mut Vec<RectVertex>| {
-            for (px, py) in [
-                (x0, y0),
-                (x1, y0),
-                (x0, y1),
-                (x1, y0),
-                (x1, y1),
-                (x0, y1),
-            ] {
+            for (px, py) in [(x0, y0), (x1, y0), (x0, y1), (x1, y0), (x1, y1), (x0, y1)] {
                 verts.push(RectVertex {
                     pos: xform([px, py], transform),
                     color: c,
@@ -2859,11 +2865,7 @@ fn vector_vertices_for(
 /// effective group opacity (M6 Phase 2, Rec 6) — and `transform`
 /// is the current page transform (Rec 7), applied to the quad's
 /// corners so a rotated image stays a rotated quad.
-fn image_vertices_for(
-    item: &DisplayItem,
-    color: [f32; 4],
-    transform: &Affine,
-) -> Vec<ImageVertex> {
+fn image_vertices_for(item: &DisplayItem, color: [f32; 4], transform: &Affine) -> Vec<ImageVertex> {
     let (x, y, width, height) = match item {
         DisplayItem::Image {
             x,
@@ -2873,6 +2875,13 @@ fn image_vertices_for(
             ..
         }
         | DisplayItem::Blob {
+            x,
+            y,
+            width,
+            height,
+            ..
+        }
+        | DisplayItem::MaskedImage {
             x,
             y,
             width,
@@ -3014,19 +3023,13 @@ fn canvas_rect(item: &DisplayItem, scroll: (f32, f32)) -> DisplayItem {
 
 /// Upload one glyph's alpha mask into the atlas texture, padding rows to
 /// the 256-byte alignment `queue.write_texture` requires.
-fn upload_glyph(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    rect: AtlasRect,
-    data: &[u8],
-) {
+fn upload_glyph(queue: &wgpu::Queue, texture: &wgpu::Texture, rect: AtlasRect, data: &[u8]) {
     let w = rect.w as usize;
     let h = rect.h as usize;
     let padded = w.div_ceil(ROW_ALIGNMENT) * ROW_ALIGNMENT;
     let mut bytes = vec![0u8; padded * h];
     for row in 0..h {
-        bytes[row * padded..row * padded + w]
-            .copy_from_slice(&data[row * w..(row + 1) * w]);
+        bytes[row * padded..row * padded + w].copy_from_slice(&data[row * w..(row + 1) * w]);
     }
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -3163,12 +3166,7 @@ fn snap_edge(edge: f32, translate: f32, scroll: f32, scale: f32) -> f32 {
 /// from collapsing below one device px when it was at least
 /// half a device px (a hairline divider stays visible, crisp,
 /// instead of blurring across two rows or vanishing).
-fn snap_rect(
-    rect: [f32; 4],
-    translate: (f32, f32),
-    scroll: (f32, f32),
-    scale: f32,
-) -> [f32; 4] {
+fn snap_rect(rect: [f32; 4], translate: (f32, f32), scroll: (f32, f32), scale: f32) -> [f32; 4] {
     let [x, y, w, h] = rect;
     let x0 = snap_edge(x, translate.0, scroll.0, scale);
     let mut x1 = snap_edge(x + w, translate.0, scroll.0, scale);
@@ -3238,10 +3236,7 @@ fn snap_item(
                 (ix0 - outer[0]).max(0.0),
             ];
             for i in 0..4 {
-                if widths[i] > 0.0
-                    && widths[i] * scale >= 0.5
-                    && snapped_widths[i] <= 0.0
-                {
+                if widths[i] > 0.0 && widths[i] * scale >= 0.5 && snapped_widths[i] <= 0.0 {
                     snapped_widths[i] = 1.0 / scale;
                 }
             }
@@ -3293,7 +3288,61 @@ fn snap_item(
     }
 }
 
-type PreparedIdentity = (usize, (f32, f32), (f32, f32), u32);
+/// Identity of the last prepared frame for the clean-skip
+/// check. This used to be the display list's address, which is
+/// unsound three ways, all seen as scroll ghosting/black blocks
+/// on mozilla.org: a compositing update patches the active list
+/// in place (`Arc::make_mut` with no frame in flight — same
+/// address, new transform/opacity, skipped); a new list can
+/// reuse a freed list's address at the same scroll; and the
+/// resource table can swap under the same list (an image
+/// landing) without the address changing. So identity is the
+/// list's contents (cloned once per rebuild, compared per
+/// frame — far cheaper than rebuilding vertex buffers) plus a
+/// fingerprint of the resource table (id, dimensions, pixel
+/// buffer identity + sampled hash).
+struct PreparedFrame {
+    list: DisplayList,
+    resources: Vec<(ResourceId, u32, u32, usize, usize, u64)>,
+    viewport: (f32, f32),
+    scroll: (f32, f32),
+    scale_bits: u32,
+}
+
+fn resources_fingerprint(
+    resources: &ResourceTable,
+) -> Vec<(ResourceId, u32, u32, usize, usize, u64)> {
+    let mut out: Vec<_> = resources
+        .resources
+        .iter()
+        .map(|(id, resource)| {
+            let crate::Resource::Image {
+                width,
+                height,
+                rgba,
+            } = resource;
+            // Sampled FNV-1a: catches a same-size pixel swap
+            // under a reused allocation without hashing whole
+            // images every frame.
+            let step = (rgba.len() / 1024).max(1);
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for &b in rgba.iter().step_by(step) {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            (
+                *id,
+                *width,
+                *height,
+                rgba.as_ptr() as usize,
+                rgba.len(),
+                hash,
+            )
+        })
+        .collect();
+    out.sort_by_key(|entry| entry.0 .0);
+    out
+}
 
 pub struct PaintRenderer {
     rect_pipeline: wgpu::RenderPipeline,
@@ -3306,6 +3355,7 @@ pub struct PaintRenderer {
     /// as the mask glyph pipeline, sampling the colour atlas.
     colour_glyph_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
+    mask_pipeline: wgpu::RenderPipeline,
     /// Rounded-rect fill pipeline (Stage 8 Rec 4): the fragment
     /// evaluates the rounded-box SDF for coverage.
     rounded_pipeline: wgpu::RenderPipeline,
@@ -3409,10 +3459,10 @@ pub struct PaintRenderer {
     /// Byte-capped LRU + frame-dirty bookkeeping for the GPU image
     /// cache (Stage 8 Rec 12).
     image_meta: ImageTextureCache,
-    /// Identity of the last list `prepare` built for: (list
-    /// address, viewport, scroll). A repeat `prepare` with the
-    /// same identity is a clean skip — no rebuild, no re-encode.
-    last_prepared: Option<PreparedIdentity>,
+    /// Identity of the last frame `prepare` built (see
+    /// [`PreparedFrame`]). A repeat `prepare` with the same
+    /// identity is a clean skip — no rebuild, no re-encode.
+    last_prepared: Option<PreparedFrame>,
     viewport: (f32, f32),
     /// Display scale last written to the uniform (device px
     /// per list px; see `prepare_scaled`).
@@ -3610,12 +3660,11 @@ impl PaintRenderer {
         });
         // The rect pipeline needs only group 0 (uniform + clip).
         // The rounded and shadow pipelines share this layout.
-        let rect_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("pluto rect pipeline layout"),
-                bind_group_layouts: &[&uniform_bind_group_layout],
-                immediate_size: 0,
-            });
+        let rect_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pluto rect pipeline layout"),
+            bind_group_layouts: &[&uniform_bind_group_layout],
+            immediate_size: 0,
+        });
         // Each shader is the shared clip snippet (SDF + erf
         // helpers) plus its own body; `concat!` only accepts
         // literals, so the combination is a `format!`.
@@ -3914,6 +3963,59 @@ impl PaintRenderer {
             cache: None,
         });
 
+        // Mask pipeline (2026-12-20): the image pipeline with the
+        // mask fragment — same layout, vertex state, blending.
+        let mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pluto mask pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("image_vs"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ImageVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 2,
+                        },
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("mask_fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         // Record 115: the backdrop texture/sampler/uniform
         // layout — group 0 of the blur pipeline, group 1 of the
         // composite pipeline. One layout for both: the blur
@@ -3959,12 +4061,11 @@ impl PaintRenderer {
             label: Some("pluto backdrop blur shader"),
             source: wgpu::ShaderSource::Wgsl(BLUR_WGSL_BODY.into()),
         });
-        let blur_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("pluto backdrop blur pipeline layout"),
-                bind_group_layouts: &[&backdrop_tex_layout],
-                immediate_size: 0,
-            });
+        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pluto backdrop blur pipeline layout"),
+            bind_group_layouts: &[&backdrop_tex_layout],
+            immediate_size: 0,
+        });
         let blur_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pluto backdrop blur pipeline"),
             layout: Some(&blur_pipeline_layout),
@@ -4003,9 +4104,7 @@ impl PaintRenderer {
         // so it keeps alpha blending.
         let composite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pluto backdrop composite shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{CLIP_WGSL}{COMPOSITE_WGSL_BODY}").into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(format!("{CLIP_WGSL}{COMPOSITE_WGSL_BODY}").into()),
         });
         let composite_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4013,37 +4112,36 @@ impl PaintRenderer {
                 bind_group_layouts: &[&uniform_bind_group_layout, &backdrop_tex_layout],
                 immediate_size: 0,
             });
-        let composite_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("pluto backdrop composite pipeline"),
-                layout: Some(&composite_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &composite_shader,
-                    entry_point: Some("composite_vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &composite_shader,
-                    entry_point: Some("composite_fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pluto backdrop composite pipeline"),
+            layout: Some(&composite_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &composite_shader,
+                entry_point: Some("composite_vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &composite_shader,
+                entry_point: Some("composite_fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
 
         // Rounded-rect fills (Stage 8 Rec 4): the rect + radii
         // ride per vertex; the fragment evaluates the SDF for
@@ -4287,6 +4385,7 @@ impl PaintRenderer {
             glyph_pipeline,
             colour_glyph_pipeline,
             image_pipeline,
+            mask_pipeline,
             rounded_pipeline,
             shadow_pipeline,
             border_pipeline,
@@ -4455,43 +4554,48 @@ impl PaintRenderer {
         // FontSystem before glyph lookup; syncing invalidates the
         // clean-skip identity when faces land.
         self.sync_web_fonts();
-        // Clean skip (Stage 8 Rec 1/5): the same list, viewport,
-        // and scroll as last time paints nothing new — the buffers
-        // and runs from the last prepare stay valid.
-        let identity = (
-            list as *const DisplayList as usize,
+        // Clean skip (Stage 8 Rec 1/5): the same list, resources,
+        // viewport, and scroll as last time paints nothing new —
+        // the buffers and runs from the last prepare stay valid.
+        // Identity is the list's content generation, NOT its
+        // address (2026-12-20): a new list reusing a freed list's
+        // address clean-skipped into the old buffers (scroll
+        // ghosting / black blocks), and an in-place compositing
+        // patch at the same address never repainted. Generation
+        // is fresh per build/decode and bumped on in-place
+        // mutation; the cloned list in `PreparedFrame` carries
+        // the generation it was prepared at (`list.2`, excluded
+        // from `DisplayList` equality, so it is compared
+        // explicitly). Content equality and the resources
+        // fingerprint are required too: they catch a direct `.0`
+        // mutation that skipped the generation bump and a
+        // resource-table swap under the same list (an image
+        // landing), neither of which generation alone sees.
+        let fingerprint = resources_fingerprint(resources);
+        if let Some(last) = &self.last_prepared
+            && last.list.2 == list.2
+            && last.list == *list
+            && last.resources == fingerprint
+            && last.viewport == viewport
+            && last.scroll == scroll
+            && last.scale_bits == scale.to_bits()
+        {
+            if let Ok(mut counters) = perf::global().lock() {
+                counters.frames_clean_skipped += 1;
+            }
+            return;
+        }
+        // No empty-damage early-out: clearing the runs left the
+        // LoadOp::Load target showing the previous frame (or
+        // black swapchain) — ghosting. Every prepare builds a
+        // full frame over a viewport background quad below.
+        self.last_prepared = Some(PreparedFrame {
+            list: list.clone(),
+            resources: fingerprint,
             viewport,
             scroll,
-            scale.to_bits(),
-        );
-        if self.last_prepared == Some(identity) {
-            if let Ok(mut counters) = perf::global().lock() {
-                counters.frames_clean_skipped += 1;
-            }
-            return;
-        }
-        // An empty damage rect paints nothing new either: clear
-        // the runs so the old frame stops drawing, and skip.
-        if let Some(damage) = list.1
-            && damage.is_empty()
-        {
-            self.last_prepared = Some(identity);
-            self.runs.clear();
-            self.backdrops.clear();
-            self.blit_buffer = None;
-            self.rect_buffer = None;
-            self.vector_buffer = None;
-            self.glyph_buffer = None;
-            self.image_buffer = None;
-            self.rounded_buffer = None;
-            self.shadow_buffer = None;
-            self.border_buffer = None;
-            if let Ok(mut counters) = perf::global().lock() {
-                counters.frames_clean_skipped += 1;
-            }
-            return;
-        }
-        self.last_prepared = Some(identity);
+            scale_bits: scale.to_bits(),
+        });
 
         if viewport != self.viewport || scroll != self.scroll || scale != self.scale {
             self.viewport = viewport;
@@ -4515,8 +4619,12 @@ impl PaintRenderer {
         // onto the page the viewport shows. Items are culled
         // against this (not [0,0,vw,vh] — the page scrolls).
         let visible: [f32; 4] = [scroll.0, scroll.1, viewport.0, viewport.1];
-        let damage_rect: Option<[f32; 4]> =
-            list.1.map(|d| [d.x, d.y, d.width, d.height]);
+        // Damage does NOT scissor runs: the frame repaints the
+        // whole viewport (background quad + canvas, LoadOp::Load
+        // target), so scissoring clipped content to the damage
+        // rect erased it wherever damage fell short of the
+        // visible region — black/blank blocks while scrolling.
+        // Damage remains the compositor's scroll-extent signal.
 
         let mut rect_vertices: Vec<RectVertex> = Vec::new();
         let mut vector_vertices: Vec<RectVertex> = Vec::new();
@@ -4578,13 +4686,13 @@ impl PaintRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::Buffer::as_entire_binding(
-                        &device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    resource: wgpu::Buffer::as_entire_binding(&device.create_buffer_init(
+                        &wgpu::util::BufferInitDescriptor {
                             label: Some("pluto clip uniform"),
                             contents: bytemuck::cast_slice(&[empty_data]),
                             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        }),
-                    ),
+                        },
+                    )),
                 },
             ],
         }));
@@ -4602,6 +4710,38 @@ impl PaintRenderer {
         self.mask_atlas.begin_frame();
         self.colour_atlas.begin_frame();
         self.image_meta.begin_frame();
+
+        // Full-viewport background first, always: `render` loads
+        // the target (shell chrome shares it), so any pixel the
+        // list does not cover — an empty list, a canvas smaller
+        // than the widget after a resize, overscroll past the
+        // page end — otherwise shows the previous frame's ghost
+        // or the black swapchain. The list's own canvas fill
+        // (item 0) paints over this; white is the browser
+        // default canvas.
+        {
+            let bg = DisplayItem::FillRect {
+                x: scroll.0,
+                y: scroll.1,
+                width: viewport.0,
+                height: viewport.1,
+                color: [1.0, 1.0, 1.0, 1.0],
+            };
+            let first = rect_vertices.len() as u32;
+            let verts = rect_vertices_for(&bg, &Affine::identity(), 1.0);
+            let count = verts.len() as u32;
+            rect_vertices.extend(verts);
+            extend_run(
+                &mut runs,
+                RunKind::Rect,
+                clip_index,
+                None,
+                first,
+                count,
+                None,
+                &mut merge_barrier,
+            );
+        }
 
         for (i, item) in list.0.iter().enumerate() {
             match item {
@@ -4677,12 +4817,7 @@ impl PaintRenderer {
                             idx
                         }
                     };
-                    scissor = rect.and_then(|r| {
-                        intersect_rect(r, visible).and_then(|r| match damage_rect {
-                            Some(d) => intersect_rect(r, d),
-                            None => Some(r),
-                        })
-                    });
+                    scissor = rect.and_then(|r| intersect_rect(r, visible));
                     continue;
                 }
                 DisplayItem::PopClip => {
@@ -4739,12 +4874,7 @@ impl PaintRenderer {
                             idx
                         }
                     };
-                    scissor = rect.and_then(|r| {
-                        intersect_rect(r, visible).and_then(|r| match damage_rect {
-                            Some(d) => intersect_rect(r, d),
-                            None => Some(r),
-                        })
-                    });
+                    scissor = rect.and_then(|r| intersect_rect(r, visible));
                     continue;
                 }
                 // M6 Phase 2 (Rec 7/6): the transform and opacity
@@ -4812,11 +4942,7 @@ impl PaintRenderer {
             // never culled — it is the viewport background.
             if i == 0 {
                 let first = rect_vertices.len() as u32;
-                let verts = rect_vertices_for(
-                    &canvas_rect(item, scroll),
-                    &Affine::identity(),
-                    1.0,
-                );
+                let verts = rect_vertices_for(&canvas_rect(item, scroll), &Affine::identity(), 1.0);
                 let count = verts.len() as u32;
                 rect_vertices.extend(verts);
                 if count > 0 {
@@ -4828,7 +4954,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
-                    &mut merge_barrier,
+                        &mut merge_barrier,
                     );
                 }
                 continue;
@@ -4869,7 +4995,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
-                    &mut merge_barrier,
+                        &mut merge_barrier,
                     );
                 }
                 DisplayItem::RoundedRect { .. } => {
@@ -4891,14 +5017,13 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
-                    &mut merge_barrier,
+                        &mut merge_barrier,
                     );
                 }
                 DisplayItem::BoxShadow { .. } => {
                     has_content = true;
                     let first = shadow_vertices.len() as u32;
-                    let verts =
-                        shadow_vertices_for(item, &effective_transform, effective_opacity);
+                    let verts = shadow_vertices_for(item, &effective_transform, effective_opacity);
                     let count = verts.len() as u32;
                     shadow_vertices.extend(verts);
                     extend_run(
@@ -4909,7 +5034,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
-                    &mut merge_barrier,
+                        &mut merge_barrier,
                     );
                 }
                 DisplayItem::Border { .. } => {
@@ -4931,7 +5056,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
-                    &mut merge_barrier,
+                        &mut merge_barrier,
                     );
                 }
                 DisplayItem::VectorPath { vertices, .. } => {
@@ -4949,7 +5074,7 @@ impl PaintRenderer {
                         first,
                         count,
                         None,
-                    &mut merge_barrier,
+                        &mut merge_barrier,
                     );
                 }
                 DisplayItem::Glyphs { color, glyphs } => {
@@ -4961,8 +5086,7 @@ impl PaintRenderer {
                         // unresolvable key (a font the renderer
                         // never loaded) is skipped like a cache
                         // miss — never drawn wrong.
-                        let Some(mut cache_key) = glyph.key.to_cache_key(&self.font_ids)
-                        else {
+                        let Some(mut cache_key) = glyph.key.to_cache_key(&self.font_ids) else {
                             continue;
                         };
                         // Rasterize at device size: font size
@@ -5018,8 +5142,7 @@ impl PaintRenderer {
                             }
                             continue;
                         }
-                        let (gx0, gy0, gx1, gy1) =
-                            glyph_quad_scaled(glyph, placement, scale);
+                        let (gx0, gy0, gx1, gy1) = glyph_quad_scaled(glyph, placement, scale);
                         // The quad's corners through the current
                         // transform (Rec 7): a rotated glyph stays
                         // a rotated quad — the AABB alone would
@@ -5032,18 +5155,12 @@ impl PaintRenderer {
                             xform([gx0, gy1], &effective_transform),
                             xform([gx1, gy1], &effective_transform),
                         ];
-                        let min_x = corners
-                            .iter()
-                            .map(|c| c[0])
-                            .fold(f32::INFINITY, f32::min);
+                        let min_x = corners.iter().map(|c| c[0]).fold(f32::INFINITY, f32::min);
                         let max_x = corners
                             .iter()
                             .map(|c| c[0])
                             .fold(f32::NEG_INFINITY, f32::max);
-                        let min_y = corners
-                            .iter()
-                            .map(|c| c[1])
-                            .fold(f32::INFINITY, f32::min);
+                        let min_y = corners.iter().map(|c| c[1]).fold(f32::INFINITY, f32::min);
                         let max_y = corners
                             .iter()
                             .map(|c| c[1])
@@ -5163,11 +5280,13 @@ impl PaintRenderer {
                             first,
                             6,
                             None,
-                        &mut merge_barrier,
+                            &mut merge_barrier,
                         );
                     }
                 }
-                DisplayItem::Image { resource, .. } | DisplayItem::Blob { resource, .. } => {
+                DisplayItem::Image { resource, .. }
+                | DisplayItem::Blob { resource, .. }
+                | DisplayItem::MaskedImage { resource, .. } => {
                     has_content = true;
                     // Resolve the id in the resource table. A
                     // missing resource or mismatched pixels is
@@ -5196,11 +5315,14 @@ impl PaintRenderer {
                     // not be coarser than the tighter axis needs.
                     let (draw_width, draw_height) = match item {
                         DisplayItem::Image { width, height, .. }
-                        | DisplayItem::Blob { width, height, .. } => (*width, *height),
+                        | DisplayItem::Blob { width, height, .. }
+                        | DisplayItem::MaskedImage { width, height, .. } => (*width, *height),
                         _ => unreachable!("image branch"),
                     };
                     let scale = (draw_width / *width as f32).min(draw_height / *height as f32);
-                    if self.image_meta.is_dirty(*resource) {
+                    if self.image_meta.is_dirty(*resource)
+                        && self.image_meta.dimensions(*resource) == Some((*width, *height))
+                    {
                         // Animated frame advance (Rec 12): the
                         // table already holds the new frame's
                         // pixels, so re-upload just this image's
@@ -5217,7 +5339,9 @@ impl PaintRenderer {
                         }
                         self.image_meta.clear_dirty(*resource);
                         self.image_meta.touch(*resource);
-                    } else if !self.image_meta.contains(*resource) {
+                    } else if !self.image_meta.contains(*resource)
+                        || self.image_meta.dimensions(*resource) != Some((*width, *height))
+                    {
                         // First sight: build the mip chain, evict
                         // LRU textures not drawn this frame until
                         // it fits under the 64 MiB cap, then upload
@@ -5286,6 +5410,7 @@ impl PaintRenderer {
                             },
                         );
                         self.image_meta.register(*resource, chain_bytes, mip_levels);
+                        self.image_meta.set_dimensions(*resource, (*width, *height));
                     } else {
                         self.image_meta.touch(*resource);
                     }
@@ -5307,22 +5432,30 @@ impl PaintRenderer {
                     // the bind group out here.
                     let bind_group = bind_group.clone();
                     let first = image_vertices.len() as u32;
-                    let verts = image_vertices_for(
-                        item,
-                        [1.0, 1.0, 1.0, effective_opacity],
-                        &effective_transform,
-                    );
+                    // Mask tiles carry their background colour in
+                    // the vertex colour (alpha scaled by group
+                    // opacity); plain images are white/opacity.
+                    let (vertex_color, run_kind) = match item {
+                        DisplayItem::MaskedImage { color, .. } => {
+                            let mut c = *color;
+                            c[3] *= effective_opacity;
+                            (c, RunKind::MaskImage)
+                        }
+                        _ => ([1.0, 1.0, 1.0, effective_opacity], RunKind::Image),
+                    };
+                    let verts =
+                        image_vertices_for(item, vertex_color, &effective_transform);
                     let count = verts.len() as u32;
                     image_vertices.extend(verts);
                     extend_run(
                         &mut runs,
-                        RunKind::Image,
+                        run_kind,
                         clip_index,
                         scissor,
                         first,
                         count,
                         Some(bind_group),
-                    &mut merge_barrier,
+                        &mut merge_barrier,
                     );
                 }
                 // Record 115: the backdrop split point — every
@@ -5385,7 +5518,7 @@ impl PaintRenderer {
                 RunKind::Rect => rect_vertices.len() as u32,
                 RunKind::Vector => vector_vertices.len() as u32,
                 RunKind::Glyph | RunKind::ColourGlyph => glyph_vertices.len() as u32,
-                RunKind::Image => image_vertices.len() as u32,
+                RunKind::Image | RunKind::MaskImage => image_vertices.len() as u32,
                 RunKind::Rounded => rounded_vertices.len() as u32,
                 RunKind::Shadow => shadow_vertices.len() as u32,
                 RunKind::Border => border_vertices.len() as u32,
@@ -5411,7 +5544,7 @@ impl PaintRenderer {
                     RunKind::Vector => 1,
                     RunKind::Glyph => 2,
                     RunKind::ColourGlyph => 3,
-                    RunKind::Image => 4,
+                    RunKind::Image | RunKind::MaskImage => 4,
                     RunKind::Rounded => 5,
                     RunKind::Shadow => 6,
                     RunKind::Border => 7,
@@ -5482,21 +5615,21 @@ impl PaintRenderer {
                     color: [1.0; 4],
                 },
             ];
-            Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("pluto backdrop blit vertices"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            }))
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("pluto backdrop blit vertices"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            )
         };
         self.clip_groups = clip_groups;
         self.items_culled = culled;
         self.rect_buffer = make_buffer(device, "pluto rect vertices", &rect_vertices);
-        self.vector_buffer =
-            make_buffer(device, "pluto vector vertices", &vector_vertices);
+        self.vector_buffer = make_buffer(device, "pluto vector vertices", &vector_vertices);
         self.glyph_buffer = make_buffer(device, "pluto glyph vertices", &glyph_vertices);
         self.image_buffer = make_buffer(device, "pluto image vertices", &image_vertices);
-        self.rounded_buffer =
-            make_buffer(device, "pluto rounded vertices", &rounded_vertices);
+        self.rounded_buffer = make_buffer(device, "pluto rounded vertices", &rounded_vertices);
         self.shadow_buffer = make_buffer(device, "pluto shadow vertices", &shadow_vertices);
         self.border_buffer = make_buffer(device, "pluto border vertices", &border_vertices);
 
@@ -5505,14 +5638,12 @@ impl PaintRenderer {
             counters.frames_produced += 1;
             counters.items_culled = culled;
             counters.atlas_uploads = atlas_uploads;
-            counters.atlas_evictions =
-                self.mask_atlas.evictions() + self.colour_atlas.evictions();
+            counters.atlas_evictions = self.mask_atlas.evictions() + self.colour_atlas.evictions();
             counters.atlas_growths =
                 (self.mask_atlas.growths() + self.colour_atlas.growths()) as u64;
             counters.colour_atlas_uploads = colour_uploads;
             counters.colour_glyphs_skipped = self.colour_atlas_full_skips as u64;
-            counters.glyphs_skipped =
-                (self.atlas_full_skips + self.colour_atlas_full_skips) as u64;
+            counters.glyphs_skipped = (self.atlas_full_skips + self.colour_atlas_full_skips) as u64;
             counters.image_cache_evictions = self.image_meta.evictions();
             counters.image_cache_bytes = self.image_meta.bytes_used();
             counters.image_uploads = image_uploads;
@@ -5580,7 +5711,10 @@ impl PaintRenderer {
         } else {
             self.render_with_backdrops(encoder, target, widget, scale);
         }
-        perf::record_span(SpanKind::ShellEncode, started.elapsed().as_secs_f32() * 1000.0);
+        perf::record_span(
+            SpanKind::ShellEncode,
+            started.elapsed().as_secs_f32() * 1000.0,
+        );
     }
 
     /// Draw a slice of the prepared runs into an already-begun
@@ -5670,14 +5804,18 @@ impl PaintRenderer {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(range, 0..1);
                 }
-                RunKind::Image => {
+                RunKind::Image | RunKind::MaskImage => {
                     let Some(buffer) = &self.image_buffer else {
                         continue;
                     };
                     let Some(bind_group) = &run.image_bind_group else {
                         continue;
                     };
-                    pass.set_pipeline(&self.image_pipeline);
+                    pass.set_pipeline(if run.kind == RunKind::MaskImage {
+                        &self.mask_pipeline
+                    } else {
+                        &self.image_pipeline
+                    });
                     pass.set_bind_group(0, &self.clip_groups[run.clip], &[]);
                     pass.set_bind_group(1, bind_group, &[]);
                     pass.set_vertex_buffer(0, buffer.slice(..));
@@ -5738,10 +5876,7 @@ impl PaintRenderer {
         // Ensure the cached targets match the widget size.
         let (page_texture, temp_a, page_view, page_bind_group, temp_a_view, temp_b_view) = {
             let mut guard = self.backdrop_state.lock().unwrap();
-            if guard
-                .as_ref()
-                .is_none_or(|s| s.width != w || s.height != h)
-            {
+            if guard.as_ref().is_none_or(|s| s.width != w || s.height != h) {
                 *guard = Some(BackdropState::new(
                     &self.device,
                     &self.atlas_sampler,
@@ -6137,8 +6272,8 @@ impl PaintRenderer {
 mod tests {
     use super::*;
     use crate::DisplayItem;
-    use pluto_layout::{LayoutTree, Theme};
     use cosmic_text::{Attrs, Buffer, Metrics, Shaping};
+    use pluto_layout::{LayoutTree, Theme};
 
     #[test]
     fn aa_and_snap_follow_display_scale() {
@@ -6156,7 +6291,13 @@ mod tests {
             color: [0.0; 4],
         };
         match snap_item(&item, &Affine::identity(), (0.0, 0.0), 2.0) {
-            Some(DisplayItem::FillRect { x, y, width, height, .. }) => {
+            Some(DisplayItem::FillRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }) => {
                 assert_eq!((x, width), (10.5, 1.0));
                 assert_eq!((y, height), (5.0, 40.0));
             }
@@ -6172,7 +6313,14 @@ mod tests {
         };
         assert!(snap_item(&big, &Affine::identity(), (0.0, 0.0), 2.0).is_none());
         // Rotated transform never snaps.
-        let rot = Affine { a: 0.0, b: 1.0, c: -1.0, d: 0.0, e: 0.0, f: 0.0 };
+        let rot = Affine {
+            a: 0.0,
+            b: 1.0,
+            c: -1.0,
+            d: 0.0,
+            e: 0.0,
+            f: 0.0,
+        };
         assert!(snap_item(&item, &rot, (0.0, 0.0), 2.0).is_none());
         // Border ring: fractional origin, 1px widths at
         // scale 2 snap outer+inner to the 0.5 grid.
@@ -6307,8 +6455,14 @@ mod tests {
         assert_eq!(verts.len(), 6);
         // (10, 0) rotates to (0, 10); (30, 10) to (-10, 30).
         let pts: Vec<[f32; 2]> = verts.iter().map(|v| v.pos).collect();
-        assert!(pts.iter().any(|p| (p[0] - 0.0).abs() < 0.01 && (p[1] - 10.0).abs() < 0.01));
-        assert!(pts.iter().any(|p| (p[0] + 10.0).abs() < 0.01 && (p[1] - 30.0).abs() < 0.01));
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] - 0.0).abs() < 0.01 && (p[1] - 10.0).abs() < 0.01)
+        );
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] + 10.0).abs() < 0.01 && (p[1] - 30.0).abs() < 0.01)
+        );
         assert!(verts.iter().all(|v| v.color == [1.0, 0.0, 0.0, 0.5]));
         // Identity + full opacity reproduces the untransformed
         // vertices exactly.
@@ -6650,8 +6804,14 @@ mod tests {
         );
         assert_eq!(verts.len(), 6);
         let pts: Vec<[f32; 2]> = verts.iter().map(|v| v.pos).collect();
-        assert!(pts.iter().any(|p| (p[0] - 0.0).abs() < 0.01 && (p[1] - 10.0).abs() < 0.01));
-        assert!(pts.iter().any(|p| (p[0] + 10.0).abs() < 0.01 && (p[1] - 30.0).abs() < 0.01));
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] - 0.0).abs() < 0.01 && (p[1] - 10.0).abs() < 0.01)
+        );
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] + 10.0).abs() < 0.01 && (p[1] - 30.0).abs() < 0.01)
+        );
         assert!(verts.iter().all(|v| v.color == [1.0, 1.0, 1.0, 0.25]));
         // UVs are untouched by the transform.
         assert!(verts.iter().any(|v| v.uv == [0.0, 0.0]));
@@ -6685,8 +6845,14 @@ mod tests {
         );
         assert_eq!(verts.len(), 6);
         let pts: Vec<[f32; 2]> = verts.iter().map(|v| v.pos).collect();
-        assert!(pts.iter().any(|p| (p[0] - 0.0).abs() < 0.01 && (p[1] - 10.0).abs() < 0.01));
-        assert!(pts.iter().any(|p| (p[0] + 10.0).abs() < 0.01 && (p[1] - 30.0).abs() < 0.01));
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] - 0.0).abs() < 0.01 && (p[1] - 10.0).abs() < 0.01)
+        );
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] + 10.0).abs() < 0.01 && (p[1] - 30.0).abs() < 0.01)
+        );
         // Every vertex carries the same SDF rect (the AABB) and
         // the halved alpha. A pure rotation does not stretch the
         // radii (both axis stretches are 1), so they stay (8, 4).
@@ -6694,8 +6860,11 @@ mod tests {
             && (v.rect[1] - 10.0).abs() < 0.01
             && (v.rect[2] - 10.0).abs() < 0.01
             && (v.rect[3] - 20.0).abs() < 0.01));
-        assert!(verts.iter().all(|v| (v.radii_a[0] - 8.0).abs() < 0.01
-            && (v.radii_a[1] - 4.0).abs() < 0.01));
+        assert!(
+            verts
+                .iter()
+                .all(|v| (v.radii_a[0] - 8.0).abs() < 0.01 && (v.radii_a[1] - 4.0).abs() < 0.01)
+        );
         assert!(verts.iter().all(|v| v.color == [0.0, 0.0, 1.0, 0.5]));
         // A scale stretches the radii with it: 2x in x, 3x in y
         // turns (8, 4) into (16, 12), and the rect 20x10 at
@@ -6716,8 +6885,11 @@ mod tests {
             && (v.rect[1] - 0.0).abs() < 0.01
             && (v.rect[2] - 40.0).abs() < 0.01
             && (v.rect[3] - 30.0).abs() < 0.01));
-        assert!(scaled.iter().all(|v| (v.radii_a[0] - 16.0).abs() < 0.01
-            && (v.radii_a[1] - 12.0).abs() < 0.01));
+        assert!(
+            scaled
+                .iter()
+                .all(|v| (v.radii_a[0] - 16.0).abs() < 0.01 && (v.radii_a[1] - 12.0).abs() < 0.01)
+        );
     }
 
     #[test]
@@ -6753,8 +6925,14 @@ mod tests {
         assert_eq!(verts.len(), 6);
         let pts: Vec<[f32; 2]> = verts.iter().map(|v| v.pos).collect();
         // Blur 0, spread 0: the quad is the box (falloff 1px).
-        assert!(pts.iter().any(|p| (p[0] - 59.0).abs() < 0.01 && (p[1] - 79.0).abs() < 0.01));
-        assert!(pts.iter().any(|p| (p[0] - 161.0).abs() < 0.01 && (p[1] - 131.0).abs() < 0.01));
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] - 59.0).abs() < 0.01 && (p[1] - 79.0).abs() < 0.01)
+        );
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] - 161.0).abs() < 0.01 && (p[1] - 131.0).abs() < 0.01)
+        );
         assert!(verts.iter().all(|v| (v.shape[0] - 60.0).abs() < 0.01
             && (v.shape[1] - 80.0).abs() < 0.01
             && (v.shape[2] - 100.0).abs() < 0.01
@@ -6791,14 +6969,36 @@ mod tests {
         assert_eq!(verts.len(), 6);
         let pts: Vec<[f32; 2]> = verts.iter().map(|v| v.pos).collect();
         // The quad is the box itself (no blur falloff inflation).
-        assert!(pts.iter().any(|p| (p[0] - 60.0).abs() < 0.01 && (p[1] - 80.0).abs() < 0.01));
-        assert!(pts.iter().any(|p| (p[0] - 160.0).abs() < 0.01 && (p[1] - 130.0).abs() < 0.01));
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] - 60.0).abs() < 0.01 && (p[1] - 80.0).abs() < 0.01)
+        );
+        assert!(
+            pts.iter()
+                .any(|p| (p[0] - 160.0).abs() < 0.01 && (p[1] - 130.0).abs() < 0.01)
+        );
         assert!(verts.iter().all(|v| v.outer == [60.0, 80.0, 100.0, 50.0]));
         assert!(verts.iter().all(|v| v.inner == [62.0, 82.0, 96.0, 46.0]));
-        assert!(verts.iter().all(|v| v.outer_radii_a == [4.0, 4.0, 4.0, 4.0]));
-        assert!(verts.iter().all(|v| v.outer_radii_b == [4.0, 4.0, 4.0, 4.0]));
-        assert!(verts.iter().all(|v| v.inner_radii_a == [2.0, 2.0, 2.0, 2.0]));
-        assert!(verts.iter().all(|v| v.inner_radii_b == [2.0, 2.0, 2.0, 2.0]));
+        assert!(
+            verts
+                .iter()
+                .all(|v| v.outer_radii_a == [4.0, 4.0, 4.0, 4.0])
+        );
+        assert!(
+            verts
+                .iter()
+                .all(|v| v.outer_radii_b == [4.0, 4.0, 4.0, 4.0])
+        );
+        assert!(
+            verts
+                .iter()
+                .all(|v| v.inner_radii_a == [2.0, 2.0, 2.0, 2.0])
+        );
+        assert!(
+            verts
+                .iter()
+                .all(|v| v.inner_radii_b == [2.0, 2.0, 2.0, 2.0])
+        );
         assert!(verts.iter().all(|v| v.color == [0.0, 0.0, 0.0, 0.4]));
     }
 
@@ -7070,16 +7270,14 @@ mod tests {
             }
         };
         Some(
-            futures_executor::block_on(adapter.request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some(label),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
-                    memory_hints: wgpu::MemoryHints::Performance,
-                    trace: wgpu::Trace::Off,
-                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                },
-            ))
+            futures_executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some(label),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            }))
             .unwrap_or_else(|e| panic!("{label}: request_device: {e:?}")),
         )
     }
@@ -7151,9 +7349,15 @@ mod tests {
             glyphs,
         });
         let resources = ResourceTable::new();
-        let mut renderer =
-            PaintRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
-        renderer.prepare(&list, &resources, &device, &queue, (1000.0, 800.0), (0.0, 0.0));
+        let mut renderer = PaintRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
+        renderer.prepare(
+            &list,
+            &resources,
+            &device,
+            &queue,
+            (1000.0, 800.0),
+            (0.0, 0.0),
+        );
         let kinds: Vec<RunKind> = renderer.runs.iter().map(|r| r.kind).collect();
         let shadow_pos = kinds
             .iter()
@@ -7182,7 +7386,9 @@ mod tests {
                 RunKind::Glyph | RunKind::ColourGlyph => {
                     renderer.glyph_buffer.as_ref().map(|b| b.size() / 32)
                 }
-                RunKind::Image => renderer.image_buffer.as_ref().map(|b| b.size() / 32),
+                RunKind::Image | RunKind::MaskImage => {
+                    renderer.image_buffer.as_ref().map(|b| b.size() / 32)
+                }
                 RunKind::Rounded => renderer.rounded_buffer.as_ref().map(|b| b.size() / 72),
                 RunKind::Shadow => renderer.shadow_buffer.as_ref().map(|b| b.size() / 128),
                 RunKind::Border => renderer.border_buffer.as_ref().map(|b| b.size() / 120),
@@ -7195,7 +7401,11 @@ mod tests {
                 run.first_vertex,
                 run.first_vertex + run.vertex_count
             );
-            assert!(run.vertex_count > 0, "{:?} run must draw vertices", run.kind);
+            assert!(
+                run.vertex_count > 0,
+                "{:?} run must draw vertices",
+                run.kind
+            );
         }
         assert_eq!(
             renderer.runs[shadow_pos].vertex_count, 6,
@@ -7256,7 +7466,14 @@ mod tests {
         });
         let resources = ResourceTable::new();
         let mut renderer = PaintRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb);
-        renderer.prepare(&list, &resources, &device, &queue, (1000.0, 800.0), (0.0, 0.0));
+        renderer.prepare(
+            &list,
+            &resources,
+            &device,
+            &queue,
+            (1000.0, 800.0),
+            (0.0, 0.0),
+        );
         let kinds: Vec<RunKind> = renderer.runs.iter().map(|r| r.kind).collect();
         let border_pos = kinds
             .iter()
@@ -7296,7 +7513,10 @@ mod tests {
             polygon_clip_sdf([50.0, 0.0], &tri, false).abs() < 0.01,
             "on the edge"
         );
-        assert!(polygon_clip_sdf([10.0, 10.0], &tri, true) < 0.0, "even-odd inside");
+        assert!(
+            polygon_clip_sdf([10.0, 10.0], &tri, true) < 0.0,
+            "even-odd inside"
+        );
         let holed = [
             [0.0, 0.0],
             [100.0, 0.0],
@@ -7310,10 +7530,22 @@ mod tests {
             [40.0, 40.0],
             [0.0, 0.0],
         ];
-        assert!(polygon_clip_sdf([10.0, 50.0], &holed, true) < 0.0, "outer ring inside");
-        assert!(polygon_clip_sdf([50.0, 50.0], &holed, true) > 0.0, "hole is outside (even-odd)");
-        assert!(polygon_clip_sdf([50.0, 50.0], &holed, false) < 0.0, "hole is inside (nonzero)");
-        assert!(polygon_clip_sdf([150.0, 150.0], &holed, true) > 0.0, "outside");
+        assert!(
+            polygon_clip_sdf([10.0, 50.0], &holed, true) < 0.0,
+            "outer ring inside"
+        );
+        assert!(
+            polygon_clip_sdf([50.0, 50.0], &holed, true) > 0.0,
+            "hole is outside (even-odd)"
+        );
+        assert!(
+            polygon_clip_sdf([50.0, 50.0], &holed, false) < 0.0,
+            "hole is inside (nonzero)"
+        );
+        assert!(
+            polygon_clip_sdf([150.0, 150.0], &holed, true) > 0.0,
+            "outside"
+        );
         // Under 3 points encloses no area.
         assert!(polygon_clip_sdf([0.0, 0.0], &[[0.0, 0.0]], false) > 0.0);
     }
@@ -7325,13 +7557,19 @@ mod tests {
         assert!(ellipse_clip_sdf([50.0, 50.0], c, r) < 0.0, "centre");
         assert!(ellipse_clip_sdf([85.0, 50.0], c, r) < 0.0, "inside on x");
         assert!(ellipse_clip_sdf([95.0, 50.0], c, r) > 0.0, "outside on x");
-        assert!(ellipse_clip_sdf([50.0, 70.0], c, r).abs() < 0.01, "on the y edge");
+        assert!(
+            ellipse_clip_sdf([50.0, 70.0], c, r).abs() < 0.01,
+            "on the y edge"
+        );
         assert!(ellipse_clip_sdf([50.0, 75.0], c, r) > 0.0, "outside on y");
         // A zero radius clips to nothing: any point off the
         // centre is outside (the centre itself is the degenerate
         // ellipse, and layout already gives it an empty rect, so
         // the shader never sees it).
-        assert!(ellipse_clip_sdf([60.0, 50.0], c, [0.0, 0.0]) > 0.0, "zero radii clip nothing");
+        assert!(
+            ellipse_clip_sdf([60.0, 50.0], c, [0.0, 0.0]) > 0.0,
+            "zero radii clip nothing"
+        );
     }
 
     #[test]
@@ -7425,10 +7663,9 @@ mod tests {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut encoder =
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pluto record113 readback encoder"),
-            });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pluto record113 readback encoder"),
+        });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target.texture,
@@ -7452,9 +7689,11 @@ mod tests {
         );
         queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::channel();
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("record113: device poll");
@@ -7475,10 +7714,7 @@ mod tests {
     /// offscreen render) and return its pixels. Needs a wgpu
     /// adapter; skips on GPU-less machines (record 117: with
     /// `PLUTO_REQUIRE_GPU=1` a missing adapter fails instead).
-    fn render_page_pixels(
-        html: &str,
-        css: &str,
-    ) -> Option<Vec<u8>> {
+    fn render_page_pixels(html: &str, css: &str) -> Option<Vec<u8>> {
         let (device, queue) = test_device("pluto record113 pixels")?;
         let dom = pluto_html::parse(html);
         let sheet = pluto_css::Stylesheet::parse(css);
@@ -7495,10 +7731,9 @@ mod tests {
             (256.0, 256.0),
             (0.0, 0.0),
         );
-        let mut encoder =
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pluto record113 render encoder"),
-            });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pluto record113 render encoder"),
+        });
         // Record 115: `render` owns the passes now (encoder +
         // target, not an already-begun pass) — the same call
         // exercises the backdrop path too, including its page
@@ -7506,6 +7741,64 @@ mod tests {
         renderer.render(&mut encoder, &target.view, (0, 0, 256, 256), 1.0);
         queue.submit([encoder.finish()]);
         Some(readback_target(&device, &queue, &target))
+    }
+
+    #[test]
+    fn scroll_repaint_never_ghosts_previous_frame() {
+        // Mozilla scroll ghosting/black blocks: the clean-skip
+        // identity was the list's address, so a list patched in
+        // place (compositing update via Arc::make_mut) or a new
+        // list reusing a freed address at the same scroll was
+        // skipped and the old frame kept drawing; an empty list
+        // cleared the runs and Load left the old frame (or the
+        // black swapchain) showing. Every prepare must paint the
+        // current list over a full-viewport background.
+        let Some((device, queue)) = test_device("pluto scroll ghost") else {
+            return;
+        };
+        let target = crate::raster_spike::create_offscreen_target(&device, 64, 64);
+        let mut renderer = PaintRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let mut list = DisplayList::new();
+        list.0.push(DisplayItem::FillRect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+        });
+        let frame = |renderer: &mut PaintRenderer, list: &DisplayList| {
+            renderer.prepare(
+                list,
+                &ResourceTable::new(),
+                &device,
+                &queue,
+                (64.0, 64.0),
+                (0.0, 0.0),
+            );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pluto scroll ghost encoder"),
+            });
+            renderer.render(&mut encoder, &target.view, (0, 0, 64, 64), 1.0);
+            queue.submit([encoder.finish()]);
+            pixel(&readback_target(&device, &queue, &target), 64, 32, 32)
+        };
+        assert_eq!(frame(&mut renderer, &list), [255, 0, 0, 255], "red frame");
+        // Same allocation, patched in place, same scroll.
+        if let DisplayItem::FillRect { color, .. } = &mut list.0[0] {
+            *color = [0.0, 0.0, 1.0, 1.0];
+        }
+        assert_eq!(
+            frame(&mut renderer, &list),
+            [0, 0, 255, 255],
+            "in-place patch repaints, no red ghost"
+        );
+        // Empty list: white canvas, not the previous frame.
+        let empty = DisplayList::new();
+        assert_eq!(
+            frame(&mut renderer, &empty),
+            [255, 255, 255, 255],
+            "empty list paints the white canvas"
+        );
     }
 
     #[test]
@@ -7600,10 +7893,26 @@ mod tests {
         let px = |x, y| pixel(&bytes, 256, x, y);
         assert_eq!(px(20, 20), [255, 0, 0, 255], "inside the triangle is red");
         assert_eq!(px(50, 50), [255, 0, 0, 255], "inside the triangle is red");
-        assert_eq!(px(100, 100), [255, 255, 255, 255], "outside the triangle is white");
-        assert_eq!(px(60, 60), [255, 255, 255, 255], "past the hypotenuse is white");
-        assert_eq!(px(100, 20), [255, 255, 255, 255], "the box's top-right corner is white");
-        assert_eq!(px(200, 200), [255, 255, 255, 255], "outside the box is white");
+        assert_eq!(
+            px(100, 100),
+            [255, 255, 255, 255],
+            "outside the triangle is white"
+        );
+        assert_eq!(
+            px(60, 60),
+            [255, 255, 255, 255],
+            "past the hypotenuse is white"
+        );
+        assert_eq!(
+            px(100, 20),
+            [255, 255, 255, 255],
+            "the box's top-right corner is white"
+        );
+        assert_eq!(
+            px(200, 200),
+            [255, 255, 255, 255],
+            "outside the box is white"
+        );
     }
 
     #[test]
@@ -7643,17 +7952,57 @@ mod tests {
         let px = |x, y| pixel(&bytes, 256, x, y);
         // Box at (8, 8)..(208, 108); centre (108, 58), rx 90, ry 40.
         assert_eq!(px(108, 58), [255, 0, 0, 255], "the centre is red");
-        assert_eq!(px(150, 58), [255, 0, 0, 255], "inside on the long axis is red");
-        assert_eq!(px(60, 58), [255, 0, 0, 255], "inside on the long axis is red");
-        assert_eq!(px(108, 30), [255, 0, 0, 255], "inside on the short axis is red");
+        assert_eq!(
+            px(150, 58),
+            [255, 0, 0, 255],
+            "inside on the long axis is red"
+        );
+        assert_eq!(
+            px(60, 58),
+            [255, 0, 0, 255],
+            "inside on the long axis is red"
+        );
+        assert_eq!(
+            px(108, 30),
+            [255, 0, 0, 255],
+            "inside on the short axis is red"
+        );
         assert_eq!(px(180, 40), [255, 0, 0, 255], "inside the ellipse is red");
-        assert_eq!(px(30, 58), [255, 0, 0, 255], "12px inside the left tip is red");
-        assert_eq!(px(12, 12), [255, 255, 255, 255], "the box's top-left corner is white");
-        assert_eq!(px(204, 12), [255, 255, 255, 255], "the box's top-right corner is white");
-        assert_eq!(px(12, 104), [255, 255, 255, 255], "the box's bottom-left corner is white");
-        assert_eq!(px(204, 104), [255, 255, 255, 255], "the box's bottom-right corner is white");
-        assert_eq!(px(15, 58), [255, 255, 255, 255], "just past the left tip is white");
-        assert_eq!(px(201, 58), [255, 255, 255, 255], "just past the right tip is white");
+        assert_eq!(
+            px(30, 58),
+            [255, 0, 0, 255],
+            "12px inside the left tip is red"
+        );
+        assert_eq!(
+            px(12, 12),
+            [255, 255, 255, 255],
+            "the box's top-left corner is white"
+        );
+        assert_eq!(
+            px(204, 12),
+            [255, 255, 255, 255],
+            "the box's top-right corner is white"
+        );
+        assert_eq!(
+            px(12, 104),
+            [255, 255, 255, 255],
+            "the box's bottom-left corner is white"
+        );
+        assert_eq!(
+            px(204, 104),
+            [255, 255, 255, 255],
+            "the box's bottom-right corner is white"
+        );
+        assert_eq!(
+            px(15, 58),
+            [255, 255, 255, 255],
+            "just past the left tip is white"
+        );
+        assert_eq!(
+            px(201, 58),
+            [255, 255, 255, 255],
+            "just past the right tip is white"
+        );
         // Boundary with tolerance: the red run along the centre
         // row should span the full 2*rx = 180px, and along the
         // centre column the full 2*ry = 80px; the 1px AA at the
@@ -7691,17 +8040,57 @@ mod tests {
         let px = |x, y| pixel(&bytes, 256, x, y);
         // Box at (8, 8)..(208, 108); centre (88, 68), rx 60, ry ~30.
         assert_eq!(px(88, 68), [255, 0, 0, 255], "the offset centre is red");
-        assert_eq!(px(130, 68), [255, 0, 0, 255], "inside on the long axis is red");
-        assert_eq!(px(88, 45), [255, 0, 0, 255], "inside on the short axis is red");
+        assert_eq!(
+            px(130, 68),
+            [255, 0, 0, 255],
+            "inside on the long axis is red"
+        );
+        assert_eq!(
+            px(88, 45),
+            [255, 0, 0, 255],
+            "inside on the short axis is red"
+        );
         assert_eq!(px(60, 80), [255, 0, 0, 255], "inside the ellipse is red");
-        assert_eq!(px(40, 85), [255, 0, 0, 255], "inside near the lower-left is red");
-        assert_eq!(px(48, 28), [255, 255, 255, 255], "above the ellipse is white");
-        assert_eq!(px(88, 10), [255, 255, 255, 255], "above the ellipse is white");
-        assert_eq!(px(180, 40), [255, 255, 255, 255], "the box's top-right is white");
-        assert_eq!(px(200, 15), [255, 255, 255, 255], "the box's top-right corner is white");
-        assert_eq!(px(200, 100), [255, 255, 255, 255], "past the right tip is white");
-        assert_eq!(px(150, 95), [255, 255, 255, 255], "past the right tip is white");
-        assert_eq!(px(20, 20), [255, 255, 255, 255], "the box's top-left corner is white");
+        assert_eq!(
+            px(40, 85),
+            [255, 0, 0, 255],
+            "inside near the lower-left is red"
+        );
+        assert_eq!(
+            px(48, 28),
+            [255, 255, 255, 255],
+            "above the ellipse is white"
+        );
+        assert_eq!(
+            px(88, 10),
+            [255, 255, 255, 255],
+            "above the ellipse is white"
+        );
+        assert_eq!(
+            px(180, 40),
+            [255, 255, 255, 255],
+            "the box's top-right is white"
+        );
+        assert_eq!(
+            px(200, 15),
+            [255, 255, 255, 255],
+            "the box's top-right corner is white"
+        );
+        assert_eq!(
+            px(200, 100),
+            [255, 255, 255, 255],
+            "past the right tip is white"
+        );
+        assert_eq!(
+            px(150, 95),
+            [255, 255, 255, 255],
+            "past the right tip is white"
+        );
+        assert_eq!(
+            px(20, 20),
+            [255, 255, 255, 255],
+            "the box's top-left corner is white"
+        );
         // Boundary with tolerance, as above: 2*rx = 120px along
         // the centre row, 2*ry = 60px along the centre column.
         let redish = |p: [u8; 4]| p[0] > 200 && p[1] < 100;
@@ -7729,8 +8118,16 @@ mod tests {
             return;
         };
         let px = |x, y| pixel(&bytes, 256, x, y);
-        assert_eq!(px(20, 20), [255, 0, 0, 255], "inside the path triangle is red");
-        assert_eq!(px(100, 100), [255, 255, 255, 255], "outside the path triangle is white");
+        assert_eq!(
+            px(20, 20),
+            [255, 0, 0, 255],
+            "inside the path triangle is red"
+        );
+        assert_eq!(
+            px(100, 100),
+            [255, 255, 255, 255],
+            "outside the path triangle is white"
+        );
     }
 
     /// A page with a sharp red/blue vertical boundary and a
@@ -7771,8 +8168,16 @@ mod tests {
             far[0] > 240 && far[2] < 15,
             "3.5σ from the boundary the blur of uniform red is still red: {far:?}"
         );
-        assert_eq!(px(127, 200), [255, 0, 0, 255], "outside the panel the boundary stays sharp red");
-        assert_eq!(px(129, 200), [0, 0, 255, 255], "outside the panel the boundary stays sharp blue");
+        assert_eq!(
+            px(127, 200),
+            [255, 0, 0, 255],
+            "outside the panel the boundary stays sharp red"
+        );
+        assert_eq!(
+            px(129, 200),
+            [0, 0, 255, 255],
+            "outside the panel the boundary stays sharp blue"
+        );
     }
 
     #[test]
@@ -7785,7 +8190,11 @@ mod tests {
             return;
         };
         let px = |x, y| pixel(&bytes, 256, x, y);
-        assert_eq!(px(128, 128), [0, 0, 255, 255], "no filter, no blur: sharp blue");
+        assert_eq!(
+            px(128, 128),
+            [0, 0, 255, 255],
+            "no filter, no blur: sharp blue"
+        );
         assert_eq!(px(100, 128), [255, 0, 0, 255], "no filter: sharp red");
     }
 
@@ -7804,7 +8213,11 @@ mod tests {
             (120..=135).contains(&at[0]) && at[1] == 0 && at[2] == 0,
             "brightness(0.5) halves the red backdrop: {at:?}"
         );
-        assert_eq!(px(100, 200), [255, 0, 0, 255], "outside the panel the red is untouched");
+        assert_eq!(
+            px(100, 200),
+            [255, 0, 0, 255],
+            "outside the panel the red is untouched"
+        );
     }
 
     #[test]
@@ -7839,7 +8252,15 @@ mod tests {
             return;
         };
         let px = |x, y| pixel(&bytes, 256, x, y);
-        assert_eq!(px(120, 120), [255, 0, 0, 255], "the negative child paints crisp red over the blurred backdrop");
-        assert_eq!(px(95, 95), [0, 0, 255, 255], "inside the card but outside the child the backdrop is the blue page");
+        assert_eq!(
+            px(120, 120),
+            [255, 0, 0, 255],
+            "the negative child paints crisp red over the blurred backdrop"
+        );
+        assert_eq!(
+            px(95, 95),
+            [0, 0, 255, 255],
+            "inside the card but outside the child the backdrop is the blue page"
+        );
     }
 }

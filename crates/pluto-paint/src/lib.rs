@@ -54,10 +54,10 @@ pub mod path;
 pub mod perf;
 pub mod raster;
 pub mod raster_spike;
+pub mod renderer;
 pub mod svg;
 pub mod webgl;
 pub mod webgl_glsl;
-pub mod renderer;
 
 pub use glyph_key::GlyphKey;
 pub use image::{
@@ -311,6 +311,25 @@ pub enum DisplayItem {
     /// discriminants never move -- the wire bump is
     /// `PROTOCOL_VERSION` 33->34.
     FrameMarker { id: u64 },
+    /// A CSS mask tile (2026-12-20, icon-mask pattern): the
+    /// element's background colour `color`, shown only where the
+    /// mask image's alpha is opaque — `background-color:
+    /// currentColor; mask: url(icon.svg) …` is how sites draw
+    /// monochrome icons, and unmodelled it painted a solid
+    /// square. The renderer draws it with the image pipeline's
+    /// mask fragment (rgb = `color`, alpha = texel alpha ×
+    /// `color` alpha). Appended last, so the earlier postcard
+    /// discriminants never move — the wire bump is
+    /// `PROTOCOL_VERSION` 34→35 (shared with the LoadProgress
+    /// epoch).
+    MaskedImage {
+        resource: ResourceId,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: [f32; 4],
+    },
 }
 
 /// The DevTools inspector's highlight colour (Stage 18, M9
@@ -387,6 +406,13 @@ impl DisplayItem {
                 ..
             }
             | DisplayItem::Blob {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::MaskedImage {
                 x,
                 y,
                 width,
@@ -488,9 +514,15 @@ impl DisplayItem {
             matrix.apply(x + w, y + h),
         ];
         let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
-        let max_x = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
+        let max_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::NEG_INFINITY, f32::max);
         let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
-        let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+        let max_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::NEG_INFINITY, f32::max);
         Some([min_x, min_y, max_x - min_x, max_y - min_y])
     }
 
@@ -533,6 +565,13 @@ impl DisplayItem {
                 ..
             }
             | DisplayItem::Blob {
+                x,
+                y,
+                width,
+                height,
+                ..
+            }
+            | DisplayItem::MaskedImage {
                 x,
                 y,
                 width,
@@ -645,12 +684,7 @@ impl DisplayItem {
                                 p[1] *= s;
                             }
                         }
-                        ResolvedClipShape::Ellipse {
-                            cx,
-                            cy,
-                            rx,
-                            ry,
-                        } => {
+                        ResolvedClipShape::Ellipse { cx, cy, rx, ry } => {
                             *cx *= s;
                             *cy *= s;
                             *rx *= s;
@@ -942,15 +976,59 @@ impl DamageRect {
 /// coordinator's decision (the v3 bump belongs to the wave that
 /// changes `InputEvent`), and this incompatibility is flagged for
 /// that wave.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct DisplayList(pub Vec<DisplayItem>, pub Option<DamageRect>);
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayList(
+    pub Vec<DisplayItem>,
+    pub Option<DamageRect>,
+    /// Process-local content generation (2026-12-20): a fresh
+    /// value for every newly built/decoded list, bumped by every
+    /// in-place mutation (`push`/`clear`/`scale`/
+    /// `apply_compositing_update`/`bump_generation`). The
+    /// renderer's clean-skip identity used to be the list's raw
+    /// pointer address: a new list allocated at a freed list's
+    /// address (same viewport/scroll) clean-skipped and drew the
+    /// OLD buffers — scroll repaint ghosting/black blocks
+    /// (mozilla.org on-box) — and an in-place compositing patch
+    /// at the same address never repainted at all. Never
+    /// serialised: the wire form is items + damage, and a decoded
+    /// list is new content by definition, so it gets a fresh
+    /// generation. Excluded from `PartialEq` (content equality).
+    #[serde(skip, default = "fresh_display_generation")]
+    pub u64,
+);
+
+fn fresh_display_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl PartialEq for DisplayList {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && self.1 == other.1
+    }
+}
+
+impl Default for DisplayList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl DisplayList {
     pub fn new() -> Self {
-        Self(Vec::new(), None)
+        Self(Vec::new(), None, fresh_display_generation())
+    }
+
+    /// Mark the content as changed after a direct `.0` mutation
+    /// (frame splicing): the next `prepare` must not clean-skip
+    /// against buffers built from the pre-mutation items.
+    pub fn bump_generation(&mut self) {
+        self.2 = fresh_display_generation();
     }
 
     pub fn push(&mut self, item: DisplayItem) {
+        self.bump_generation();
         // Keep the damage honest for lists extended after build:
         // a pushed item with known bounds extends the union.
         if let Some(bounds) = item.bounds() {
@@ -968,6 +1046,7 @@ impl DisplayList {
     }
 
     pub fn clear(&mut self) {
+        self.bump_generation();
         self.0.clear();
         self.1 = None;
     }
@@ -983,6 +1062,7 @@ impl DisplayList {
         if factor == 1.0 {
             return;
         }
+        self.bump_generation();
         for item in self.0.iter_mut() {
             item.scale(factor);
         }
@@ -1144,6 +1224,14 @@ impl DisplayList {
                     y,
                     width,
                     height,
+                }
+                | DisplayItem::MaskedImage {
+                    resource,
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
                 } => {
                     check_coord(*x)?;
                     check_coord(*y)?;
@@ -1428,8 +1516,7 @@ impl DisplayList {
         // no area (< 3 points) is an empty clip, recorded in
         // `empty_clip`; a path that does not parse drops the
         // declaration (no clip).
-        let mut paint_shapes: Vec<Option<ResolvedClipShape>> =
-            Vec::with_capacity(boxes.len());
+        let mut paint_shapes: Vec<Option<ResolvedClipShape>> = Vec::with_capacity(boxes.len());
         let mut empty_clip: Vec<bool> = Vec::with_capacity(boxes.len());
         for bx in boxes.iter() {
             match &bx.clip_shape {
@@ -1483,10 +1570,8 @@ impl DisplayList {
                     match url_clip {
                         Some(level) => match level.pushclip_polygon() {
                             Some(Some((points, even_odd))) => {
-                                paint_shapes.push(Some(ResolvedClipShape::Polygon {
-                                    points,
-                                    even_odd,
-                                }));
+                                paint_shapes
+                                    .push(Some(ResolvedClipShape::Polygon { points, even_odd }));
                                 empty_clip.push(false);
                             }
                             Some(None) => {
@@ -1529,51 +1614,45 @@ impl DisplayList {
         // bounding box, already intersected with the accumulated
         // clip by layout — except a `path()`, whose flattened bbox
         // is intersected here).
-        let clip_chain = |bi: usize| -> Vec<(
-            [f32; 4],
-            Option<ResolvedCorners>,
-            Option<ResolvedClipShape>,
-        )> {
-            let mut chain: Vec<(
-                [f32; 4],
-                Option<ResolvedCorners>,
-                Option<ResolvedClipShape>,
-            )> = Vec::new();
-            let mut cur = Some(bi);
-            while let Some(i) = cur {
-                let bx = &boxes[i];
-                if empty_clip[i] {
-                    // A degenerate `path()` clips to nothing: the
-                    // entry is an empty rect, which the renderer
-                    // turns into an empty scissor (the run is
-                    // skipped, never drawn).
-                    let entry = ([0.0, 0.0, 0.0, 0.0], None, None);
-                    if chain.last() != Some(&entry) {
-                        chain.push(entry);
-                    }
-                } else if let Some(shape) = &paint_shapes[i] {
-                    let rect = match (bx.clip, shape.bounds()) {
-                        (Some(c), Some(b)) => Some(intersect_rects(c, b)),
-                        (Some(c), None) => Some(c),
-                        (None, b) => b,
-                    };
-                    if let Some(rect) = rect {
-                        let entry = (rect, bx.clip_radii, Some(shape.clone()));
+        let clip_chain =
+            |bi: usize| -> Vec<([f32; 4], Option<ResolvedCorners>, Option<ResolvedClipShape>)> {
+                let mut chain: Vec<([f32; 4], Option<ResolvedCorners>, Option<ResolvedClipShape>)> =
+                    Vec::new();
+                let mut cur = Some(bi);
+                while let Some(i) = cur {
+                    let bx = &boxes[i];
+                    if empty_clip[i] {
+                        // A degenerate `path()` clips to nothing: the
+                        // entry is an empty rect, which the renderer
+                        // turns into an empty scissor (the run is
+                        // skipped, never drawn).
+                        let entry = ([0.0, 0.0, 0.0, 0.0], None, None);
+                        if chain.last() != Some(&entry) {
+                            chain.push(entry);
+                        }
+                    } else if let Some(shape) = &paint_shapes[i] {
+                        let rect = match (bx.clip, shape.bounds()) {
+                            (Some(c), Some(b)) => Some(intersect_rects(c, b)),
+                            (Some(c), None) => Some(c),
+                            (None, b) => b,
+                        };
+                        if let Some(rect) = rect {
+                            let entry = (rect, bx.clip_radii, Some(shape.clone()));
+                            if chain.last() != Some(&entry) {
+                                chain.push(entry);
+                            }
+                        }
+                    } else if let Some(c) = bx.clip {
+                        let entry = (c, bx.clip_radii, None);
                         if chain.last() != Some(&entry) {
                             chain.push(entry);
                         }
                     }
-                } else if let Some(c) = bx.clip {
-                    let entry = (c, bx.clip_radii, None);
-                    if chain.last() != Some(&entry) {
-                        chain.push(entry);
-                    }
+                    cur = bx.parent.and_then(|p| by_dom.get(&p).copied());
                 }
-                cur = bx.parent.and_then(|p| by_dom.get(&p).copied());
-            }
-            chain.reverse();
-            chain
-        };
+                chain.reverse();
+                chain
+            };
         // The translucent stacking-context ancestors of a box,
         // root-first (the box itself included when it is one):
         // the groups whose `PushOpacity` must wrap the box's
@@ -1586,9 +1665,10 @@ impl DisplayList {
             while let Some(i) = cur {
                 let bx = &boxes[i];
                 if bx.style.opacity < 1.0
-                    && let Some(dom) = bx.dom {
-                        chain.push((LayoutTree::dom_key(dom), bx.style.opacity));
-                    }
+                    && let Some(dom) = bx.dom
+                {
+                    chain.push((LayoutTree::dom_key(dom), bx.style.opacity));
+                }
                 cur = bx.parent.and_then(|p| by_dom.get(&p).copied());
             }
             chain.reverse();
@@ -1613,11 +1693,8 @@ impl DisplayList {
         // The two stacks the walk maintains, reconciled per box
         // against the box's own chains (pop to the common prefix,
         // then push the rest).
-        let mut clip_stack: Vec<(
-            [f32; 4],
-            Option<ResolvedCorners>,
-            Option<ResolvedClipShape>,
-        )> = Vec::new();
+        let mut clip_stack: Vec<([f32; 4], Option<ResolvedCorners>, Option<ResolvedClipShape>)> =
+            Vec::new();
         let mut opacity_stack: Vec<(u64, f32)> = Vec::new();
         // The fixed stack (M6 Phase 3, Rec 1): at most one level —
         // a box is either inside a viewport-fixed subtree or it
@@ -1651,10 +1728,7 @@ impl DisplayList {
         // the rest the dim yellow.
         let mut find_by_leaf: HashMap<usize, Vec<([f32; 4], bool)>> = HashMap::new();
         for (leaf, rect, current) in layout.find_match_rects() {
-            find_by_leaf
-                .entry(leaf)
-                .or_default()
-                .push((rect, current));
+            find_by_leaf.entry(leaf).or_default().push((rect, current));
         }
         // Damage: the canvas plus every box's transformed bounds
         // (glyph-only boxes contribute their box rects here, since
@@ -1684,22 +1758,19 @@ impl DisplayList {
             // Rec 5: reconcile the clip stack against this box's
             // chain, each entry mapped to page space by the box's
             // own page transform.
-            let page_chain: Vec<(
-                [f32; 4],
-                Option<ResolvedCorners>,
-                Option<ResolvedClipShape>,
-            )> = clip_chain(bi)
-                .iter()
-                .map(|(r, radii, shape)| {
-                    (
-                        transform_rect(*r, &page_t),
-                        radii.map(|r| scale_radii(r, &page_t)),
-                        shape
-                            .as_ref()
-                            .and_then(|s| transform_clip_shape(s, &page_t)),
-                    )
-                })
-                .collect();
+            let page_chain: Vec<([f32; 4], Option<ResolvedCorners>, Option<ResolvedClipShape>)> =
+                clip_chain(bi)
+                    .iter()
+                    .map(|(r, radii, shape)| {
+                        (
+                            transform_rect(*r, &page_t),
+                            radii.map(|r| scale_radii(r, &page_t)),
+                            shape
+                                .as_ref()
+                                .and_then(|s| transform_clip_shape(s, &page_t)),
+                        )
+                    })
+                    .collect();
             reconcile_stack(
                 &mut list,
                 &mut clip_stack,
@@ -1769,14 +1840,14 @@ impl DisplayList {
                         .backdrop_filter
                         .iter()
                         .map(|f| match f {
-                            FilterFunction::Blur(l) => FilterFunction::Blur(
-                                CssLength::Px(l.resolve_px(
+                            FilterFunction::Blur(l) => {
+                                FilterFunction::Blur(CssLength::Px(l.resolve_px(
                                     bx.style.font_size,
                                     layout.root_font_size,
                                     layout.viewport,
                                     0.0,
-                                )),
-                            ),
+                                )))
+                            }
                             other => other.clone(),
                         })
                         .collect();
@@ -1820,7 +1891,55 @@ impl DisplayList {
                 // solid black over cookies.com/Facebook).
                 if let Some(bg) = bx.style.background {
                     let alpha = bx.style.background_alpha.clamp(0.0, 1.0);
-                    if alpha > 0.0 {
+                    // Mask (2026-12-20, icon-mask pattern): the
+                    // background fill shows only through the mask
+                    // image's alpha. While a mask is specified but
+                    // its image has not arrived (or failed), paint
+                    // NOTHING for the fill — the unmasked solid
+                    // square is the bug this replaces.
+                    if alpha > 0.0 && bx.style.mask_image.is_some() {
+                        if let Some(resource) = bx.mask_image {
+                            let mut color = rgba(bg);
+                            color[3] = alpha;
+                            let tiles = image_tiles(
+                                bx,
+                                layout.viewport,
+                                bx.mask_image_size,
+                                bx.style.mask_size,
+                                bx.style.mask_repeat,
+                                bx.style.mask_position,
+                            );
+                            if !tiles.is_empty() {
+                                let clip_rect = transform_rect(
+                                    [bx.x, bx.y, bx.width, bx.height],
+                                    &page_t,
+                                );
+                                list.0.push(DisplayItem::PushClip {
+                                    x: clip_rect[0],
+                                    y: clip_rect[1],
+                                    width: clip_rect[2],
+                                    height: clip_rect[3],
+                                    radii: if bx.radii.is_zero() {
+                                        None
+                                    } else {
+                                        Some(scale_radii(bx.radii, &page_t))
+                                    },
+                                    shape: None,
+                                });
+                                for [x, y, w, h] in tiles {
+                                    list.0.push(DisplayItem::MaskedImage {
+                                        resource: ResourceId(resource),
+                                        x,
+                                        y,
+                                        width: w,
+                                        height: h,
+                                        color,
+                                    });
+                                }
+                                list.0.push(DisplayItem::PopClip);
+                            }
+                        }
+                    } else if alpha > 0.0 {
                         let mut color = rgba(bg);
                         color[3] = alpha;
                         if bx.radii.is_zero() {
@@ -1850,12 +1969,7 @@ impl DisplayList {
                 // item, anything else decomposes into segment
                 // fills (see `emit_border`).
                 if !bx.style.border.is_empty() {
-                    emit_border(
-                        &mut list,
-                        bx,
-                        layout.root_font_size,
-                        layout.viewport,
-                    );
+                    emit_border(&mut list, bx, layout.root_font_size, layout.viewport);
                 }
                 for shadow in shadows.iter().rev().filter(|s| s.inset) {
                     list.0.push(shadow_item(bx, *shadow));
@@ -1868,13 +1982,7 @@ impl DisplayList {
                 // The geometry comes from the layout tree; the
                 // style (width / style / color) from this box.
                 if let Some(geom) = layout.column_rule_geometry(bx.taffy) {
-                    emit_column_rules(
-                        &mut list,
-                        bx,
-                        &geom,
-                        layout.root_font_size,
-                        layout.viewport,
-                    );
+                    emit_column_rules(&mut list, bx, &geom, layout.root_font_size, layout.viewport);
                 }
             }
             // Stage 11 Rec 1/3: images. The background image paints
@@ -1889,8 +1997,7 @@ impl DisplayList {
             if !hidden && let Some(resource) = bx.background_image {
                 let tiles = background_tiles(bx, layout.viewport);
                 if !tiles.is_empty() {
-                    let clip_rect =
-                        transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
+                    let clip_rect = transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
                     list.0.push(DisplayItem::PushClip {
                         x: clip_rect[0],
                         y: clip_rect[1],
@@ -1933,55 +2040,47 @@ impl DisplayList {
             // background-image tiles above.
             if !hidden
                 && bx.dom.is_some()
-                && let Some(gradient) = &bx.style.background_gradient {
-                    let needs_clip = !bx.radii.is_zero();
-                    if needs_clip {
-                        let clip_rect =
-                            transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
-                        list.0.push(DisplayItem::PushClip {
-                            x: clip_rect[0],
-                            y: clip_rect[1],
-                            width: clip_rect[2],
-                            height: clip_rect[3],
-                            radii: Some(scale_radii(bx.radii, &page_t)),
-                            shape: None,
-                        });
+                && let Some(gradient) = &bx.style.background_gradient
+            {
+                let needs_clip = !bx.radii.is_zero();
+                if needs_clip {
+                    let clip_rect = transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
+                    list.0.push(DisplayItem::PushClip {
+                        x: clip_rect[0],
+                        y: clip_rect[1],
+                        width: clip_rect[2],
+                        height: clip_rect[3],
+                        radii: Some(scale_radii(bx.radii, &page_t)),
+                        shape: None,
+                    });
+                }
+                match &gradient.kind {
+                    GradientKind::Linear { .. } => {
+                        let verts = linear_gradient_quad(bx.x, bx.y, bx.width, bx.height, gradient);
+                        if !verts.is_empty() {
+                            list.0.push(DisplayItem::VectorPath {
+                                vertices: verts,
+                                bounds: [bx.x, bx.y, bx.width, bx.height],
+                            });
+                        }
                     }
-                    match &gradient.kind {
-                        GradientKind::Linear { .. } => {
-                            let verts = linear_gradient_quad(
-                                bx.x,
-                                bx.y,
-                                bx.width,
-                                bx.height,
+                    GradientKind::Radial { .. } => {
+                        if let (Some(dom_id), Some((_, cache))) = (bx.dom, svg.as_mut()) {
+                            Self::emit_radial_background(
+                                &mut list,
+                                &mut new_blobs,
+                                cache,
+                                dom_id,
+                                bx,
                                 gradient,
                             );
-                            if !verts.is_empty() {
-                                list.0.push(DisplayItem::VectorPath {
-                                    vertices: verts,
-                                    bounds: [bx.x, bx.y, bx.width, bx.height],
-                                });
-                            }
                         }
-                        GradientKind::Radial { .. } => {
-                            if let (Some(dom_id), Some((_, cache))) =
-                                (bx.dom, svg.as_mut())
-                            {
-                                Self::emit_radial_background(
-                                    &mut list,
-                                    &mut new_blobs,
-                                    cache,
-                                    dom_id,
-                                    bx,
-                                    gradient,
-                                );
-                            }
-                        }
-                    }
-                    if needs_clip {
-                        list.0.push(DisplayItem::PopClip);
                     }
                 }
+                if needs_clip {
+                    list.0.push(DisplayItem::PopClip);
+                }
+            }
             // Stage 16 (M8 Phase 2, Rec 5): the poster (`bx.image`)
             // is skipped while the video is live — the frame Blob
             // below replaces it. When the video is not live the
@@ -1993,12 +2092,11 @@ impl DisplayList {
                 // the box (with its radii — rounded avatars). The
                 // clip is balanced inside this box's iteration,
                 // like the background-image tiles above.
-                let dest = object_fit_dest(bx, layout.viewport)
-                    .unwrap_or([0.0, 0.0, bx.width, bx.height]);
+                let dest =
+                    object_fit_dest(bx, layout.viewport).unwrap_or([0.0, 0.0, bx.width, bx.height]);
                 let needs_clip = bx.style.object_fit == ObjectFit::Cover;
                 if needs_clip {
-                    let clip_rect =
-                        transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
+                    let clip_rect = transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
                     list.0.push(DisplayItem::PushClip {
                         x: clip_rect[0],
                         y: clip_rect[1],
@@ -2032,19 +2130,20 @@ impl DisplayList {
             // for an svg box (its background still paints).
             if !hidden
                 && bx.svg_canvas == Some(SvgCanvasKind::Svg)
-                && let (Some(svg_id), Some((dom, cache))) = (bx.dom, svg.as_mut()) {
-                    Self::emit_svg(
-                        &mut list,
-                        &mut new_blobs,
-                        layout,
-                        dom,
-                        cache,
-                        svg_id,
-                        bx,
-                        svg_images,
-                        page_t,
-                    );
-                }
+                && let (Some(svg_id), Some((dom, cache))) = (bx.dom, svg.as_mut())
+            {
+                Self::emit_svg(
+                    &mut list,
+                    &mut new_blobs,
+                    layout,
+                    dom,
+                    cache,
+                    svg_id,
+                    bx,
+                    svg_images,
+                    page_t,
+                );
+            }
             // Stage 15 (M7 Phase 3, Rec 8): a `<canvas>` with a
             // live bitmap paints it as a Blob at the box's rect.
             // The Blob is emitted whenever the canvas is live
@@ -2055,22 +2154,20 @@ impl DisplayList {
             if !hidden
                 && bx.svg_canvas == Some(SvgCanvasKind::Canvas)
                 && let Some(canvas_id) = bx.dom
-                    && canvas_live.contains(&canvas_id)
-                {
-                    let id = canvas_blob_id(canvas_id);
-                    if let Some((_, resource)) =
-                        canvas_new.iter().find(|(d, _)| *d == canvas_id)
-                    {
-                        new_blobs.push((id, resource.clone()));
-                    }
-                    list.0.push(DisplayItem::Blob {
-                        resource: id,
-                        x: bx.x,
-                        y: bx.y,
-                        width: bx.width,
-                        height: bx.height,
-                    });
+                && canvas_live.contains(&canvas_id)
+            {
+                let id = canvas_blob_id(canvas_id);
+                if let Some((_, resource)) = canvas_new.iter().find(|(d, _)| *d == canvas_id) {
+                    new_blobs.push((id, resource.clone()));
                 }
+                list.0.push(DisplayItem::Blob {
+                    resource: id,
+                    x: bx.x,
+                    y: bx.y,
+                    width: bx.width,
+                    height: bx.height,
+                });
+            }
             // Stage 16 (M8 Phase 2, Rec 5): a `<video>` box paints
             // its current frame as a Blob at the box's rect when
             // live (the shell holds the latest frame under the
@@ -2091,8 +2188,7 @@ impl DisplayList {
                         .unwrap_or([0.0, 0.0, bx.width, bx.height]);
                     let needs_clip = bx.style.object_fit == ObjectFit::Cover;
                     if needs_clip {
-                        let clip_rect =
-                            transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
+                        let clip_rect = transform_rect([bx.x, bx.y, bx.width, bx.height], &page_t);
                         list.0.push(DisplayItem::PushClip {
                             x: clip_rect[0],
                             y: clip_rect[1],
@@ -2211,10 +2307,24 @@ impl DisplayList {
             // damage (and the page's maximum scroll) by the
             // viewport scroll.
             if !in_fixed {
-                damage = damage.union_rect(transform_rect(
-                    [bx.x, bx.y, bx.width, bx.height],
-                    &page_t,
-                ));
+                // Clipped boxes contribute only their visible part
+                // (2026-12-20): only the part inside the effective
+                // clip can paint or be scrolled to, so unioning the
+                // raw box let clipped overflow (a 5000px child in a
+                // 100px overflow:hidden hero, a closed dropdown)
+                // inflate the damage — and with it the max scroll —
+                // into a long blank tail past the footer. Intersect
+                // in layout space, then transform: intersecting the
+                // two transformed AABBs instead would keep area the
+                // clip excludes under rotate/skew.
+                let rect = [bx.x, bx.y, bx.width, bx.height];
+                let rect = match bx.clip {
+                    Some(clip) => intersect_rects(rect, clip),
+                    None => rect,
+                };
+                if rect[2] > 0.0 && rect[3] > 0.0 {
+                    damage = damage.union_rect(transform_rect(rect, &page_t));
+                }
             }
         }
         // Close whatever the walk left open (the last box's chains).
@@ -2246,8 +2356,7 @@ impl DisplayList {
                 if bx.dom != Some(id) || bx.width <= 0.0 || bx.height <= 0.0 {
                     continue;
                 }
-                let mut rect =
-                    transform_rect([bx.x, bx.y, bx.width, bx.height], &transforms[bi]);
+                let mut rect = transform_rect([bx.x, bx.y, bx.width, bx.height], &transforms[bi]);
                 if bx.is_viewport_fixed {
                     rect[0] += layout.viewport_scroll.0;
                     rect[1] += layout.viewport_scroll.1;
@@ -2271,6 +2380,10 @@ impl DisplayList {
         // skipped too (same reason as the box union above).
         let mut transform_stack: Vec<Affine> = Vec::new();
         let mut fixed_depth = 0usize;
+        // Effective clip (page space) for damage: items paint
+        // only inside it, so only that part is damage / scrollable
+        // overflow (2026-12-20 blank-tail fix, item half).
+        let mut clip_stack: Vec<[f32; 4]> = Vec::new();
         for item in &list.0 {
             match item {
                 DisplayItem::PushFixed => {
@@ -2285,7 +2398,28 @@ impl DisplayList {
                 DisplayItem::PopTransform => {
                     transform_stack.pop();
                 }
-                DisplayItem::PushClip { .. } => {}
+                // Page-space clip rects bound what can paint:
+                // intersect item bounds with the effective clip
+                // (same clipped-overflow rule as the box union
+                // above), or a shadow/image inside a clipped hero
+                // re-stretches the damage the box union avoided.
+                DisplayItem::PushClip {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let rect = [*x, *y, *width, *height];
+                    let effective = match clip_stack.last() {
+                        Some(parent) => intersect_rects(*parent, rect),
+                        None => rect,
+                    };
+                    clip_stack.push(effective);
+                }
+                DisplayItem::PopClip => {
+                    clip_stack.pop();
+                }
                 _ => {
                     if fixed_depth > 0 {
                         continue;
@@ -2294,8 +2428,13 @@ impl DisplayList {
                         .last()
                         .copied()
                         .unwrap_or_else(Affine::identity);
-                    if let Some(b) = item.transformed_bounds(&t) {
-                        damage = damage.union_rect(b);
+                    if let Some(mut b) = item.transformed_bounds(&t) {
+                        if let Some(clip) = clip_stack.last() {
+                            b = intersect_rects(b, *clip);
+                        }
+                        if b[2] > 0.0 && b[3] > 0.0 {
+                            damage = damage.union_rect(b);
+                        }
                     }
                 }
             }
@@ -2337,12 +2476,7 @@ impl DisplayList {
         if bx.width <= 0.0 || bx.height <= 0.0 {
             return;
         }
-        let content = collect_svg_content(
-            dom,
-            svg_id,
-            &layout.node_styles,
-            (bx.width, bx.height),
-        );
+        let content = collect_svg_content(dom, svg_id, &layout.node_styles, (bx.width, bx.height));
         if content.shapes.is_empty() && content.texts.is_empty() && content.images.is_empty() {
             return;
         }
@@ -2467,8 +2601,11 @@ impl DisplayList {
     ) {
         let clip = [0.0, 0.0, bx.width, bx.height];
         let view_scale = (view.a * view.a + view.b * view.b).sqrt().max(0.01);
-        let mut items: Vec<(usize, Option<&crate::svg::SvgShape>, Option<&crate::svg::SvgTextRun>)> =
-            Vec::new();
+        let mut items: Vec<(
+            usize,
+            Option<&crate::svg::SvgShape>,
+            Option<&crate::svg::SvgTextRun>,
+        )> = Vec::new();
         for shape in &content.shapes {
             items.push((shape.order, Some(shape), None));
         }
@@ -2520,9 +2657,7 @@ impl DisplayList {
                     .glyphs
                     .iter()
                     .map(|g| {
-                        let (ux, uy) = run
-                            .transform
-                            .apply(run.anchored_x() + g.x, run.y + g.y);
+                        let (ux, uy) = run.transform.apply(run.anchored_x() + g.x, run.y + g.y);
                         let (vx, vy) = view.apply(ux, uy);
                         let mut key = GlyphKey::from(g.key);
                         key.font_size_bits = (run.font_size * view_scale).to_bits();
@@ -2560,10 +2695,7 @@ impl DisplayList {
     ) {
         let w = bx.width.round().max(0.0) as u32;
         let h = bx.height.round().max(0.0) as u32;
-        if w == 0
-            || h == 0
-            || (w as usize).saturating_mul(h as usize) > MAX_RASTER_PIXELS
-        {
+        if w == 0 || h == 0 || (w as usize).saturating_mul(h as usize) > MAX_RASTER_PIXELS {
             return;
         }
         let id = bg_gradient_blob_id(dom_id);
@@ -2626,6 +2758,7 @@ impl DisplayList {
             }
         }
         if patched > 0 {
+            self.bump_generation();
             // The old damage no longer bounds the moved content —
             // its old position is not recoverable from the patched
             // list — so invalidate the whole canvas: old damage
@@ -2666,10 +2799,7 @@ fn reconcile_stack<T: PartialEq + Clone, F, G>(
     G: Fn() -> DisplayItem,
 {
     let mut common = 0;
-    while common < stack.len()
-        && common < target.len()
-        && stack[common] == target[common]
-    {
+    while common < stack.len() && common < target.len() && stack[common] == target[common] {
         common += 1;
     }
     while stack.len() > common {
@@ -2732,18 +2862,16 @@ pub(crate) fn transform_clip_shape(
     matrix: &Affine,
 ) -> Option<ResolvedClipShape> {
     match shape {
-        ResolvedClipShape::Polygon { points, even_odd } => {
-            Some(ResolvedClipShape::Polygon {
-                points: points
-                    .iter()
-                    .map(|&[x, y]| {
-                        let (x, y) = matrix.apply(x, y);
-                        [x, y]
-                    })
-                    .collect(),
-                even_odd: *even_odd,
-            })
-        }
+        ResolvedClipShape::Polygon { points, even_odd } => Some(ResolvedClipShape::Polygon {
+            points: points
+                .iter()
+                .map(|&[x, y]| {
+                    let (x, y) = matrix.apply(x, y);
+                    [x, y]
+                })
+                .collect(),
+            even_odd: *even_odd,
+        }),
         ResolvedClipShape::Ellipse { cx, cy, rx, ry } => {
             let (cx, cy) = matrix.apply(*cx, *cy);
             let sx = (matrix.a * matrix.a + matrix.b * matrix.b).sqrt();
@@ -2758,7 +2886,6 @@ pub(crate) fn transform_clip_shape(
         ResolvedClipShape::Path { .. } => None,
     }
 }
-
 
 /// Push one `PushClip` per SVG clip level (record 182),
 /// returning how many were pushed (the caller pops that
@@ -2793,8 +2920,13 @@ fn push_svg_clips(
                 pushed += 1;
             }
             Some(Some((points, even_odd))) => {
-                let points: Vec<[f32; 2]> =
-                    points.iter().map(|&[x, y]| { let (px, py) = map(x, y); [px, py] }).collect();
+                let points: Vec<[f32; 2]> = points
+                    .iter()
+                    .map(|&[x, y]| {
+                        let (px, py) = map(x, y);
+                        [px, py]
+                    })
+                    .collect();
                 let shape = ResolvedClipShape::Polygon { points, even_odd };
                 let rect = shape.bounds().unwrap_or([0.0, 0.0, 0.0, 0.0]);
                 list.0.push(DisplayItem::PushClip {
@@ -2951,16 +3083,32 @@ fn border_3d_tones(style: BorderStyle, side: usize) -> (f32, f32) {
     let shadow_side = side == 0 || side == 3;
     match style {
         BorderStyle::Inset => {
-            if shadow_side { (DARK, DARK) } else { (LIGHT, LIGHT) }
+            if shadow_side {
+                (DARK, DARK)
+            } else {
+                (LIGHT, LIGHT)
+            }
         }
         BorderStyle::Outset => {
-            if shadow_side { (LIGHT, LIGHT) } else { (DARK, DARK) }
+            if shadow_side {
+                (LIGHT, LIGHT)
+            } else {
+                (DARK, DARK)
+            }
         }
         BorderStyle::Groove => {
-            if shadow_side { (DARK, LIGHT) } else { (LIGHT, DARK) }
+            if shadow_side {
+                (DARK, LIGHT)
+            } else {
+                (LIGHT, DARK)
+            }
         }
         BorderStyle::Ridge => {
-            if shadow_side { (LIGHT, DARK) } else { (DARK, LIGHT) }
+            if shadow_side {
+                (LIGHT, DARK)
+            } else {
+                (DARK, LIGHT)
+            }
         }
         _ => (1.0, 1.0),
     }
@@ -2987,12 +3135,7 @@ fn border_3d_tones(style: BorderStyle, side: usize) -> (f32, f32) {
 /// A non-zero `border-radius` clips the segments to the
 /// rounded border box. Pattern phase starts at the side's
 /// start corner (browsers differ; no spec pattern exists).
-fn emit_border(
-    list: &mut DisplayList,
-    bx: &LayoutBox,
-    root_font_size: f32,
-    viewport: (f32, f32),
-) {
+fn emit_border(list: &mut DisplayList, bx: &LayoutBox, root_font_size: f32, viewport: (f32, f32)) {
     let b = &bx.style.border;
     let mut widths = [0.0f32; 4];
     let mut colors = [[0.0f32; 4]; 4];
@@ -3003,9 +3146,7 @@ fn emit_border(
                 .max(0.0);
         }
         colors[i] = match b.colors[i] {
-            Some((r, g, bl, a)) => {
-                [r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0, a]
-            }
+            Some((r, g, bl, a)) => [r as f32 / 255.0, g as f32 / 255.0, bl as f32 / 255.0, a],
             None => rgba(bx.style.color),
         };
     }
@@ -3042,9 +3183,7 @@ fn emit_border(
     let (x, y, w, h) = (bx.x, bx.y, bx.width, bx.height);
     let [wt, wr, wb, wl] = widths;
     // All-solid differing colors: mitered trapezoids.
-    if visible.len() == 4
-        && visible.iter().all(|&i| b.styles[i] == BorderStyle::Solid)
-    {
+    if visible.len() == 4 && visible.iter().all(|&i| b.styles[i] == BorderStyle::Solid) {
         // Outer corners, inner corners (clockwise from top-left).
         let o = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
         let n = [
@@ -3118,10 +3257,7 @@ fn emit_border(
                 fill(list, substrip(0.0, 1.0 / 3.0), color);
                 fill(list, substrip(2.0 / 3.0, 1.0), color);
             }
-            BorderStyle::Inset
-            | BorderStyle::Outset
-            | BorderStyle::Groove
-            | BorderStyle::Ridge => {
+            BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge => {
                 let (outer, inner) = border_3d_tones(b.styles[side], side);
                 if outer == inner {
                     fill(list, [sx, sy, sw, sh], shade_border_color(color, outer));
@@ -3157,11 +3293,7 @@ fn emit_border(
                 let len = if horiz { sw } else { sh };
                 let mut at = 0.0;
                 while at + bw <= len + 0.01 {
-                    let (dx, dy) = if horiz {
-                        (sx + at, sy)
-                    } else {
-                        (sx, sy + at)
-                    };
+                    let (dx, dy) = if horiz { (sx + at, sy) } else { (sx, sy + at) };
                     list.0.push(DisplayItem::RoundedRect {
                         x: dx,
                         y: dy,
@@ -3192,12 +3324,10 @@ fn emit_column_rules(
     if matches!(style, BorderStyle::None | BorderStyle::Hidden) {
         return;
     }
-    let w = bx.style.column_rule_width.resolve_px(
-        bx.style.font_size,
-        root_font_size,
-        viewport,
-        0.0,
-    );
+    let w =
+        bx.style
+            .column_rule_width
+            .resolve_px(bx.style.font_size, root_font_size, viewport, 0.0);
     if w <= 0.0 || !w.is_finite() {
         return;
     }
@@ -3273,10 +3403,7 @@ fn emit_column_rules(
                     y += 2.0 * w;
                 }
             }
-            BorderStyle::Groove
-            | BorderStyle::Ridge
-            | BorderStyle::Inset
-            | BorderStyle::Outset => {
+            BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset => {
                 let (outer, inner) = border_3d_tones(style, 3);
                 if outer == inner {
                     list.0.push(DisplayItem::FillRect {
@@ -3405,8 +3532,28 @@ fn object_fit_dest(bx: &LayoutBox, viewport: (f32, f32)) -> Option<[f32; 4]> {
 /// box cannot blow the display list up; the clip in `build` hides
 /// the seam either way.
 fn background_tiles(bx: &LayoutBox, viewport: (f32, f32)) -> Vec<[f32; 4]> {
+    image_tiles(
+        bx,
+        viewport,
+        bx.background_image_size,
+        bx.style.background_size,
+        bx.style.background_repeat,
+        bx.style.background_position,
+    )
+}
+
+/// Tile rects for one image layer (background or mask,
+/// 2026-12-20): shared placement math.
+fn image_tiles(
+    bx: &LayoutBox,
+    viewport: (f32, f32),
+    intrinsic: Option<(u32, u32)>,
+    size: BackgroundSize,
+    repeat: BackgroundRepeat,
+    position: (BackgroundPosition, BackgroundPosition),
+) -> Vec<[f32; 4]> {
     const MAX_TILES: usize = 1024;
-    let Some((iw, ih)) = bx.background_image_size else {
+    let Some((iw, ih)) = intrinsic else {
         return Vec::new();
     };
     let (iw, ih) = (iw as f32, ih as f32);
@@ -3414,7 +3561,7 @@ fn background_tiles(bx: &LayoutBox, viewport: (f32, f32)) -> Vec<[f32; 4]> {
         return Vec::new();
     }
     let (bw, bh) = (bx.width, bx.height);
-    let (dw, dh) = match bx.style.background_size {
+    let (dw, dh) = match size {
         BackgroundSize::Cover => {
             let s = (bw / iw).max(bh / ih);
             (iw * s, ih * s)
@@ -3448,10 +3595,10 @@ fn background_tiles(bx: &LayoutBox, viewport: (f32, f32)) -> Vec<[f32; 4]> {
             BackgroundPosition::Length(d) => resolve_dim(d, free, viewport),
         }
     };
-    let ox = pos(bx.style.background_position.0, bw - dw);
-    let oy = pos(bx.style.background_position.1, bh - dh);
+    let ox = pos(position.0, bw - dw);
+    let oy = pos(position.1, bh - dh);
     let tile = |x: f32, y: f32| [bx.x + x, bx.y + y, dw, dh];
-    match bx.style.background_repeat {
+    match repeat {
         BackgroundRepeat::NoRepeat => vec![tile(ox, oy)],
         BackgroundRepeat::RepeatX => {
             let mut out = Vec::new();
@@ -3618,7 +3765,8 @@ mod tests {
             .filter_map(|&c| dom.text(c))
             .collect();
         let sheet = Stylesheet::parse(&css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         DisplayList::build(&tree)
     }
 
@@ -3784,8 +3932,8 @@ mod tests {
             "body { background-color: #f0f0f2; margin: 0; padding: 0; } \
              div { width: 600px; margin: 5em auto; padding: 2em; background-color: #fdfdff; }",
         );
-        let plain = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let plain =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let plain_list = DisplayList::build(&plain);
         let plain_size = glyph_font_size(&plain_list).expect("plain list has glyphs");
         let zoomed = LayoutTree::build_with_state_and_images(
@@ -3814,9 +3962,9 @@ mod tests {
     /// The first glyph font size in the list, if any.
     fn glyph_font_size(list: &DisplayList) -> Option<f32> {
         list.0.iter().find_map(|item| match item {
-            DisplayItem::Glyphs { glyphs, .. } => glyphs
-                .first()
-                .map(|g| f32::from_bits(g.key.font_size_bits)),
+            DisplayItem::Glyphs { glyphs, .. } => {
+                glyphs.first().map(|g| f32::from_bits(g.key.font_size_bits))
+            }
             _ => None,
         })
     }
@@ -3827,7 +3975,8 @@ mod tests {
         // canvas is white, not transparent.
         let dom = parse_html("<html><head></head><body></body></html>");
         let sheet = Stylesheet::parse("");
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         assert_eq!(list.0.len(), 1);
         assert!(matches!(
@@ -3848,9 +3997,7 @@ mod tests {
         // own background — the renderer's capture at that item
         // is exactly the backdrop. The blur length is resolved
         // to px at build time; `none` emits no item.
-        let dom = parse_html(
-            r#"<div class="card">hello</div><div class="plain">hi</div>"#,
-        );
+        let dom = parse_html(r#"<div class="card">hello</div><div class="plain">hi</div>"#);
         let sheet = Stylesheet::parse(
             "body { margin: 0; } .card { width: 100px; height: 50px; background-color: #ffffff; backdrop-filter: blur(5px) brightness(1.2); border-radius: 8px; } \
              .plain { width: 100px; height: 50px; background-color: #ffffff; }",
@@ -3896,7 +4043,14 @@ mod tests {
             .0
             .iter()
             .position(|i| {
-                matches!(i, DisplayItem::RoundedRect { width: 100.0, height: 50.0, .. })
+                matches!(
+                    i,
+                    DisplayItem::RoundedRect {
+                        width: 100.0,
+                        height: 50.0,
+                        ..
+                    }
+                )
             })
             .expect("card background");
         assert!(bd_pos < bg_pos, "backdrop item precedes the background");
@@ -3989,7 +4143,10 @@ mod tests {
         tree.highlight = None;
         let list = DisplayList::build(&tree);
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::Highlight { .. })),
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Highlight { .. })),
             "no highlight once cleared"
         );
         let mut tree =
@@ -4002,7 +4159,10 @@ mod tests {
         tree.highlight = Some(text);
         let list = DisplayList::build(&tree);
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::Highlight { .. })),
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Highlight { .. })),
             "a node with no box emits no highlight"
         );
     }
@@ -4071,10 +4231,7 @@ mod tests {
             .expect("glyphs paint without a selection");
         tree.text_selection = Some(TextSelection {
             anchor: (glyphs[0].x, glyphs[0].line_top + 1.0),
-            focus: (
-                glyphs[3].x + glyphs[3].advance,
-                glyphs[3].line_top + 1.0,
-            ),
+            focus: (glyphs[3].x + glyphs[3].advance, glyphs[3].line_top + 1.0),
         });
         let list = DisplayList::build(&tree);
         let sels: Vec<&DisplayItem> = list
@@ -4097,10 +4254,10 @@ mod tests {
             .position(|i| matches!(i, DisplayItem::Glyphs { .. }))
             .expect("glyphs still paint");
         assert!(
-            list.0.iter().take(first_glyph).any(|i| matches!(
-                i,
-                DisplayItem::SelectionRect { .. }
-            )),
+            list.0
+                .iter()
+                .take(first_glyph)
+                .any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
             "the highlight paints before the glyphs, so it sits under them"
         );
         let glyph_color = list
@@ -4153,10 +4310,10 @@ mod tests {
             .position(|i| matches!(i, DisplayItem::Glyphs { .. }))
             .expect("glyphs still paint");
         assert!(
-            list.0.iter().take(first_glyph).any(|i| matches!(
-                i,
-                DisplayItem::SelectionRect { .. }
-            )),
+            list.0
+                .iter()
+                .take(first_glyph)
+                .any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
             "the matches paint before the glyphs, so they sit under them"
         );
     }
@@ -4178,13 +4335,18 @@ mod tests {
         });
         let list = DisplayList::build(&tree);
         assert!(
-            list.0.iter().any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
+            list.0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
             "a selection paints rects"
         );
         tree.text_selection = None;
         let list = DisplayList::build(&tree);
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::SelectionRect { .. })),
             "no selection paints nothing"
         );
     }
@@ -4225,7 +4387,8 @@ mod tests {
             .filter_map(|&c| dom.text(c))
             .collect();
         let sheet = Stylesheet::parse(&css);
-        let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         // White canvas first, then the paragraph glyphs. The script
         // tag contributes nothing: it is an element, not text.
@@ -4278,13 +4441,39 @@ mod tests {
         assert!(DisplayList::from_bytes(&[]).is_err());
     }
 
+    #[test]
+    fn display_list_generation_is_fresh_per_list_and_bumps_on_mutation() {
+        // The renderer's clean-skip identity (2026-12-20 scroll
+        // ghosting): two lists never share a generation, a decoded
+        // list is new content, and every in-place mutation bumps.
+        let a = example_list();
+        let b = example_list();
+        assert_ne!(a.2, b.2, "distinct lists, distinct generations");
+        let back = DisplayList::from_bytes(&a.to_bytes()).expect("decodes");
+        assert_ne!(back.2, a.2, "decoded list gets a fresh generation");
+        assert_eq!(back, a, "content equality ignores generation");
+        let mut c = a.clone();
+        assert_eq!(c.2, a.2, "clone is identical content");
+        c.push(DisplayItem::PopClip);
+        assert_ne!(c.2, a.2, "push bumps");
+        let gen_before = c.2;
+        c.clear();
+        assert_ne!(c.2, gen_before, "clear bumps");
+        let mut d = a.clone();
+        d.scale(2.0);
+        assert_ne!(d.2, a.2, "scale bumps");
+        let mut e = a.clone();
+        e.scale(1.0);
+        assert_eq!(e.2, a.2, "no-op scale does not bump");
+    }
+
     /// Build a layout + display list from inline HTML/CSS, for
     /// the M6 Phase 2 paint tests (viewport 800x600).
     fn build_list(html: &str, css: &str) -> (pluto_html::Dom, LayoutTree, DisplayList) {
         let dom = parse_html(html);
         let sheet = Stylesheet::parse(css);
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         (dom, tree, list)
     }
@@ -4303,11 +4492,12 @@ mod tests {
             list.0
                 .iter()
                 .filter_map(|i| match i {
-                    DisplayItem::FillRect { color, width, height, .. }
-                        if *width > 700.0 && *height > 500.0 =>
-                    {
-                        Some(*color)
-                    }
+                    DisplayItem::FillRect {
+                        color,
+                        width,
+                        height,
+                        ..
+                    } if *width > 700.0 && *height > 500.0 => Some(*color),
                     _ => None,
                 })
                 .collect()
@@ -4360,11 +4550,7 @@ mod tests {
         );
         let root = dom.root().unwrap();
         let card = find_by_class(&dom, root, "card").unwrap();
-        let card_box = tree
-            .boxes
-            .iter()
-            .find(|b| b.dom == Some(card))
-            .unwrap();
+        let card_box = tree.boxes.iter().find(|b| b.dom == Some(card)).unwrap();
         let borders: Vec<&DisplayItem> = list
             .0
             .iter()
@@ -4396,9 +4582,9 @@ mod tests {
             other => panic!("expected the input Border item, got {other:?}"),
         }
         // The card's ring comes after its background in paint order.
-        let bg_pos = list.0.iter().position(|i| {
-            matches!(i, DisplayItem::RoundedRect { width, .. } if *width == card_box.width)
-        });
+        let bg_pos = list.0.iter().position(
+            |i| matches!(i, DisplayItem::RoundedRect { width, .. } if *width == card_box.width),
+        );
         let border_pos = list
             .0
             .iter()
@@ -4414,7 +4600,10 @@ mod tests {
             ".a { width: 100px; height: 50px; border: 4px dashed #ff0000; }",
         );
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::Border { .. })),
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Border { .. })),
             "dashed decomposes, no ring"
         );
         let dashes: Vec<&DisplayItem> = list
@@ -4456,9 +4645,9 @@ mod tests {
             .0
             .iter()
             .filter_map(|i| match i {
-                DisplayItem::FillRect { color, y, height, .. } if *height == 8.0 => {
-                    Some((*color, *y))
-                }
+                DisplayItem::FillRect {
+                    color, y, height, ..
+                } if *height == 8.0 => Some((*color, *y)),
                 _ => None,
             })
             .collect();
@@ -4468,7 +4657,10 @@ mod tests {
         } else {
             (fills[1].0, fills[0].0)
         };
-        assert!(top[0] < 0.5 && bottom[0] > 0.5, "inset top dark bottom light: {top:?} {bottom:?}");
+        assert!(
+            top[0] < 0.5 && bottom[0] > 0.5,
+            "inset top dark bottom light: {top:?} {bottom:?}"
+        );
         for style in ["groove", "ridge", "outset"] {
             let (_, _, list) = build_list(
                 r#"<div class="a"></div>"#,
@@ -4478,9 +4670,7 @@ mod tests {
                 .0
                 .iter()
                 .filter_map(|i| match i {
-                    DisplayItem::FillRect { color, .. } => {
-                        Some((color[0] * 1000.0) as u32)
-                    }
+                    DisplayItem::FillRect { color, .. } => Some((color[0] * 1000.0) as u32),
                     _ => None,
                 })
                 .collect();
@@ -4529,10 +4719,19 @@ mod tests {
             .iter()
             .position(|i| matches!(i, DisplayItem::FrameMarker { .. }))
             .expect("frame marker");
-        assert!(pos([1.0, 0.0, 0.0, 1.0]) < marker, "under paints before frame");
-        assert!(marker < pos([0.0, 1.0, 0.0, 1.0]), "over paints after frame");
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::Glyphs { .. })),
+            pos([1.0, 0.0, 0.0, 1.0]) < marker,
+            "under paints before frame"
+        );
+        assert!(
+            marker < pos([0.0, 1.0, 0.0, 1.0]),
+            "over paints after frame"
+        );
+        assert!(
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Glyphs { .. })),
             "fallback text paints no glyphs"
         );
         // Marker round-trips through the wire bytes.
@@ -4621,7 +4820,10 @@ mod tests {
             .iter()
             .position(|i| matches!(i, DisplayItem::Glyphs { .. }))
             .expect("parent text glyphs");
-        assert!(red < green && green < glyphs, "red {red} < green {green} < glyphs {glyphs}");
+        assert!(
+            red < green && green < glyphs,
+            "red {red} < green {green} < glyphs {glyphs}"
+        );
     }
 
     #[test]
@@ -4667,7 +4869,10 @@ mod tests {
                   background-color: #ff0000; }",
         )
         .expect("perspective PushTransform");
-        assert!((m.a - 1.25).abs() < 1e-6 && (m.d - 1.25).abs() < 1e-6, "{m:?}");
+        assert!(
+            (m.a - 1.25).abs() < 1e-6 && (m.d - 1.25).abs() < 1e-6,
+            "{m:?}"
+        );
         // Backface-hidden facing away: no red fill at all.
         let (_dom, _tree, list) = build_list(
             r#"<div class="t">X</div>"#,
@@ -4705,11 +4910,7 @@ mod tests {
             ".spin { position: absolute; left: 100px; top: 100px; width: 100px; height: 100px; transform: rotate(45deg); background-color: #ff0000; }",
         );
         let spin = find_by_class(&dom, dom.root().unwrap(), "spin").unwrap();
-        let spin_idx = tree
-            .boxes
-            .iter()
-            .position(|b| b.dom == Some(spin))
-            .unwrap();
+        let spin_idx = tree.boxes.iter().position(|b| b.dom == Some(spin)).unwrap();
         let page_t = tree.page_transforms()[spin_idx];
         assert_ne!(page_t, Affine::identity());
         let push = list
@@ -4727,19 +4928,33 @@ mod tests {
             .iter()
             .position(|i| matches!(i, DisplayItem::FillRect { color, .. } if *color == [1.0, 0.0, 0.0, 1.0]))
             .expect("spin background");
-        assert!(push < fill && fill < pop, "background sits inside the transform pair");
+        assert!(
+            push < fill && fill < pop,
+            "background sits inside the transform pair"
+        );
         match &list.0[push] {
             DisplayItem::PushTransform { id, matrix } => {
                 assert_eq!(*id, LayoutTree::dom_key(spin));
-                assert_eq!(*matrix, page_t, "the list carries the page transform verbatim");
+                assert_eq!(
+                    *matrix, page_t,
+                    "the list carries the page transform verbatim"
+                );
             }
             other => panic!("expected PushTransform, got {other:?}"),
         }
         let bounds = list.0[fill]
             .transformed_bounds(&page_t)
             .expect("fill has bounds");
-        assert!((bounds[2] - 141.42).abs() < 0.1, "rotated width {}", bounds[2]);
-        assert!((bounds[3] - 141.42).abs() < 0.1, "rotated height {}", bounds[3]);
+        assert!(
+            (bounds[2] - 141.42).abs() < 0.1,
+            "rotated width {}",
+            bounds[2]
+        );
+        assert!(
+            (bounds[3] - 141.42).abs() < 0.1,
+            "rotated height {}",
+            bounds[3]
+        );
         // Rec 8: `transform-origin` resolves against the border
         // box — rotating about the top-left corner (0% 0%)
         // leaves the top-left fixed.
@@ -4756,9 +4971,12 @@ mod tests {
         let spin_box = &tree2.boxes[spin_idx2];
         let t2 = tree2.page_transforms()[spin_idx2];
         let (px, py) = t2.apply(spin_box.x, spin_box.y);
-        assert!((px - spin_box.x).abs() < 0.01 && (py - spin_box.y).abs() < 0.01,
+        assert!(
+            (px - spin_box.x).abs() < 0.01 && (py - spin_box.y).abs() < 0.01,
             "top-left stays put with origin 0% 0%: ({px}, {py}) vs ({}, {})",
-            spin_box.x, spin_box.y);
+            spin_box.x,
+            spin_box.y
+        );
     }
 
     #[test]
@@ -4839,11 +5057,7 @@ mod tests {
             r#"<div class="spin"></div>"#,
             ".spin { width: 100px; height: 100px; transform: translateX(30px); background-color: #ff0000; }",
         );
-        let spin_idx = tree
-            .boxes
-            .iter()
-            .position(|b| b.dom == Some(spin))
-            .unwrap();
+        let spin_idx = tree.boxes.iter().position(|b| b.dom == Some(spin)).unwrap();
         let new_matrix = tree2.page_transforms()[spin_idx];
         // Narrow the damage first, so the expansion is observable:
         // a patched list must invalidate the whole canvas, not
@@ -4902,14 +5116,16 @@ mod tests {
             r#"<div class="ghost">G</div>"#,
             ".ghost { width: 100px; height: 100px; opacity: 0.5; transform: rotate(45deg); background-color: #ff0000; }",
         );
-        assert!(list
-            .0
-            .iter()
-            .any(|i| matches!(i, DisplayItem::PushTransform { .. })));
-        assert!(list
-            .0
-            .iter()
-            .any(|i| matches!(i, DisplayItem::PushOpacity { .. })));
+        assert!(
+            list.0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::PushTransform { .. }))
+        );
+        assert!(
+            list.0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::PushOpacity { .. }))
+        );
         let back = DisplayList::from_bytes(&list.to_bytes()).expect("list decodes");
         assert_eq!(back, list, "round-trip must be lossless");
         back.validate(&ResourceTable::new())
@@ -5018,7 +5234,12 @@ mod tests {
         );
         let sheet = Stylesheet::parse("");
         let tree = LayoutTree::build_with_state(
-            &dom, &sheet, 1024.0, 768.0, &ElementState::default(), Theme::Light,
+            &dom,
+            &sheet,
+            1024.0,
+            768.0,
+            &ElementState::default(),
+            Theme::Light,
         )
         .expect("layout builds");
         let mut cache = SvgRasterCache::new();
@@ -5048,10 +5269,19 @@ mod tests {
         let bounds = clip_shapes[0].bounds().expect("polygon bounds");
         assert_eq!(bounds[2], 50.0, "clip width is the clip rect");
         // Push/Pop balanced.
-        let pushes = list.0.iter().filter(|i| matches!(i, DisplayItem::PushClip { .. })).count();
-        let pops = list.0.iter().filter(|i| matches!(i, DisplayItem::PopClip)).count();
+        let pushes = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::PushClip { .. }))
+            .count();
+        let pops = list
+            .0
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::PopClip))
+            .count();
         assert_eq!(pushes, pops);
-        list.validate(&ResourceTable::new()).expect("list validates");
+        list.validate(&ResourceTable::new())
+            .expect("list validates");
     }
 
     #[test]
@@ -5093,7 +5323,10 @@ mod tests {
             "the Blob names the fresh resource"
         );
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::VectorPath { .. })),
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::VectorPath { .. })),
             "radial backgrounds never take the vector route"
         );
         let mut table = ResourceTable::new();
@@ -5146,7 +5379,10 @@ mod tests {
         // Plain build() paints nothing for the svg (no DOM/cache).
         let plain = DisplayList::build(&tree);
         assert!(
-            !plain.0.iter().any(|i| matches!(i, DisplayItem::VectorPath { .. })),
+            !plain
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::VectorPath { .. })),
             "plain build() has no vector items"
         );
         list.validate(&ResourceTable::new())
@@ -5191,7 +5427,10 @@ mod tests {
             "the Blob names the fresh resource"
         );
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::VectorPath { .. })),
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::VectorPath { .. })),
             "a radial svg is raster-only"
         );
         let mut table = ResourceTable::new();
@@ -5472,14 +5711,13 @@ mod tests {
         // Stage 8 Rec 4: a rounded box with an outer and an inset
         // shadow paints outer shadow -> rounded background -> inset
         // shadow, and the built list carries damage.
-        let dom = parse_html(
-            "<html><head></head><body><div class=\"r\">x</div></body></html>",
-        );
+        let dom = parse_html("<html><head></head><body><div class=\"r\">x</div></body></html>");
         let sheet = Stylesheet::parse(
             ".r { width: 100px; height: 50px; background-color: #ff0000; border-radius: 8px; \
              box-shadow: 2px 3px 0 #000000, inset 0 0 4px #00ff00; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         let pos = |pred: &dyn Fn(&DisplayItem) -> bool| {
             list.0.iter().position(pred).expect("item present")
@@ -5513,6 +5751,28 @@ mod tests {
     }
 
     #[test]
+    fn damage_ignores_clipped_overflow() {
+        // The compositor derives max scroll from damage: a tall
+        // child clipped by overflow:hidden must not stretch the
+        // page into a long blank tail past the footer.
+        let dom = parse_html(
+            "<html><body><div class=\"clip\"><div class=\"tall\"></div></div><p>end</p></body></html>",
+        );
+        let sheet = Stylesheet::parse(
+            ".clip { height: 100px; overflow: hidden; } .tall { height: 5000px; background-color: #ff0000; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let damage = list.1.expect("built lists carry damage");
+        assert!(
+            damage.y + damage.height <= 600.0,
+            "damage bottom {} counts clipped overflow",
+            damage.y + damage.height
+        );
+    }
+
+    #[test]
     fn record114_gradient_and_shadow_color_mix_reach_display_list() {
         // A linear gradient whose first stop is a color-mix and
         // a box-shadow whose color is a color-mix both paint
@@ -5520,16 +5780,14 @@ mod tests {
         // gradient's vertex colors at the ends are the mixed
         // purple and green, and the shadow item carries the
         // mixed purple.
-        let dom = parse_html(
-            "<html><head></head><body><div class=\"g\">x</div></body></html>",
-        );
+        let dom = parse_html("<html><head></head><body><div class=\"g\">x</div></body></html>");
         let sheet = Stylesheet::parse(
             ".g { width: 100px; height: 50px; \
              background-image: linear-gradient(to right, color-mix(in srgb, red, blue), green); \
              box-shadow: 2px 3px 0 color-mix(in srgb, red, blue); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light)
-            .expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         // Gradient: a VectorPath whose left-edge vertices are
         // purple (128/255, 0, 128/255) and right-edge green.
@@ -5550,7 +5808,9 @@ mod tests {
             "left edge is mixed purple"
         );
         assert!(
-            verts.iter().any(|v| v.color[1] > 0.4 && v.color[0].abs() < 0.01),
+            verts
+                .iter()
+                .any(|v| v.color[1] > 0.4 && v.color[0].abs() < 0.01),
             "right edge is green"
         );
         // Shadow: the outer BoxShadow item's color is the mixed
@@ -5573,8 +5833,7 @@ mod tests {
                 && (shadow[2] - purple).abs() < 0.01,
             "shadow color is mixed purple, got {shadow:?}"
         );
-        list.validate(&ResourceTable::new())
-            .expect("list is valid");
+        list.validate(&ResourceTable::new()).expect("list is valid");
     }
 
     #[test]
@@ -5588,7 +5847,8 @@ mod tests {
             ".scroll { overflow: hidden; height: 50px; width: 200px; border-radius: 10px; } \
              .tall { height: 200px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         let radii = list.0.iter().find_map(|item| match item {
             DisplayItem::PushClip { radii, .. } => Some(*radii),
@@ -5599,8 +5859,7 @@ mod tests {
             "clip carries the 10px radii, got {radii:?}"
         );
         assert!(list.1.is_some(), "built lists carry damage");
-        list.validate(&ResourceTable::new())
-            .expect("list is valid");
+        list.validate(&ResourceTable::new()).expect("list is valid");
     }
 
     #[test]
@@ -5617,7 +5876,8 @@ mod tests {
              clip-path: polygon(0 0, 100% 0, 0 100%); } \
              .tall { height: 200px; }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         let shape_clip = list.0.iter().find_map(|item| match item {
             DisplayItem::PushClip {
@@ -5643,8 +5903,7 @@ mod tests {
                 }
             ))
         );
-        list.validate(&ResourceTable::new())
-            .expect("list is valid");
+        list.validate(&ResourceTable::new()).expect("list is valid");
     }
 
     #[test]
@@ -5658,15 +5917,15 @@ mod tests {
             ".circ { width: 200px; height: 100px; clip-path: circle(50px at left top); } \
              .ell { width: 200px; height: 100px; clip-path: ellipse(50% 30% at 20% 80%); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         let shapes: Vec<ResolvedClipShape> = list
             .0
             .iter()
             .filter_map(|item| match item {
                 DisplayItem::PushClip {
-                    shape: Some(shape),
-                    ..
+                    shape: Some(shape), ..
                 } => Some(shape.clone()),
                 _ => None,
             })
@@ -5690,8 +5949,7 @@ mod tests {
             "ellipse shape: {:?}",
             shapes[1]
         );
-        list.validate(&ResourceTable::new())
-            .expect("list is valid");
+        list.validate(&ResourceTable::new()).expect("list is valid");
     }
 
     #[test]
@@ -5707,15 +5965,15 @@ mod tests {
             ".tri { width: 200px; height: 100px; clip-path: path(\"M 0 0 L 100 0 L 0 100 Z\"); } \
              .hole { width: 200px; height: 100px; clip-path: path(evenodd, 'M 10 10 H 90 V 90 H 10 Z M 30 30 H 70 V 70 H 30 Z'); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         let shapes: Vec<ResolvedClipShape> = list
             .0
             .iter()
             .filter_map(|item| match item {
                 DisplayItem::PushClip {
-                    shape: Some(shape),
-                    ..
+                    shape: Some(shape), ..
                 } => Some(shape.clone()),
                 _ => None,
             })
@@ -5746,8 +6004,7 @@ mod tests {
             ],
             "shapes: {shapes:?}"
         );
-        list.validate(&ResourceTable::new())
-            .expect("list is valid");
+        list.validate(&ResourceTable::new()).expect("list is valid");
     }
 
     #[test]
@@ -5762,7 +6019,8 @@ mod tests {
             ".dot { width: 200px; height: 100px; clip-path: path(\"M 0 0\"); } \
              .bad { width: 200px; height: 100px; clip-path: path(\"garbage\"); }",
         );
-        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
+        let tree =
+            LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
         let clips: Vec<[f32; 4]> = list
             .0
@@ -5779,8 +6037,7 @@ mod tests {
             })
             .collect();
         assert_eq!(clips, vec![[0.0, 0.0, 0.0, 0.0]], "clips: {clips:?}");
-        list.validate(&ResourceTable::new())
-            .expect("list is valid");
+        list.validate(&ResourceTable::new()).expect("list is valid");
     }
 
     #[test]
@@ -5807,13 +6064,15 @@ mod tests {
             }
         );
         assert!((a.area() - 100.0).abs() < f32::EPSILON);
-        assert!(DamageRect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 5.0,
-        }
-        .is_empty());
+        assert!(
+            DamageRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 5.0,
+            }
+            .is_empty()
+        );
         let radii = ResolvedCorners {
             top_left: (8.0, 8.0),
             top_right: (8.0, 8.0),
@@ -5922,7 +6181,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         (dom, tree, list)
@@ -5950,7 +6210,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
@@ -5982,8 +6243,7 @@ mod tests {
             (false, true, false, true, false),
             (false, false, false, false, true),
         ] {
-            let dom =
-                parse_html("<html><body><video src=\"v.mp4\"></video></body></html>");
+            let dom = parse_html("<html><body><video src=\"v.mp4\"></video></body></html>");
             let video_id = find_tag(&dom, "video");
             let mut images = ImageMap::default();
             images.videos.insert(
@@ -6013,7 +6273,8 @@ mod tests {
                 &ElementState::default(),
                 &images,
                 Theme::Light,
-                1.0,)
+                1.0,
+            )
             .expect("layout builds");
             let mut cache = SvgRasterCache::new();
             let (list, _blobs) = DisplayList::build_with_svg_and_canvas(
@@ -6029,17 +6290,123 @@ mod tests {
                 matches!(i, DisplayItem::Blob { resource, width, height, .. }
                     if *resource == blob_id && (*width, *height) == (640.0, 360.0))
             });
-            let has_image = list.0.iter().any(|i| {
-                matches!(i, DisplayItem::Image { resource, .. } if *resource == ResourceId(42))
-            });
+            let has_image = list.0.iter().any(
+                |i| matches!(i, DisplayItem::Image { resource, .. } if *resource == ResourceId(42)),
+            );
             let has_black = list.0.iter().any(|i| {
                 matches!(i, DisplayItem::FillRect { color, width, height, .. }
                     if *color == [0.0, 0.0, 0.0, 1.0] && (*width, *height) == (640.0, 360.0))
             });
-            assert_eq!(has_blob, want_blob, "has_frame={has_frame} poster={poster}: blob");
-            assert_eq!(has_image, want_image, "has_frame={has_frame} poster={poster}: image");
-            assert_eq!(has_black, want_black, "has_frame={has_frame} poster={poster}: black");
+            assert_eq!(
+                has_blob, want_blob,
+                "has_frame={has_frame} poster={poster}: blob"
+            );
+            assert_eq!(
+                has_image, want_image,
+                "has_frame={has_frame} poster={poster}: image"
+            );
+            assert_eq!(
+                has_black, want_black,
+                "has_frame={has_frame} poster={poster}: black"
+            );
         }
+    }
+
+    #[test]
+    fn damage_ignores_clipped_overflow_blank_tail() {
+        // 2026-12-20: damage drives the shell's max scroll; a
+        // clipped 5000px child must not stretch it past the
+        // footer into a blank tail.
+        let (_dom, _tree, list) = build_list(
+            "<div class=wrap><div class=tall></div></div><div class=foot></div>",
+            "body { margin: 0; } .wrap { height: 100px; overflow: hidden; } \
+             .tall { height: 5000px; background: rgb(255,0,0); } \
+             .foot { height: 50px; background: rgb(0,0,255); }",
+        );
+        let damage = list.1.expect("damage present");
+        // Canvas is 800x600; content bottom is 150, so damage
+        // height is the canvas, not 5100.
+        assert_eq!(damage.height, 600.0, "damage: {damage:?}");
+    }
+
+    #[test]
+    fn mask_icon_pattern_emits_masked_image_not_solid_fill() {
+        use pluto_layout::{ElementState, ImageInfo, ImageMap, Theme};
+        // 2026-12-20: background-color + mask url painted a solid
+        // square while mask was unmodelled.
+        let dom = parse_html("<html><body><div></div></body></html>");
+        let mut images = ImageMap::default();
+        images.backgrounds.insert(
+            "icon.svg".to_string(),
+            ImageInfo {
+                resource: 11,
+                width: 24,
+                height: 24,
+            },
+        );
+        let sheet = Stylesheet::parse(
+            "div { width: 24px; height: 24px; background-color: rgb(255, 0, 0); \
+                   mask: url(icon.svg) no-repeat center / contain; }",
+        );
+        let tree = LayoutTree::build_with_state_and_images(
+            &dom,
+            &sheet,
+            1024.0,
+            768.0,
+            &ElementState::default(),
+            &images,
+            Theme::Light,
+            1.0,
+        )
+        .expect("layout builds");
+        let list = DisplayList::build(&tree);
+        let masked: Vec<_> = list
+            .0
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::MaskedImage {
+                    resource,
+                    width,
+                    height,
+                    color,
+                    ..
+                } => Some((resource.0, *width, *height, *color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(masked.len(), 1, "one mask tile: {masked:?}");
+        assert_eq!(masked[0].0, 11);
+        assert_eq!((masked[0].1, masked[0].2), (24.0, 24.0));
+        assert_eq!(masked[0].3, [1.0, 0.0, 0.0, 1.0], "tint is the bg colour");
+        assert!(
+            !list.0.iter().any(|i| matches!(
+                i,
+                DisplayItem::FillRect { color, width, height, .. }
+                    if *color == [1.0, 0.0, 0.0, 1.0] && (*width, *height) == (24.0, 24.0)
+            )),
+            "no unmasked solid fill"
+        );
+        // Mask specified but image not arrived: no fill at all
+        // (never the solid square).
+        let tree = LayoutTree::build_with_state_and_images(
+            &dom,
+            &sheet,
+            1024.0,
+            768.0,
+            &ElementState::default(),
+            &ImageMap::default(),
+            Theme::Light,
+            1.0,
+        )
+        .expect("layout builds");
+        let list = DisplayList::build(&tree);
+        assert!(
+            !list.0.iter().any(|i| matches!(
+                i,
+                DisplayItem::FillRect { color, .. } if *color == [1.0, 0.0, 0.0, 1.0]
+            ) || matches!(i, DisplayItem::MaskedImage { .. })),
+            "missing mask image paints no fill"
+        );
     }
 
     #[test]
@@ -6067,18 +6434,25 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
         assert_eq!(items.len(), 1, "one cover tile: {items:?}");
         assert_eq!(items[0].0, 9);
-        assert!((items[0].3 - 800.0 / 6.0).abs() < 0.01, "cover width: {:?}", items[0]);
+        assert!(
+            (items[0].3 - 800.0 / 6.0).abs() < 0.01,
+            "cover width: {:?}",
+            items[0]
+        );
         assert_eq!(items[0].4, 100.0);
         // The background tile is wrapped in a PushClip/PopClip pair
         // (cover overflows the box horizontally).
         assert!(
-            list.0.iter().any(|i| matches!(i, DisplayItem::PushClip { .. })),
+            list.0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::PushClip { .. })),
             "background clip present"
         );
         assert!(
@@ -6109,7 +6483,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let div = tree
             .boxes()
@@ -6119,8 +6494,16 @@ mod tests {
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
         assert_eq!(items.len(), 1, "one centred tile: {items:?}");
-        assert!((items[0].1 - (div.x + 75.0)).abs() < 0.01, "centred x: {:?}", items[0]);
-        assert!((items[0].2 - (div.y + 25.0)).abs() < 0.01, "centred y: {:?}", items[0]);
+        assert!(
+            (items[0].1 - (div.x + 75.0)).abs() < 0.01,
+            "centred x: {:?}",
+            items[0]
+        );
+        assert!(
+            (items[0].2 - (div.y + 25.0)).abs() < 0.01,
+            "centred y: {:?}",
+            items[0]
+        );
         assert_eq!((items[0].3, items[0].4), (50.0, 50.0));
     }
 
@@ -6149,7 +6532,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
@@ -6184,7 +6568,8 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
@@ -6276,13 +6661,22 @@ mod tests {
             &ElementState::default(),
             &images,
             Theme::Light,
-            1.0,)
+            1.0,
+        )
         .expect("layout builds");
         let list = DisplayList::build(&tree);
         let items = image_items(&list);
         assert_eq!(items.len(), 1, "one image item: {items:?}");
-        assert!((items[0].3 - 100.0).abs() < 0.5, "contain width {:?}", items[0]);
-        assert!((items[0].4 - 25.0).abs() < 0.5, "contain height {:?}", items[0]);
+        assert!(
+            (items[0].3 - 100.0).abs() < 0.5,
+            "contain width {:?}",
+            items[0]
+        );
+        assert!(
+            (items[0].4 - 25.0).abs() < 0.5,
+            "contain height {:?}",
+            items[0]
+        );
     }
 
     #[test]
@@ -6290,14 +6684,25 @@ mod tests {
         // `object-fit: cover` on a 400x100 image in a 100x100 box:
         // the picture draws 400x100 (scale 1, fills width) centred
         // vertically, clipped to the box.
-        let (_dom, _tree, list) =
-            img_list(".pic { width: 100px; height: 100px; object-fit: cover; }", 400, 100);
+        let (_dom, _tree, list) = img_list(
+            ".pic { width: 100px; height: 100px; object-fit: cover; }",
+            400,
+            100,
+        );
         let items = image_items(&list);
         assert_eq!(items.len(), 1, "one image item: {items:?}");
         assert!((items[0].1 - -142.0).abs() < 0.5, "cover x {:?}", items[0]);
         assert!((items[0].2 - 8.0).abs() < 0.5, "cover y {:?}", items[0]);
-        assert!((items[0].3 - 400.0).abs() < 0.5, "cover width {:?}", items[0]);
-        assert!((items[0].4 - 100.0).abs() < 0.5, "cover height {:?}", items[0]);
+        assert!(
+            (items[0].3 - 400.0).abs() < 0.5,
+            "cover width {:?}",
+            items[0]
+        );
+        assert!(
+            (items[0].4 - 100.0).abs() < 0.5,
+            "cover height {:?}",
+            items[0]
+        );
         let clips: Vec<&DisplayItem> = list
             .0
             .iter()
@@ -6325,16 +6730,30 @@ mod tests {
     fn record99_object_fit_none_draws_intrinsic() {
         // `object-fit: none` draws at intrinsic size, centred,
         // with NO clip (visible overflow is correct).
-        let (_dom, _tree, list) =
-            img_list(".pic { width: 100px; height: 100px; object-fit: none; }", 400, 100);
+        let (_dom, _tree, list) = img_list(
+            ".pic { width: 100px; height: 100px; object-fit: none; }",
+            400,
+            100,
+        );
         let items = image_items(&list);
         assert_eq!(items.len(), 1, "one image item: {items:?}");
         assert!((items[0].1 - -142.0).abs() < 0.5, "none x {:?}", items[0]);
         assert!((items[0].2 - 8.0).abs() < 0.5, "none y {:?}", items[0]);
-        assert!((items[0].3 - 400.0).abs() < 0.5, "none width {:?}", items[0]);
-        assert!((items[0].4 - 100.0).abs() < 0.5, "none height {:?}", items[0]);
         assert!(
-            !list.0.iter().any(|i| matches!(i, DisplayItem::PushClip { .. })),
+            (items[0].3 - 400.0).abs() < 0.5,
+            "none width {:?}",
+            items[0]
+        );
+        assert!(
+            (items[0].4 - 100.0).abs() < 0.5,
+            "none height {:?}",
+            items[0]
+        );
+        assert!(
+            !list
+                .0
+                .iter()
+                .any(|i| matches!(i, DisplayItem::PushClip { .. })),
             "no clip for none"
         );
     }
@@ -6350,8 +6769,16 @@ mod tests {
         );
         let items = image_items(&list);
         assert_eq!(items.len(), 1, "one image item: {items:?}");
-        assert!((items[0].3 - 100.0).abs() < 0.5, "big scales down width {:?}", items[0]);
-        assert!((items[0].4 - 25.0).abs() < 0.5, "big scales down height {:?}", items[0]);
+        assert!(
+            (items[0].3 - 100.0).abs() < 0.5,
+            "big scales down width {:?}",
+            items[0]
+        );
+        assert!(
+            (items[0].4 - 25.0).abs() < 0.5,
+            "big scales down height {:?}",
+            items[0]
+        );
         let (_dom, _tree, list) = img_list(
             ".pic { width: 100px; height: 100px; object-fit: scale-down; }",
             50,
@@ -6359,8 +6786,16 @@ mod tests {
         );
         let items = image_items(&list);
         assert_eq!(items.len(), 1, "one image item: {items:?}");
-        assert!((items[0].3 - 50.0).abs() < 0.5, "small stays intrinsic width {:?}", items[0]);
-        assert!((items[0].4 - 25.0).abs() < 0.5, "small stays intrinsic height {:?}", items[0]);
+        assert!(
+            (items[0].3 - 50.0).abs() < 0.5,
+            "small stays intrinsic width {:?}",
+            items[0]
+        );
+        assert!(
+            (items[0].4 - 25.0).abs() < 0.5,
+            "small stays intrinsic height {:?}",
+            items[0]
+        );
     }
 
     #[test]
@@ -6522,11 +6957,7 @@ mod tests {
         for (k, item) in dots.iter().enumerate() {
             match item {
                 DisplayItem::RoundedRect {
-                    x,
-                    y,
-                    radii,
-                    color,
-                    ..
+                    x, y, radii, color, ..
                 } => {
                     assert_eq!((*x, *y), (398.0, k as f32 * 8.0));
                     assert_eq!(radii.top_left, (2.0, 2.0));
@@ -6557,7 +6988,9 @@ mod tests {
         assert_eq!(xs, vec![397.0, 401.0]);
         for item in &rules {
             match item {
-                DisplayItem::FillRect { y, height, color, .. } => {
+                DisplayItem::FillRect {
+                    y, height, color, ..
+                } => {
                     assert_eq!((*y, *height), (0.0, 200.0));
                     assert!((color[0] - 128.0 / 255.0).abs() < 0.001);
                 }

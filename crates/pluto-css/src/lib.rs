@@ -2886,6 +2886,18 @@ impl MediaCondition {
                     .collect(),
             );
         }
+        // MQ5 `or` between parenthesised conditions:
+        // `(min-width: 64em) or (hover: hover)`. Without this
+        // the whole query was Unknown and its rules dropped.
+        let or_parts = split_top_level_keyword(text, "or");
+        if or_parts.len() > 1 {
+            return MediaCondition::Or(
+                or_parts
+                    .iter()
+                    .map(|p| MediaCondition::parse(p))
+                    .collect(),
+            );
+        }
         let and_parts = split_top_level_keyword(text, "and");
         if and_parts.len() > 1 {
             return MediaCondition::And(
@@ -3039,6 +3051,165 @@ impl MediaCondition {
                         _ => return None,
                     });
                 }
+                // Desktop-truth keyword features. An unknown
+                // feature evaluates to None and the WHOLE query
+                // is skipped (layout's `rule_applies`), so
+                // `@media (min-width: 64em) and (hover: hover)`
+                // — a standard desktop-nav guard — dropped the
+                // rule that hides the dropdown panel, and the
+                // menu painted expanded (mozilla.org on-box
+                // 2026-12-20). Pluto is a desktop browser with
+                // a fine pointer and no reduced-motion /
+                // forced-colors signal, so answer those
+                // features honestly instead of "cannot tell".
+                // Bare boolean forms follow MQ: `(hover)` means
+                // hover-capable, `(prefers-reduced-motion)`
+                // means reduce (false here).
+                let keyword = match value {
+                    Some(Value::Keyword(k)) => Some(k.as_str()),
+                    Some(Value::Raw(t)) => Some(t.trim()),
+                    _ => None,
+                };
+                let desktop = match name.as_str() {
+                    "hover" | "any-hover" => Some(match keyword {
+                        None => true,
+                        Some("hover") => true,
+                        Some("none") => false,
+                        _ => return None,
+                    }),
+                    "pointer" | "any-pointer" => Some(match keyword {
+                        None => true,
+                        Some("fine") => true,
+                        Some("coarse" | "none") => false,
+                        _ => return None,
+                    }),
+                    "prefers-reduced-motion" => Some(match keyword {
+                        None => false,
+                        Some("no-preference") => true,
+                        Some("reduce") => false,
+                        _ => return None,
+                    }),
+                    "prefers-reduced-transparency" | "prefers-reduced-data" => {
+                        Some(match keyword {
+                            None => false,
+                            Some("no-preference") => true,
+                            Some("reduce") => false,
+                            _ => return None,
+                        })
+                    }
+                    "prefers-contrast" => Some(match keyword {
+                        None => false,
+                        Some("no-preference") => true,
+                        Some("more" | "less" | "custom") => false,
+                        _ => return None,
+                    }),
+                    "forced-colors" | "inverted-colors" => Some(match keyword {
+                        None => false,
+                        Some("none") => true,
+                        Some("active" | "inverted") => false,
+                        _ => return None,
+                    }),
+                    "display-mode" => Some(match keyword {
+                        Some("browser") => true,
+                        Some(
+                            "fullscreen" | "standalone" | "minimal-ui"
+                            | "window-controls-overlay" | "picture-in-picture",
+                        ) => false,
+                        _ => return None,
+                    }),
+                    "orientation" => Some(match keyword {
+                        Some("landscape") => viewport_width >= viewport_height,
+                        Some("portrait") => viewport_height > viewport_width,
+                        _ => return None,
+                    }),
+                    "update" => Some(match keyword {
+                        Some("fast") => true,
+                        Some("slow" | "none") => false,
+                        _ => return None,
+                    }),
+                    "overflow-block" | "overflow-inline" => Some(match keyword {
+                        Some("scroll") => true,
+                        Some("none" | "optional-paged" | "paged") => false,
+                        _ => return None,
+                    }),
+                    "scripting" => Some(match keyword {
+                        Some("enabled") => true,
+                        Some("none" | "initial-only") => false,
+                        _ => return None,
+                    }),
+                    "color-gamut" => Some(match keyword {
+                        Some("srgb") => true,
+                        Some("p3" | "rec2020") => false,
+                        _ => return None,
+                    }),
+                    "dynamic-range" | "video-dynamic-range" => Some(match keyword {
+                        Some("standard") => true,
+                        Some("high") => false,
+                        _ => return None,
+                    }),
+                    "environment-blending" => Some(match keyword {
+                        Some("opaque") => true,
+                        Some("additive" | "subtractive") => false,
+                        _ => return None,
+                    }),
+                    _ => None,
+                };
+                if desktop.is_some() {
+                    return desktop;
+                }
+                // Aspect ratio: `16/9` arrives as Raw.
+                if matches!(
+                    name.as_str(),
+                    "aspect-ratio" | "min-aspect-ratio" | "max-aspect-ratio"
+                        | "device-aspect-ratio" | "min-device-aspect-ratio"
+                        | "max-device-aspect-ratio"
+                ) {
+                    let text = keyword?;
+                    let (a, b) = text.split_once('/')?;
+                    let wanted = a.trim().parse::<f32>().ok()?
+                        / b.trim().parse::<f32>().ok()?;
+                    if viewport_height <= 0.0 || !wanted.is_finite() {
+                        return None;
+                    }
+                    let actual = viewport_width / viewport_height;
+                    return Some(if name.starts_with("min-") {
+                        actual >= wanted
+                    } else if name.starts_with("max-") {
+                        actual <= wanted
+                    } else {
+                        (actual - wanted).abs() < 0.01
+                    });
+                }
+                // Integer features: 8 bits/color channel, no
+                // monochrome, not a grid terminal.
+                let int_feature = match name.as_str() {
+                    "color" | "min-color" | "max-color" => Some(8.0f32),
+                    "monochrome" | "min-monochrome" | "max-monochrome" | "grid" => {
+                        Some(0.0)
+                    }
+                    _ => None,
+                };
+                if let Some(actual) = int_feature {
+                    return Some(match value {
+                        None => actual != 0.0,
+                        Some(Value::Length(x)) => {
+                            if name.starts_with("min-") {
+                                actual >= *x
+                            } else if name.starts_with("max-") {
+                                actual <= *x
+                            } else {
+                                actual == *x
+                            }
+                        }
+                        Some(Value::Raw(t)) => match t.trim().parse::<f32>() {
+                            Ok(x) if name.starts_with("min-") => actual >= x,
+                            Ok(x) if name.starts_with("max-") => actual <= x,
+                            Ok(x) => actual == x,
+                            Err(_) => return None,
+                        },
+                        Some(_) => return None,
+                    });
+                }
                 let px = |v: &Value| -> Option<f32> {
                     match v {
                         Value::Length(x) => Some(*x),
@@ -3047,15 +3218,31 @@ impl MediaCondition {
                         _ => None,
                     }
                 };
+                // Bare `(width)` / `(height)`: non-zero viewport.
+                if value.is_none() {
+                    return match name.as_str() {
+                        "width" | "device-width" => Some(viewport_width > 0.0),
+                        "height" | "device-height" => Some(viewport_height > 0.0),
+                        _ => None,
+                    };
+                }
                 let v = value.as_ref()?;
                 let limit = px(v)?;
                 match name.as_str() {
-                    "max-width" => Some(viewport_width <= limit),
-                    "min-width" => Some(viewport_width >= limit),
-                    "max-height" => Some(viewport_height <= limit),
-                    "min-height" => Some(viewport_height >= limit),
-                    "width" => Some((viewport_width - limit).abs() < 0.5),
-                    "height" => Some((viewport_height - limit).abs() < 0.5),
+                    "max-width" | "max-device-width" => Some(viewport_width <= limit),
+                    "min-width" | "min-device-width" => Some(viewport_width >= limit),
+                    "max-height" | "max-device-height" => {
+                        Some(viewport_height <= limit)
+                    }
+                    "min-height" | "min-device-height" => {
+                        Some(viewport_height >= limit)
+                    }
+                    "width" | "device-width" => {
+                        Some((viewport_width - limit).abs() < 0.5)
+                    }
+                    "height" | "device-height" => {
+                        Some((viewport_height - limit).abs() < 0.5)
+                    }
                     "width-gt" => Some(viewport_width > limit),
                     "width-lt" => Some(viewport_width < limit),
                     "height-gt" => Some(viewport_height > limit),
@@ -3138,11 +3325,13 @@ impl SupportsCondition {
 ///
 /// Only aliases whose unprefixed property is genuinely applied
 /// by the cascade belong here. Deliberately absent:
-/// `-webkit-user-select`, `-webkit-appearance`, `-webkit-filter`,
-/// and `-webkit-mask` — checked 2026-12-19, none of `user-select`,
-/// `appearance`, `filter`, or `mask` is modelled (only
+/// `-webkit-user-select`, `-webkit-appearance`, and
+/// `-webkit-filter` — checked 2026-12-19, none of `user-select`,
+/// `appearance`, or `filter` is modelled (only
 /// `backdrop-filter` is), so aliasing them would make
-/// `CSS.supports` lie. The old-flexbox `-webkit-box-*` properties
+/// `CSS.supports` lie. (`mask` joined 2026-12-20: the cascade
+/// models mask-image/size/repeat/position and paint masks the
+/// background fill — the icon pattern.) The old-flexbox `-webkit-box-*` properties
 /// are not name aliases (their values need translating) and the
 /// accepted no-ops (`-webkit-text-size-adjust`,
 /// `-webkit-tap-highlight-color`, `-webkit-font-smoothing`) have
@@ -3183,6 +3372,13 @@ pub const WEBKIT_PROPERTY_ALIASES: &[(&str, &str)] = &[
     ("-webkit-animation-play-state", "animation-play-state"),
     // Box / paint properties with typed parsers or cascade arms.
     ("-webkit-clip-path", "clip-path"),
+    // Mask family (2026-12-20): `-webkit-mask*` is how most
+    // sites still spell the icon-mask pattern.
+    ("-webkit-mask", "mask"),
+    ("-webkit-mask-image", "mask-image"),
+    ("-webkit-mask-size", "mask-size"),
+    ("-webkit-mask-repeat", "mask-repeat"),
+    ("-webkit-mask-position", "mask-position"),
     ("-webkit-backdrop-filter", "backdrop-filter"),
     ("-webkit-box-sizing", "box-sizing"),
     ("-webkit-border-radius", "border-radius"),
@@ -3322,6 +3518,12 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "background-size",
     "background-repeat",
     "background-position",
+    // Mask family (2026-12-20, icon-mask pattern).
+    "mask",
+    "mask-image",
+    "mask-size",
+    "mask-repeat",
+    "mask-position",
     "font",
     "font-family",
     "font-size",
@@ -3531,6 +3733,11 @@ pub const KNOWN_PROPERTIES: &[&str] = &[
     "-webkit-perspective",
     "-webkit-perspective-origin",
     "-webkit-backface-visibility",
+    "-webkit-mask",
+    "-webkit-mask-image",
+    "-webkit-mask-size",
+    "-webkit-mask-repeat",
+    "-webkit-mask-position",
     "-webkit-transition",
     "-webkit-transition-property",
     "-webkit-transition-duration",
@@ -4340,11 +4547,20 @@ impl Stylesheet {
         let mut out: Vec<String> = Vec::new();
         for rule in &self.rules {
             for decl in &rule.declarations {
+                // Mask images ride the same fetch/decode pipeline
+                // and the same backgrounds map (2026-12-20): the
+                // layout box resolves `mask_image` by URL exactly
+                // like `background_image`.
                 let urls: Vec<String> = match (&decl.property[..], &decl.value) {
-                    ("background-image", Value::Url(url)) => vec![url.clone()],
-                    ("background-image", Value::Keyword(k)) if k == "none" => Vec::new(),
-                    ("background-image", Value::Raw(raw)) => extract_css_urls(raw),
-                    ("background", Value::Raw(raw)) => extract_css_urls(raw),
+                    ("background-image" | "mask-image", Value::Url(url)) => vec![url.clone()],
+                    ("background-image" | "mask-image", Value::Keyword(k)) if k == "none" => {
+                        Vec::new()
+                    }
+                    ("background-image" | "mask-image", Value::Raw(raw)) => {
+                        extract_css_urls(raw)
+                    }
+                    ("background" | "mask", Value::Raw(raw)) => extract_css_urls(raw),
+                    ("background" | "mask", Value::Url(url)) => vec![url.clone()],
                     _ => Vec::new(),
                 };
                 for url in urls {
@@ -5081,8 +5297,34 @@ input[type="hidden"] { display: none; }
 /* HTML spec: the boolean `hidden` attribute is `display: none`
    (the `[hidden]` UA rule). google.com's search row hides a
    `type="file"` input with `hidden=""` inside the magnifier div —
-   without this it lays out 152px wide and squeezes the textarea. */
-[hidden] { display: none; }
+   without this it lays out 152px wide and squeezes the textarea.
+   `!important` is load-bearing (the spec's rendering rule is
+   `[hidden]:not([hidden="until-found" i]) { display: none
+   !important; }`): author origin beats UA origin, so a plain
+   UA rule loses to any author `display` on the same element —
+   `.menu-panel { display: block; }` + `hidden` (the standard
+   dropdown-nav shape, mozilla.org on-box 2026-12-20: menu
+   expanded as huge unstyled blue links) painted the panel the
+   page meant to keep shut until JS un-hides it. UA `!important`
+   outranks author `!important` in the cascade, so only removing
+   the attribute reveals it, as in a real browser. (`until-found`
+   is not carved out: without `content-visibility` support,
+   treating it as plain hidden is the honest approximation.) */
+[hidden] { display: none !important; }
+/* Closed <details>: only the <summary> renders; every other
+   element child is hidden until `open` is set (HTML rendering
+   rules — the content is in a `::details-content` box with
+   `content-visibility: hidden`). Without this a closed details
+   menu/accordion painted fully expanded. `!important` for the
+   same reason as [hidden]: author `display` on the child must
+   not resurrect it. Direct text-node children are not covered
+   by a selector rule — known partial. */
+details:not([open]) > :not(summary) { display: none !important; }
+/* <template> contents never render in place; a closed <dialog>
+   is not shown until show()/showModal() sets `open`. Plain UA
+   rules (author display may override, as in browsers). */
+template { display: none; }
+dialog:not([open]) { display: none; }
 img { display: inline; }
 /* Stage 15 (M7 Phase 1, Rec 2): `<svg>` and `<canvas>` are replaced
    elements — atomic leaves sized by their intrinsic dimensions, never
@@ -6821,6 +7063,42 @@ fn parse_declarations(block: &str, rule: &mut Rule, errors: &mut Vec<String>) {
                     .declarations
                     .push(decl(prop, parse_value(raw), important)),
             },
+            // `list-style` shorthand: type/position/image in any
+            // order. Only the type is modelled; position/image
+            // tokens are consumed so `list-style: none` (every
+            // nav/footer) expands to `list-style-type: none`
+            // instead of riding through as a shorthand the
+            // cascade drops, leaving the inherited disc marker.
+            // The shorthand resets the type, so no type token
+            // (`inside`, `url(...)`) means the initial `disc`.
+            "list-style" => {
+                let ty = raw
+                    .split_whitespace()
+                    .map(|t| t.to_ascii_lowercase())
+                    .find(|t| {
+                        matches!(
+                            t.as_str(),
+                            "none"
+                                | "disc"
+                                | "circle"
+                                | "square"
+                                | "decimal"
+                                | "decimal-leading-zero"
+                                | "lower-alpha"
+                                | "upper-alpha"
+                                | "lower-roman"
+                                | "upper-roman"
+                                | "lower-latin"
+                                | "upper-latin"
+                        )
+                    })
+                    .unwrap_or_else(|| "disc".to_string());
+                rule.declarations.push(decl(
+                    "list-style-type".to_string(),
+                    Value::Keyword(ty),
+                    important,
+                ));
+            }
             "font" => match expand_font_shorthand(raw, important) {
                 Some(decls) => rule.declarations.extend(decls),
                 None => errors.push(format!("invalid font shorthand dropped: {chunk:?}")),
@@ -10847,6 +11125,30 @@ mod tests {
     }
 
     #[test]
+    fn list_style_shorthand_expands_to_type() {
+        // w3.org nav/footer: `list-style: none` must kill the
+        // inherited disc marker, not ride through as an unknown
+        // shorthand the cascade drops (stray bullets on-box).
+        let sheet = Stylesheet::parse(
+            "ul { list-style: none; } ol { list-style: decimal inside; } \
+             li { list-style: square outside; }",
+        );
+        assert_eq!(
+            decl(&sheet.rules[0], "list-style-type"),
+            Some(&Value::Keyword("none".into()))
+        );
+        assert_eq!(
+            decl(&sheet.rules[1], "list-style-type"),
+            Some(&Value::Keyword("decimal".into()))
+        );
+        assert_eq!(
+            decl(&sheet.rules[2], "list-style-type"),
+            Some(&Value::Keyword("square".into()))
+        );
+        assert!(decl(&sheet.rules[0], "list-style").is_none());
+    }
+
+    #[test]
     fn selectors_and_matching() {
         let sheet = Stylesheet::parse("div, .note, #main, *, div.note { display: block; }");
         assert!(sheet.errors.is_empty());
@@ -11313,9 +11615,43 @@ mod tests {
         let em = MediaCondition::parse("(max-width: 40em)");
         assert_eq!(em.eval(640.0, 800.0, Theme::Light), Some(true));
         assert_eq!(em.eval(641.0, 800.0, Theme::Light), Some(false));
-        // Unknown features evaluate to None, never true/false.
+        // Desktop-truth features answer honestly (see eval):
+        // an unknown feature poisons the whole query, so
+        // `(min-width: 64em) and (hover: hover)` dropping its
+        // rule is how a hidden nav panel painted expanded.
+        for (query, want) in [
+            ("(pointer: fine)", true),
+            ("(pointer: coarse)", false),
+            ("(hover: hover)", true),
+            ("(hover: none)", false),
+            ("(hover)", true),
+            ("(prefers-reduced-motion: no-preference)", true),
+            ("(prefers-reduced-motion: reduce)", false),
+            ("(prefers-reduced-motion)", false),
+            ("(forced-colors: none)", true),
+            ("(display-mode: browser)", true),
+            ("(orientation: landscape)", true),
+            ("(orientation: portrait)", false),
+            ("(min-aspect-ratio: 4/3)", true),
+            ("(max-device-width: 900px)", true),
+            ("(min-width: 64em) and (hover: hover)", false),
+            ("(min-width: 40em) and (hover: hover)", true),
+            ("(max-width: 10em) or (hover: hover)", true),
+            ("(scripting: enabled)", true),
+            ("(color)", true),
+            ("(monochrome)", false),
+        ] {
+            assert_eq!(
+                MediaCondition::parse(query).eval(800.0, 600.0, Theme::Light),
+                Some(want),
+                "{query}"
+            );
+        }
+        // Genuinely unknown features still evaluate to None,
+        // never silently true/false.
         assert_eq!(
-            MediaCondition::parse("(pointer: fine)").eval(800.0, 600.0, Theme::Light),
+            MediaCondition::parse("(made-up-feature: yes)")
+                .eval(800.0, 600.0, Theme::Light),
             None
         );
         assert_eq!(
@@ -14293,11 +14629,16 @@ mod tests {
             ("appearance", "none"),
             ("-webkit-filter", "blur(2px)"),
             ("filter", "blur(2px)"),
-            ("-webkit-mask", "none"),
-            ("mask", "none"),
         ] {
             assert!(!supports_declaration(prop, value), "{prop}: {value}");
         }
+
+        // Mask family is modelled (2026-12-20): supported under
+        // both spellings.
+        assert!(supports_declaration("mask", "none"));
+        assert!(supports_declaration("-webkit-mask-image", "url(icon.svg)"));
+        assert!(supports_declaration("mask-size", "contain"));
+        assert!(supports_declaration("-webkit-mask-repeat", "no-repeat"));
 
         // Accepted no-ops: valid values supported, junk not.
         assert!(supports_declaration("-webkit-text-size-adjust", "100%"));
