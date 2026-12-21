@@ -9,9 +9,12 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.58** (on-box painting partials: SVG cascade/mask
-icons, scroll-repaint identity, load-progress guards; Bright & Cool
-new-tab/welcome, gradient tabs, gradient address-bar loading fill).
+Current version: **0.10.59** (tok-js complete-Math JIT intrinsics:
+Pluto host shim now serves libm ids 13–24 — hypot/log2/log10/log1p/
+expm1/cbrt/sinh/cosh/tanh/asinh/acosh/atanh; on-box painting partials:
+SVG cascade/mask icons, scroll-repaint identity, load-progress guards;
+Bright & Cool new-tab/welcome, gradient tabs, gradient address-bar
+loading fill).
 Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.

@@ -2314,6 +2314,71 @@ mod tests {
     }
 
     #[test]
+    fn math_libm_ids_13_to_24_hot_loop() {
+        // Complete-Math intrinsics (tok-js c792a78) reach libm
+        // through tok_host::tok_libm_addr ids 13..=24 when the
+        // JIT compiles this hot loop; before the shim wiring
+        // jitMathCode refused every one of these and the calls
+        // silently stayed in the interpreter. Same shape as
+        // tok-js tests/35-math2.js. Expected value computed in
+        // Rust in the same summation order (cbrt with the
+        // exact-cube correction both shims apply).
+        let (_g, mut r) = realm();
+        r.eval(
+            EvalKind::Classic,
+            "function tokMathHot(x) { var s = 0; \
+             for (var i = 1; i < 1000; i++) { \
+               s += Math.hypot(i, 3) + Math.log2(i) + Math.log10(i) + \
+                    Math.log1p(i / 100) + Math.expm1(i / 1000) + \
+                    Math.cbrt(i) + Math.sinh(i / 1000) + \
+                    Math.cosh(i / 1000) + Math.tanh(i / 100) + \
+                    Math.asinh(i / 100) + Math.acosh(1 + i / 100) + \
+                    Math.atanh(i / 2000); \
+             } return s + x; }",
+            "test.js",
+        )
+        .unwrap();
+        let mut expected = 0.0f64;
+        for i in 1..1000 {
+            let i = i as f64;
+            let cbrt = {
+                let root = i.cbrt();
+                let n = root.round();
+                if n * n * n == i { n } else { root }
+            };
+            expected += i.hypot(3.0)
+                + i.log2()
+                + i.log10()
+                + (i / 100.0).ln_1p()
+                + (i / 1000.0).exp_m1()
+                + cbrt
+                + (i / 1000.0).sinh()
+                + (i / 1000.0).cosh()
+                + (i / 100.0).tanh()
+                + (i / 100.0).asinh()
+                + (1.0 + i / 100.0).acosh()
+                + (i / 2000.0).atanh();
+        }
+        // Call three times like tok-js's differential: first
+        // calls may run interpreted/OSR, later ones JIT'd; all
+        // must agree bit-for-bit with the Rust computation.
+        for x in [1.0, 2.0, 3.0] {
+            assert_eq!(
+                r.eval_expr(&format!("tokMathHot({x})")).unwrap(),
+                JsValue::Number(expected + x),
+                "tokMathHot({x})"
+            );
+        }
+        // Cold-path edges through the same realm.
+        assert_eq!(r.eval_expr("Math.cbrt(27)").unwrap(), JsValue::Number(3.0));
+        assert_eq!(
+            r.eval_expr("Math.hypot(Infinity, NaN)").unwrap(),
+            JsValue::Number(f64::INFINITY)
+        );
+        assert_eq!(r.eval_expr("Math.log2(8)").unwrap(), JsValue::Number(3.0));
+    }
+
+    #[test]
     fn bytecode_deopts_modules_and_await_run() {
         let (_g, mut r) = realm();
         // Bytecode stays an honest deopt (no serialisation).

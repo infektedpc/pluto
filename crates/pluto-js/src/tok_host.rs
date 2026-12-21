@@ -20,7 +20,7 @@
 //! long   tok_jit_seal(void *ptr, long size);  // RW -> RX, 0 ok, -1 failure
 //! double tok_jit_call_d(void *fn, double *args);
 //! double tok_jit_call2(void *fn, double *args, long *bail);
-//! long   tok_libm_addr(long id);  // Math intrinsic addresses, ids 1..=12
+//! long   tok_libm_addr(long id);  // Math intrinsic addresses, ids 1..=24
 //! void   pluto_console(long level, const char *msg, long len);
 //! ```
 //!
@@ -720,11 +720,35 @@ extern "C" fn tok_math_atan2(y: f64, x: f64) -> f64 {
 extern "C" fn tok_math_fmod(x: f64, y: f64) -> f64 {
     x % y
 }
+extern "C" fn tok_math_hypot(x: f64, y: f64) -> f64 {
+    x.hypot(y)
+}
+math1!(tok_math_log2, log2);
+math1!(tok_math_log10, log10);
+math1!(tok_math_log1p, ln_1p);
+math1!(tok_math_expm1, exp_m1);
+extern "C" fn tok_math_cbrt(x: f64) -> f64 {
+    // Exact cubes: libm cbrt(27) is 3.0000000000000004, JS
+    // wants 3 (mirrors tok_math_cbrt in jit_shim.c).
+    let r = x.cbrt();
+    let n = tok_math_round(r);
+    if n * n * n == x { n } else { r }
+}
+math1!(tok_math_sinh, sinh);
+math1!(tok_math_cosh, cosh);
+math1!(tok_math_tanh, tanh);
+math1!(tok_math_asinh, asinh);
+math1!(tok_math_acosh, acosh);
+math1!(tok_math_atanh, atanh);
 
 /// Address of a Math helper for JIT-emitted calls. IDs must match
 /// jitCallLibm callers in js.tok (and jit_shim.c): 1 pow, 2 log,
 /// 3 exp, 4 sin, 5 cos, 6 tan, 7 asin, 8 acos, 9 atan, 10 atan2,
-/// 11 fmod, 12 round. Unknown id returns 0.
+/// 11 fmod, 12 round, 13 hypot, 14 log2, 15 log10, 16 log1p,
+/// 17 expm1, 18 cbrt, 19 sinh, 20 cosh, 21 tanh, 22 asinh,
+/// 23 acosh, 24 atanh. Unknown id returns 0 (js.tok's
+/// jitMathCode then refuses the intrinsic and the call stays
+/// in the interpreter, so a missing id degrades, never traps).
 #[unsafe(no_mangle)]
 pub extern "C" fn tok_libm_addr(id: i64) -> i64 {
     let p: usize = match id {
@@ -740,6 +764,18 @@ pub extern "C" fn tok_libm_addr(id: i64) -> i64 {
         10 => tok_math_atan2 as *const () as usize,
         11 => tok_math_fmod as *const () as usize,
         12 => tok_math_round as *const () as usize,
+        13 => tok_math_hypot as *const () as usize,
+        14 => tok_math_log2 as *const () as usize,
+        15 => tok_math_log10 as *const () as usize,
+        16 => tok_math_log1p as *const () as usize,
+        17 => tok_math_expm1 as *const () as usize,
+        18 => tok_math_cbrt as *const () as usize,
+        19 => tok_math_sinh as *const () as usize,
+        20 => tok_math_cosh as *const () as usize,
+        21 => tok_math_tanh as *const () as usize,
+        22 => tok_math_asinh as *const () as usize,
+        23 => tok_math_acosh as *const () as usize,
+        24 => tok_math_atanh as *const () as usize,
         _ => 0,
     };
     p as i64
@@ -7443,5 +7479,53 @@ mod tests {
         assert_eq!(tok_jit_seal(core::ptr::null_mut(), 16), -1);
         assert!(tok_jit_alloc(0).is_null());
         assert!(tok_jit_call_d(core::ptr::null_mut(), args.as_mut_ptr()).is_nan());
+    }
+
+    /// Every libm id js.tok's JIT can ask for (1..=24) resolves
+    /// to a callable helper; unknown ids return 0 so jitMathCode
+    /// degrades to the interpreter instead of emitting a call
+    /// through a null address. Ids 13..=24 are the complete-Math
+    /// additions (tok-js c792a78): hypot/log2/log10/log1p/expm1/
+    /// cbrt/sinh/cosh/tanh/asinh/acosh/atanh.
+    #[test]
+    fn libm_addr_ids_1_to_24_resolve_and_compute() {
+        for id in 1..=24 {
+            assert_ne!(tok_libm_addr(id), 0, "libm id {id} unresolved");
+        }
+        for id in [0, 25, -1] {
+            assert_eq!(tok_libm_addr(id), 0, "libm id {id} must be unknown");
+        }
+        // SAFETY: ids checked non-zero above; signatures match
+        // jit_shim.c (13 hypot is the only two-arg addition).
+        let call1 = |id: i64, x: f64| -> f64 {
+            let f: extern "C" fn(f64) -> f64 =
+                unsafe { core::mem::transmute(tok_libm_addr(id) as usize) };
+            f(x)
+        };
+        let hypot: extern "C" fn(f64, f64) -> f64 =
+            unsafe { core::mem::transmute(tok_libm_addr(13) as usize) };
+        assert_eq!(hypot(3.0, 4.0), 5.0);
+        assert_eq!(hypot(f64::INFINITY, f64::NAN), f64::INFINITY);
+        assert_eq!(call1(14, 8.0), 3.0); // log2
+        assert_eq!(call1(15, 1000.0), 3.0); // log10
+        assert_eq!(call1(16, 0.0), 0.0); // log1p
+        assert!((call1(16, 1.0) - core::f64::consts::LN_2).abs() < 1e-15);
+        assert_eq!(call1(17, 0.0), 0.0); // expm1
+        assert!((call1(17, 1.0) - (core::f64::consts::E - 1.0)).abs() < 1e-15);
+        assert_eq!(call1(18, 27.0), 3.0); // cbrt exact cube
+        assert_eq!(call1(18, -8.0), -2.0);
+        assert_eq!(call1(19, 0.0), 0.0); // sinh
+        assert_eq!(call1(20, 0.0), 1.0); // cosh
+        assert_eq!(call1(21, 0.0), 0.0); // tanh
+        assert_eq!(call1(22, 0.0), 0.0); // asinh
+        assert_eq!(call1(23, 1.0), 0.0); // acosh
+        assert_eq!(call1(24, 0.0), 0.0); // atanh
+        // Round-trip a hyperbolic pair against the identity
+        // cosh^2 - sinh^2 = 1 so a swapped id cannot pass.
+        let (s, c) = (call1(19, 0.7), call1(20, 0.7));
+        assert!((c * c - s * s - 1.0).abs() < 1e-15);
+        assert!((call1(22, s) - 0.7).abs() < 1e-15);
+        assert!((call1(23, c) - 0.7).abs() < 1e-15);
+        assert!((call1(24, call1(21, 0.7)) - 0.7).abs() < 1e-15);
     }
 }
