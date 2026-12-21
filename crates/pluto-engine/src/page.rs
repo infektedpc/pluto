@@ -124,7 +124,9 @@ use tokio_util::sync::CancellationToken;
 /// a slow tab thread never blocks the load.
 pub struct LoadSinks {
     pub images: Option<UnboundedSender<ImageRequest>>,
-    pub progress: Option<UnboundedSender<(u64, Option<u64>)>>,
+    /// `(epoch, received, total)` — epoch-tagged so the shell can
+    /// drop progress that lands after the commit (2026-12-20).
+    pub progress: Option<UnboundedSender<(u64, u64, Option<u64>)>>,
     /// Stage 12 Rec 1: the tab's shared pre-fetched module
     /// sources. The load fills it while fetching module scripts
     /// (see `StreamingLoad::fetch_module_graph`); the realm's
@@ -1610,7 +1612,7 @@ pub async fn load_page_cancellable_with_hooks(
                         headers = Some(map);
                         got_headers = true;
                         if let Some(tx) = &progress_tx {
-                            let _ = tx.send((0, total));
+                            let _ = tx.send((epoch, 0, total));
                         }
                     }
                     ResourceEvent::BodyChunk { bytes, .. } => {
@@ -1619,7 +1621,7 @@ pub async fn load_page_cancellable_with_hooks(
                         }
                         received += bytes.len() as u64;
                         if let Some(tx) = &progress_tx {
-                            let _ = tx.send((received, total));
+                            let _ = tx.send((epoch, received, total));
                         }
                         if is_download {
                             download_body.extend_from_slice(&bytes);
@@ -5086,14 +5088,19 @@ mod tests {
         assert_eq!(req.url, format!("http://127.0.0.1:{}/small.png", addr.port()));
         assert!(req.is_imageset, "srcset selection rides the imageset label");
         assert!(img_rx.try_recv().is_err(), "no second image report");
-        // Progress: (0, total) on headers, then the full body.
-        let (first, total) = prog_rx.try_recv().expect("progress on headers");
+        // Progress: (epoch, 0, total) on headers, then the full
+        // body (epoch-tagged since 2026-12-20 so late progress
+        // cannot resurrect the shell loading overlay).
+        let (epoch, first, total) = prog_rx.try_recv().expect("progress on headers");
         assert_eq!((first, total), (0, Some(BODY.len() as u64)));
-        let mut last = (first, total);
+        let mut last = (epoch, first, total);
         while let Ok(p) = prog_rx.try_recv() {
             last = p;
         }
-        assert_eq!(last, (BODY.len() as u64, Some(BODY.len() as u64)));
+        assert_eq!(
+            last,
+            (epoch, BODY.len() as u64, Some(BODY.len() as u64))
+        );
     }
 
     /// Stage 13 Rec 12c: the internal crash page renders

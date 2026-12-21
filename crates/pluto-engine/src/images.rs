@@ -596,7 +596,7 @@ impl ImageStore {
 
     fn collect_inline_background_urls(&self, dom: &Dom, id: NodeId, out: &mut Vec<String>) {
         if let Some(style) = dom.attr(id, "style")
-            && style.contains("background")
+            && (style.contains("background") || style.contains("mask"))
         {
             for url in pluto_css::extract_css_urls(style) {
                 if !out.contains(&url) {

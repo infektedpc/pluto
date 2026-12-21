@@ -177,7 +177,7 @@ pub mod transport;
 /// `FrameMarker`, the iframe paint-order splice point, and
 /// `BrowserToRenderer` gains `SetDisplayScale`, both
 /// appended last so existing discriminants never move).
-pub const PROTOCOL_VERSION: u32 = 34;
+pub const PROTOCOL_VERSION: u32 = 35;
 
 /// What went wrong decoding a versioned message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -784,8 +784,16 @@ pub enum RendererToBrowser {
     /// document body received so far, against the `Content-Length`
     /// when the server sent one (`None` = indeterminate — the
     /// shell shows a spinner, not a percentage). Document load
-    /// only; subresource progress is out of scope.
+    /// only; subresource progress is out of scope. `epoch` is the
+    /// navigation epoch (2026-12-20): progress travels its own
+    /// channel in the worker, so the final chunk's progress can
+    /// be emitted AFTER `DidCommit` cleared the shell's progress
+    /// — resurrecting the "Loading… N bytes" overlay on a loaded
+    /// page (mozilla.org stuck loading overlay on-box). The shell
+    /// drops progress whose epoch is not newer than the committed
+    /// epoch, the same stale guard as `TitleChanged`/`LoadFailed`.
     LoadProgress {
+        epoch: u64,
         received: u64,
         total: Option<u64>,
     },
@@ -2117,7 +2125,7 @@ mod tests {
         // move), and 28 -> 29 (Record 161: `BrowserToRenderer`
         // gains `SetViewportScroll`, appended last so existing
         // postcard discriminants never move).
-        assert_eq!(PROTOCOL_VERSION, 34);
+        assert_eq!(PROTOCOL_VERSION, 35);
     }
 
     #[test]
@@ -2573,10 +2581,12 @@ mod tests {
                 },
             },
             RendererToBrowser::LoadProgress {
+                epoch: 3,
                 received: 4096,
                 total: Some(16384),
             },
             RendererToBrowser::LoadProgress {
+                epoch: 3,
                 received: 4096,
                 total: None,
             },

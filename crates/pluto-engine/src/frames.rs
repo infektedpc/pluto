@@ -584,6 +584,21 @@ fn translate_item(
             width: *width,
             height: *height,
         },
+        DisplayItem::MaskedImage {
+            resource,
+            x,
+            y,
+            width,
+            height,
+            color,
+        } => DisplayItem::MaskedImage {
+            resource: id(resource)?,
+            x: x + dx,
+            y: y + dy,
+            width: *width,
+            height: *height,
+            color: *color,
+        },
         DisplayItem::RoundedRect {
             x,
             y,
@@ -778,6 +793,7 @@ pub fn splice_frame_list_at(
 ) {
     let [x, y, width, height] = rect;
     if width <= 0.0 || height <= 0.0 { return; }
+    parent.bump_generation();
     parent.0.push(DisplayItem::PushClip { x, y, width, height, radii: None, shape: None });
     for item in &child.0 {
         if let Some(translated) = translate_item(item, origin.0, origin.1, remap) {
@@ -830,6 +846,7 @@ pub fn splice_frame_list_at_marker(
         }
         spliced.push(DisplayItem::PopClip);
     }
+    parent.bump_generation();
     parent.0.splice(pos..pos + 1, spliced);
     true
 }
@@ -1044,6 +1061,7 @@ mod tests {
                 DisplayItem::PopFixed,
             ],
             None,
+            0,
         );
         let remap = HashMap::from([(ResourceId(7), ResourceId(99))]);
         splice_frame_list(&mut parent, &child, [50.0, 60.0, 300.0, 150.0], &remap);
@@ -1081,6 +1099,7 @@ mod tests {
                 fill([0.0, 1.0, 0.0, 1.0]),
             ],
             None,
+            0,
         );
         let child = DisplayList(
             vec![
@@ -1089,6 +1108,7 @@ mod tests {
                 DisplayItem::FrameMarker { id: 7 },
             ],
             None,
+            0,
         );
         let remap = HashMap::new();
         assert!(splice_frame_list_at_marker(

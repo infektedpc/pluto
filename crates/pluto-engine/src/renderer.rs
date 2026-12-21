@@ -2766,9 +2766,9 @@ struct TabState {
     /// check above: (width, height, has_frame) per element.
     last_media_sizes: HashMap<NodeId, (u32, u32, bool)>,
     /// Document-load progress reports from the load task.
-    progress_tx: tokio::sync::mpsc::UnboundedSender<(u64, Option<u64>)>,
+    progress_tx: tokio::sync::mpsc::UnboundedSender<(u64, u64, Option<u64>)>,
     /// Load progress, received by the main loop (see `exec_rx`).
-    progress_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u64, Option<u64>)>>,
+    progress_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u64, u64, Option<u64>)>>,
     /// The decoded-image map of the last layout pass (Stage 11
     /// Rec 11): the animation visibility check walks it for
     /// animated nodes.
@@ -4038,7 +4038,35 @@ async fn tab_main(
             }
             outcome = load_outcome_rx.recv() => {
                 let Some(outcome) = outcome else { break };
+                // A final outcome for the CURRENT navigation
+                // settles loading (DidCommit / LoadFailed /
+                // DownloadOffered clear the shell's progress).
+                // Progress rides its own unbounded channel, so
+                // chunk reports queued while this thread was
+                // busy can still be sitting in `progress_rx` —
+                // forwarded after the commit, they resurrect
+                // "Loading… N bytes" on a loaded page (the
+                // stuck bottom-left overlay, on-box 2026-12-20;
+                // only the shell's 10 s stale-progress settle
+                // eventually cleared it). The load task sends
+                // every progress report before its outcome, and
+                // no new navigation can start while this loop
+                // is inside `handle_nav_outcome`, so draining
+                // after a current-epoch final outcome drops
+                // exactly the stale reports. A Partial keeps
+                // loading; a stale-epoch outcome must not eat
+                // the live navigation's progress.
+                let settles_loading = !matches!(outcome, LoadOutcome::Partial { .. })
+                    && match &outcome {
+                        LoadOutcome::Loaded { epoch, .. }
+                        | LoadOutcome::Partial { epoch, .. }
+                        | LoadOutcome::Download { epoch, .. }
+                        | LoadOutcome::Failed { epoch, .. } => *epoch == state.nav_epoch,
+                    };
                 handle_nav_outcome(&mut state, &events, outcome).await;
+                if settles_loading {
+                    while progress_rx.try_recv().is_ok() {}
+                }
             }
             req = image_request_rx.recv() => {
                 let Some(req) = req else { break };
@@ -4069,13 +4097,13 @@ async fn tab_main(
                 handle_frame_event(&mut state, &events, frame_event).await;
             }
             progress = progress_rx.recv() => {
-                let Some((received, total)) = progress else { break };
+                let Some((epoch, received, total)) = progress else { break };
                 // Stage 11 Rec 9: document-load progress to the
                 // shell's progress bar (indeterminate when the
                 // server sent no Content-Length).
                 if !emit_tab(
                     &events,
-                    RendererToBrowser::LoadProgress { received, total },
+                    RendererToBrowser::LoadProgress { epoch, received, total },
                 )
                 .await
                 {
@@ -6531,7 +6559,7 @@ async fn with_caret(state: &mut TabState, base: Arc<DisplayList>) -> Arc<Display
     if items.is_empty() {
         return base;
     }
-    let mut list = DisplayList(base.0.clone(), base.1);
+    let mut list = (*base).clone();
     for item in items {
         list.push(item);
     }
