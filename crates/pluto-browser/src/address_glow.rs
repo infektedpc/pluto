@@ -114,6 +114,19 @@ pub fn load_fraction(received: u64, total: Option<u64>) -> f32 {
 /// The fade's opacity at `elapsed` seconds since the load
 /// completed: 1.0 through the 350 ms flash hold, then an
 /// ease-in-out fade to 0.0 over 0.8 s.
+/// Address-bar gradient fill strength (Erin, 2026-12-21): the bar
+/// itself fills with the Bright & Cool tab gradient while loading
+/// instead of a ring circling it. Live load: 0.35 at 0% (already
+/// visibly coloured) brightening to 1.0 at 100%; indeterminate
+/// sits mid. After completion the flash/fade alpha drives it back
+/// to 0.0 = plain white, loaded.
+pub fn fill_strength(progress: Option<(u64, Option<u64>)>, fade: Option<f32>) -> f32 {
+    match progress {
+        Some((received, total)) => 0.35 + 0.65 * load_fraction(received, total),
+        None => fade.map_or(0.0, glow_fade_alpha),
+    }
+}
+
 pub fn glow_fade_alpha(elapsed: f32) -> f32 {
     if elapsed < GLOW_FLASH_HOLD_SECS {
         1.0
@@ -358,6 +371,7 @@ pub struct AddressGlow {
 }
 
 impl AddressGlow {
+    #[allow(dead_code)] // ring retired for address bar (Erin 2026-12-21); frozen-tab sweep + tests remain
     /// The glow for the active tab's state: a live load drives it
     /// from `progress`; a finished load (`fade = Some(elapsed)`)
     /// draws the full outline at the fade's alpha.
@@ -580,6 +594,16 @@ mod tests {
         // Indeterminate: the old bar's half-bar behaviour.
         assert!(approx(load_fraction(0, None), 0.5));
         assert!(approx(load_fraction(9999, None), 0.5));
+    }
+
+    #[test]
+    fn fill_strength_loading_brightens_then_returns_white() {
+        assert!(approx(fill_strength(None, None), 0.0));
+        assert!(approx(fill_strength(Some((0, Some(100))), None), 0.35));
+        assert!(approx(fill_strength(Some((50, Some(100))), None), 0.675));
+        assert!(approx(fill_strength(Some((100, Some(100))), None), 1.0));
+        assert!(approx(fill_strength(None, Some(0.1)), 1.0));
+        assert!(approx(fill_strength(None, Some(2.0)), 0.0));
     }
 
     #[test]

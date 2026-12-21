@@ -64,6 +64,23 @@ pub fn accent(_theme: &cosmic::Theme) -> Color {
 
 /// White — the palette's `neutral_10`, `#FFFFFF`. Read from
 /// the theme, never hardcoded.
+/// Bright & Cool violet `#8F00FF` (Erin, 2026-12-18).
+pub fn violet() -> Color {
+    Color::from_rgb8(0x8f, 0x00, 0xff)
+}
+/// Bright & Cool turquoise `#40E0D0`.
+pub fn turquoise() -> Color {
+    Color::from_rgb8(0x40, 0xe0, 0xd0)
+}
+/// Bright & Cool indigo `#3C40C6`.
+pub fn indigo() -> Color {
+    Color::from_rgb8(0x3c, 0x40, 0xc6)
+}
+/// Bright & Cool indigo depth `#4B0082`.
+pub fn depth() -> Color {
+    Color::from_rgb8(0x4b, 0x00, 0x82)
+}
+
 pub fn white(theme: &cosmic::Theme) -> Color {
     Color::from(theme.cosmic().palette.neutral_10)
 }

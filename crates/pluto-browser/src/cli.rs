@@ -306,7 +306,7 @@ impl PlutoBrowser {
                     // tab, like the "+" button and Ctrl+T — the
                     // homepage is for startup and the empty
                     // address bar, not for new tabs.
-                    let url = url.unwrap_or_else(|| "about:blank".to_string());
+                    let url = url.unwrap_or_else(|| crate::NEW_TAB_URL.to_string());
                     self.new_tab(url.clone());
                     CliOutcome::ok(format!(
                         "opened tab {}: {}",

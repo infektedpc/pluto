@@ -660,6 +660,7 @@ mod tests {
                 color: [1.0, 0.0, 0.0, 1.0],
             }],
             None,
+            0,
         );
         let slot: SharedThumbnail = Arc::new(Mutex::new(ThumbnailSlot::default()));
         capture_thumbnail(

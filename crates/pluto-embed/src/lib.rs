@@ -349,7 +349,7 @@ impl EmbedEvent {
                 status,
                 replace,
             },
-            RendererToBrowser::LoadProgress { received, total } => {
+            RendererToBrowser::LoadProgress { epoch: _, received, total } => {
                 EmbedEvent::LoadProgress { received, total }
             }
             RendererToBrowser::LoadFailed { url, reason, .. } => {
@@ -464,7 +464,7 @@ impl EmbedRenderer {
 /// untouched; only the displayed text goes. Every other URL
 /// shows as itself.
 pub fn address_display(url: &str) -> &str {
-    if url == "about:blank" { "" } else { url }
+    if url == "about:blank" || url == "about:newtab" { "" } else { url }
 }
 
 #[cfg(test)]
@@ -474,6 +474,7 @@ mod tests {
     #[test]
     fn record161_address_display_hides_about_blank_only() {
         assert_eq!(address_display("about:blank"), "");
+        assert_eq!(address_display("about:newtab"), "");
         assert_eq!(address_display("about:settings"), "about:settings");
         assert_eq!(address_display("https://example.com/"), "https://example.com/");
         assert_eq!(address_display(""), "");

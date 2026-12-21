@@ -132,6 +132,10 @@ enum TabKind {
     Web,
     /// The Settings page tab.
     Settings,
+    /// The Bright & Cool new-tab page (Erin, 2026-12-21).
+    NewTab,
+    /// The first-run welcome page (Erin, 2026-12-21).
+    Welcome,
 }
 
 /// The Settings page's address (settings-as-a-tab-page,
@@ -140,6 +144,15 @@ enum TabKind {
 /// bar. It is not a fetchable URL — `commit_tab` intercepts it
 /// before any worker is involved.
 pub const SETTINGS_URL: &str = "about:settings";
+/// The new-tab page: Pluto's default startup page and every
+/// user-opened new tab. Shell widgets, no worker/fetch.
+pub const NEW_TAB_URL: &str = "about:newtab";
+/// The welcome page: shown on the very first launch after
+/// install, and reachable by typing `about:welcome`.
+pub const WELCOME_URL: &str = "about:welcome";
+/// The address bar's widget id, so opening a new tab can focus
+/// it for immediate typing (Erin, 2026-12-21).
+const ADDRESS_INPUT_ID: &str = "address-input";
 
 /// A tab's renderer sandbox state (record 125, M10 Rec 3),
 /// derived from the child's `SandboxReport`, the in-process
@@ -280,6 +293,8 @@ struct Tab {
     /// checkbox apply and persist immediately, so they read
     /// straight off the shell.
     settings_draft: Option<SettingsDraft>,
+    /// The new-tab page's search/address draft.
+    newtab_query: String,
     /// The page title, from the worker's `TitleChanged` (Stage
     /// 11 Rec 8); the URL until the first title arrives. Shown
     /// in the tab strip and, for the active tab, the window title.
@@ -484,10 +499,16 @@ impl Tab {
     /// types a URL, which navigates normally via `commit_tab`.
     fn new(id: u64, url: String) -> Self {
         let blank = url == "about:blank";
+        let kind = match url.as_str() {
+            NEW_TAB_URL => TabKind::NewTab,
+            WELCOME_URL => TabKind::Welcome,
+            _ => TabKind::Web,
+        };
+        let internal = kind != TabKind::Web;
         Self {
             id,
             javascript: true,
-            kind: TabKind::Web,
+            kind,
             compositor: Compositor::new(),
             renderer_tx: None,
             resources: Arc::new(ResourceTable::new()),
@@ -498,10 +519,11 @@ impl Tab {
             history_nav: false,
             pending_scroll_restore: None,
             ws_commands: std::collections::HashMap::new(),
-            title: if blank {
-                "New Tab".to_string()
-            } else {
-                url.clone()
+            title: match kind {
+                TabKind::NewTab => "New Tab".to_string(),
+                TabKind::Welcome => "Welcome to Pluto".to_string(),
+                _ if blank => "New Tab".to_string(),
+                _ => url.clone(),
             },
             favicon_id: None,
             favicon_by_origin: std::collections::HashMap::new(),
@@ -509,16 +531,17 @@ impl Tab {
             url_input: address_display(&url).to_string(), // Record 161: a new tab's about:blank shows as an empty bar.
             url_input_dirty: false,
             active_url: url.clone(),
-            status: if blank {
+            status: if blank || internal {
                 String::new()
             } else {
                 format!("Loading {url}…")
             },
-            pending_url: if blank { None } else { Some(url) },
+            pending_url: if blank || internal { None } else { Some(url) },
             progress: None,
             progress_at: None,
             console_lines: Vec::new(),
             settings_draft: None,
+            newtab_query: String::new(),
             inspector_epoch: 0,
             nav_epoch: 0,
             title_epoch: 0,
@@ -732,6 +755,10 @@ impl Tab {
     fn is_settings(&self) -> bool {
         self.kind == TabKind::Settings
     }
+    fn is_new_tab(&self) -> bool { self.kind == TabKind::NewTab }
+    fn is_welcome(&self) -> bool { self.kind == TabKind::Welcome }
+    /// Shell-widget page (settings/new-tab/welcome): no worker.
+    fn is_internal(&self) -> bool { self.kind != TabKind::Web }
 
     /// Append console lines, evicting the oldest past
     /// [`CONSOLE_LINES_CAP`] (Stage 17, M9 stages 1–2).
@@ -742,6 +769,45 @@ impl Tab {
             self.console_lines.drain(..excess);
         }
     }
+}
+
+/// One user-added/edited new-tab shortcut tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NewTabTile { title: String, url: String }
+
+/// The tile add/edit form state (plus tile / ✎ on a tile).
+#[derive(Debug, Clone)]
+struct TileEditor {
+    /// URL being edited; `None` = adding a new tile.
+    original: Option<String>,
+    title: String,
+    url: String,
+    error: Option<String>,
+}
+
+/// Top-5 most visited (title,url) from history records:
+/// count desc, then most recent. Internal pages excluded.
+fn most_visited(records: &[HistoryRecord]) -> Vec<(String, String)> {
+    let mut stats: Vec<(String, String, usize, usize)> = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        if !(r.url.starts_with("http://") || r.url.starts_with("https://")) { continue; }
+        if let Some(e) = stats.iter_mut().find(|e| e.1 == r.url) {
+            e.2 += 1; e.3 = i;
+            if let Some(t) = &r.title { if !t.is_empty() { e.0 = t.clone(); } }
+        } else {
+            let title = r.title.clone().filter(|t| !t.is_empty())
+                .unwrap_or_else(|| tile_host(&r.url));
+            stats.push((title, r.url.clone(), 1, i));
+        }
+    }
+    stats.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.cmp(&a.3)));
+    stats.into_iter().take(5).map(|(t, u, _, _)| (t, u)).collect()
+}
+
+fn tile_host(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+        .trim_start_matches("www.").to_string()
 }
 
 /// The bookmark dialog's draft state (follow-up UI work,
@@ -1235,6 +1301,13 @@ pub struct PlutoBrowser {
     /// bar. New tabs open a blank page (records 93–94). A
     /// normalized URL, persisted.
     homepage: String,
+    /// Whether the first-run welcome page has been shown.
+    welcome_seen: bool,
+    /// User-added/edited new-tab tiles + hidden most-visited.
+    newtab_tiles: Vec<NewTabTile>,
+    newtab_removed: Vec<String>,
+    tile_editor: Option<TileEditor>,
+    tile_favicons: std::collections::HashMap<String, pluto_paint::DecodedImage>,
     /// The default search provider (settings round,
     /// 2026-11-28): address-bar input that is a query rather
     /// than a URL goes to this provider. Persisted.
@@ -1736,6 +1809,17 @@ pub enum Message {
     /// Open a new tab (Stage 11 Rec 4): the tab strip's "+" and
     /// the menu's "New Tab" item, plus Ctrl+T.
     NewTab,
+    /// The new-tab page search field changed / was submitted.
+    NewTabSearchChanged(String),
+    NewTabSearchSubmit,
+    TileAdd,
+    TileEdit(String),
+    TileRemove(String),
+    TileEditorTitleChanged(String),
+    TileEditorUrlChanged(String),
+    TileEditorSave,
+    TileEditorCancel,
+    TileFaviconFetched(String, Option<Vec<u8>>),
     /// Close the tab at this strip index (Stage 11 Rec 4): the
     /// tab's "×" button, plus Ctrl+W. The last tab cannot close.
     CloseTab(usize),
@@ -1979,6 +2063,47 @@ impl PlutoBrowser {
         self.tabs.push(tab);
         self.active_tab = self.tabs.len() - 1;
         self.sync_window_title();
+    }
+
+    /// Open the new-tab page and focus the address bar, ready
+    /// to type — every browser does this; Pluto now does too.
+    fn open_new_tab(&mut self) -> Task<Message> {
+        self.menu_open = false;
+        self.tab_preview = None;
+        self.new_tab(NEW_TAB_URL.to_string());
+        Self::focus_text_input(ADDRESS_INPUT_ID)
+    }
+
+    /// The 5 tiles shown: user tiles first, then most-visited
+    /// filling the rest (hidden/duplicate URLs skipped).
+    fn display_tiles(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self.newtab_tiles.iter()
+            .map(|t| (t.title.clone(), t.url.clone())).collect();
+        for (title, url) in most_visited(self.history_store.records()) {
+            if out.len() >= 5 { break; }
+            if self.newtab_removed.contains(&url) { continue; }
+            if out.iter().any(|(_, u)| u == &url) { continue; }
+            out.push((title, url));
+        }
+        out.truncate(5);
+        out
+    }
+
+    /// Fetch `{origin}/favicon.ico` for a saved tile; the
+    /// result lands as `TileFaviconFetched`, decoded + cached.
+    fn fetch_tile_favicon(&self, url: String) -> Task<Message> {
+        let origin = pluto_ipc::origin_of(&url);
+        if !origin.starts_with("http") { return Task::none(); }
+        let loader = Arc::clone(self.broker.loader());
+        Task::perform(
+            async move {
+                let bytes = loader.fetch(&format!("{origin}/favicon.ico")).await.ok()
+                    .filter(|r| r.status.is_success() && !r.body.is_empty())
+                    .map(|r| r.body);
+                Message::TileFaviconFetched(url, bytes)
+            },
+            cosmic::Action::App,
+        )
     }
 
     /// Open a new tab from script (`window.open`, record 107):
@@ -3205,6 +3330,9 @@ impl PlutoBrowser {
             user_agent_override_domain: self.user_agent_override_domain,
             theme: self.theme_pref,
             homepage: self.homepage.clone(),
+            welcome_seen: self.welcome_seen,
+            newtab_tiles: self.newtab_tiles.clone(),
+            newtab_removed: self.newtab_removed.clone(),
             search_provider: self.search_provider,
             devtools_height_frac: self.devtools_height_frac,
             devtools_view: self.devtools_view,
@@ -3294,25 +3422,38 @@ impl PlutoBrowser {
         // (the worker starts on the next subscription pass;
         // `pending_url` holds the URL until `RendererReady`
         // flushes it, exactly like a fresh tab's first load).
-        if url == SETTINGS_URL {
+        if matches!(url.as_str(), SETTINGS_URL | NEW_TAB_URL | WELCOME_URL) {
             let homepage = self.homepage.clone();
             {
                 let tab = &mut self.tabs[tab_index];
-                tab.kind = TabKind::Settings;
-                tab.title = "Settings".to_string();
-                tab.active_url = SETTINGS_URL.to_string();
-                tab.url_input = SETTINGS_URL.to_string();
-                tab.status = "Settings".to_string();
+                tab.kind = match url.as_str() {
+                    SETTINGS_URL => TabKind::Settings,
+                    NEW_TAB_URL => TabKind::NewTab,
+                    _ => TabKind::Welcome,
+                };
+                tab.title = match tab.kind {
+                    TabKind::Settings => "Settings".to_string(),
+                    TabKind::NewTab => "New Tab".to_string(),
+                    _ => "Welcome to Pluto".to_string(),
+                };
+                tab.active_url = url.clone();
+                tab.url_input = address_display(&url).to_string();
+                tab.url_input_dirty = false;
+                tab.status = String::new();
                 tab.pending_url = None;
-                tab.settings_draft = Some(SettingsDraft::new(&homepage));
+                tab.progress = None;
+                tab.newtab_query.clear();
+                tab.settings_draft = (tab.kind == TabKind::Settings)
+                    .then(|| SettingsDraft::new(&homepage));
             }
             self.sync_window_title();
             return;
         }
-        if self.tabs[tab_index].is_settings() {
+        if self.tabs[tab_index].is_internal() {
             let tab = &mut self.tabs[tab_index];
             tab.kind = TabKind::Web;
             tab.settings_draft = None;
+            tab.newtab_query.clear();
         }
         self.tabs[tab_index].crashed = false;
         // Stage 13 Rec 11: the page being left is the referrer
@@ -4887,6 +5028,307 @@ impl PlutoBrowser {
             .into()
     }
 
+    /// Bright & Cool internal-page backdrop (mockup, Erin
+    /// 2026-12-21): indigo depth, centered column, scrollable.
+    fn internal_page<'a>(&self, children: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+        let page = widget::column(children)
+            .spacing(16)
+            .width(Length::Fixed(820.0))
+            .align_x(Alignment::Center);
+        let scrolled = cosmic::iced::widget::scrollable(
+            widget::container(page)
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding([48, 24]),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill);
+        widget::container(scrolled)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+                background: Some(cosmic::iced::core::Background::Color(
+                    shell_theme::depth(),
+                )),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn planet_disc(&self, size: f32, letter: &str) -> Element<'_, Message> {
+        widget::container(
+            widget::text(letter.to_string())
+                .size(size * 0.42)
+                .class(cosmic::theme::Text::Color(cosmic::iced::core::Color::WHITE)),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
+            background: Some(cosmic::iced::core::Background::Color(
+                shell_theme::indigo(),
+            )),
+            border: cosmic::iced::core::Border {
+                radius: cosmic::iced::core::border::Radius::from(size / 2.0),
+                width: 3.0,
+                color: shell_theme::violet(),
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn shortcut_tile(&self, url: &str, title: &str) -> Element<'_, Message> {
+        let disc: Element<'_, Message> = if let Some(img) = self.tile_favicons.get(url) {
+            let handle = cosmic::iced::widget::image::Handle::from_rgba(
+                img.width, img.height, img.rgba.clone());
+            cosmic::iced::widget::image(handle)
+                .width(Length::Fixed(44.0)).height(Length::Fixed(44.0)).into()
+        } else {
+            self.planet_disc(44.0, &initial_letter(url, title).to_string())
+        };
+        widget::column([
+            widget::button::custom(
+                widget::column([
+                    disc,
+                    widget::text(title.to_string()).size(13)
+                        .class(cosmic::theme::Text::Color(cosmic::iced::core::Color::WHITE))
+                        .into(),
+                ]).spacing(6).align_x(Alignment::Center),
+            )
+            .class(small_button_style(SmallButtonBase::Standard, false))
+            .width(Length::Fixed(118.0)).height(Length::Fixed(78.0))
+            .on_press(Message::NavigateTo(url.to_string()))
+            .into(),
+            widget::row([
+                widget::button::text("Edit")
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::TileEdit(url.to_string())).into(),
+                widget::button::text("Remove")
+                    .class(small_button_style(SmallButtonBase::Text, false))
+                    .on_press(Message::TileRemove(url.to_string())).into(),
+            ]).spacing(2).into(),
+        ]).width(Length::Fixed(118.0)).height(Length::Fixed(104.0)).into()
+    }
+
+    /// The plus tile: same size, outline only.
+    fn plus_tile(&self) -> Element<'_, Message> {
+        widget::button::custom(
+            widget::column([
+                widget::text("+").size(40)
+                    .class(cosmic::theme::Text::Color(shell_theme::violet())).into(),
+                widget::text("Add").size(13)
+                    .class(cosmic::theme::Text::Color(shell_theme::turquoise())).into(),
+            ]).spacing(2).align_x(Alignment::Center),
+        )
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(|_f, _t| cosmic::widget::button::Style {
+                background: None,
+                border_radius: cosmic::iced::core::border::Radius::from(16.0),
+                border_width: 2.0, border_color: shell_theme::violet(),
+                ..Default::default()
+            }),
+            hovered: Box::new(|_f, _t| cosmic::widget::button::Style {
+                background: Some(cosmic::iced::core::Background::Color(shell_theme::indigo())),
+                border_radius: cosmic::iced::core::border::Radius::from(16.0),
+                border_width: 2.0, border_color: shell_theme::turquoise(),
+                ..Default::default()
+            }),
+            pressed: Box::new(|_f, _t| cosmic::widget::button::Style {
+                background: Some(cosmic::iced::core::Background::Color(shell_theme::indigo())),
+                border_radius: cosmic::iced::core::border::Radius::from(16.0),
+                border_width: 2.0, border_color: shell_theme::violet(),
+                ..Default::default()
+            }),
+            disabled: Box::new(|_t| cosmic::widget::button::Style::default()),
+        })
+        .width(Length::Fixed(118.0)).height(Length::Fixed(104.0))
+        .on_press(Message::TileAdd)
+        .into()
+    }
+
+    fn tile_editor_form<'a>(&self, editor: &'a TileEditor) -> Element<'a, Message> {
+        let mut children: Vec<Element<'_, Message>> = vec![
+            widget::text(if editor.original.is_some() { "Edit tile" } else { "Add tile" })
+                .size(18)
+                .class(cosmic::theme::Text::Color(shell_theme::turquoise())).into(),
+            widget::text_input("Name (optional)", &editor.title)
+                .on_input(Message::TileEditorTitleChanged)
+                .on_submit(|_| Message::TileEditorSave)
+                .style(small_text_input_style()).width(Length::Fill).into(),
+            widget::text_input("Address, e.g. google.com", &editor.url)
+                .id("tile-editor-url".into())
+                .on_input(Message::TileEditorUrlChanged)
+                .on_submit(|_| Message::TileEditorSave)
+                .style(small_text_input_style()).width(Length::Fill).into(),
+            widget::row([
+                widget::button::text("Save")
+                    .class(small_button_style(SmallButtonBase::Suggested, false))
+                    .on_press(Message::TileEditorSave).into(),
+                widget::button::text("Cancel")
+                    .class(small_button_style(SmallButtonBase::Standard, false))
+                    .on_press(Message::TileEditorCancel).into(),
+            ]).spacing(8).into(),
+        ];
+        if let Some(error) = &editor.error {
+            children.push(widget::text(error.clone()).size(13)
+                .class(cosmic::theme::Text::Color(cosmic::iced::core::Color::from_rgb8(0xff, 0x6b, 0x6b)))
+                .into());
+        }
+        widget::container(widget::column(children).spacing(10).width(Length::Fixed(420.0)))
+            .padding(16).into()
+    }
+
+    /// The mockup new-tab page: planet, gradient-name heading
+    /// (violet in shell widgets), tagline, search pill, tiles.
+    fn new_tab_page(&self) -> Element<'_, Message> {
+        let active = self.active();
+        let search = widget::row([
+            widget::text_input("Search or enter address", &active.newtab_query)
+                .id("newtab-search".into())
+                .on_input(Message::NewTabSearchChanged)
+                .on_submit(|_| Message::NewTabSearchSubmit)
+                .style(small_text_input_style())
+                .width(Length::Fill)
+                .into(),
+            widget::button::text("Go")
+                .class(small_button_style(SmallButtonBase::Suggested, false))
+                .on_press(Message::NewTabSearchSubmit)
+                .into(),
+        ])
+        .spacing(8)
+        .width(Length::Fixed(580.0))
+        .align_y(Alignment::Center);
+        self.internal_page(vec![
+            self.planet_disc(118.0, "P"),
+            widget::text("Pluto")
+                .size(56)
+                .class(cosmic::theme::Text::Color(shell_theme::violet()))
+                .into(),
+            widget::text("bright & cool · from scratch")
+                .size(14)
+                .class(cosmic::theme::Text::Color(shell_theme::turquoise()))
+                .into(),
+            search.into(),
+            {
+                // Top 5 (user tiles + most visited) + plus tile = 6.
+                let mut tiles: Vec<Element<'_, Message>> = self.display_tiles()
+                    .iter().map(|(title, url)| self.shortcut_tile(url, title)).collect();
+                tiles.push(self.plus_tile());
+                widget::row(tiles).spacing(14).into()
+            },
+            match &self.tile_editor {
+                Some(editor) => self.tile_editor_form(editor),
+                None => widget::text("").into(),
+            },
+        ])
+    }
+
+    fn welcome_card(
+        &self,
+        url: &str,
+        title: &str,
+        body: &str,
+        host: &str,
+    ) -> Element<'_, Message> {
+        widget::button::custom(
+            widget::column([
+                widget::text(title.to_string())
+                    .size(16)
+                    .class(cosmic::theme::Text::Color(shell_theme::turquoise()))
+                    .into(),
+                widget::text(body.to_string())
+                    .size(13)
+                    .class(cosmic::theme::Text::Color(cosmic::iced::core::Color::WHITE))
+                    .into(),
+                widget::text(host.to_string())
+                    .size(12)
+                    .class(cosmic::theme::Text::Color(shell_theme::violet()))
+                    .into(),
+            ])
+            .spacing(8),
+        )
+        .class(small_button_style(SmallButtonBase::Standard, false))
+        .width(Length::Fixed(190.0))
+        .height(Length::Fixed(150.0))
+        .on_press(Message::NavigateTo(url.to_string()))
+        .into()
+    }
+
+    /// The mockup welcome page, first launch after install.
+    fn welcome_page(&self) -> Element<'_, Message> {
+        self.internal_page(vec![
+            self.planet_disc(104.0, "P"),
+            widget::text("PLUTO BROWSER")
+                .size(13)
+                .class(cosmic::theme::Text::Color(shell_theme::turquoise()))
+                .into(),
+            widget::text("The web, bright & cool.")
+                .size(44)
+                .class(cosmic::theme::Text::Color(cosmic::iced::core::Color::WHITE))
+                .into(),
+            widget::text(
+                "Pluto is a from-scratch browser written in Rust — its own layout, \
+                 its own paint, its own JavaScript engine. No borrowed engine \
+                 underneath, just Pluto all the way down.",
+            )
+            .size(16)
+            .class(cosmic::theme::Text::Color(cosmic::iced::core::Color::WHITE))
+            .into(),
+            widget::row([
+                widget::button::text("Read about Pluto")
+                    .class(small_button_style(SmallButtonBase::Suggested, false))
+                    .on_press(Message::NavigateTo(
+                        "https://en.wikipedia.org/wiki/Pluto".to_string(),
+                    ))
+                    .into(),
+                widget::button::text("Visit example.com")
+                    .class(small_button_style(SmallButtonBase::Standard, false))
+                    .on_press(Message::NavigateTo("https://example.com/".to_string()))
+                    .into(),
+            ])
+            .spacing(12)
+            .into(),
+            widget::text("Take it for a spin")
+                .size(24)
+                .class(cosmic::theme::Text::Color(shell_theme::violet()))
+                .into(),
+            widget::row([
+                self.welcome_card(
+                    "https://en.wikipedia.org/wiki/Pluto",
+                    "Pluto, the dwarf planet",
+                    "A heart-shaped glacier, five moons, and a very good name.",
+                    "en.wikipedia.org",
+                ),
+                self.welcome_card(
+                    "https://example.com/",
+                    "Example Domain",
+                    "The most famous placeholder on the internet, rendered by Pluto.",
+                    "example.com",
+                ),
+                self.welcome_card(
+                    "https://github.com/Erinsahootie/tok-lang",
+                    "Tok",
+                    "The token-lean language Pluto's engine is learning to speak.",
+                    "github.com",
+                ),
+                self.welcome_card(
+                    "http://neverssl.com/",
+                    "Plain HTTP, too",
+                    "Not everything is HTTPS yet. Pluto still opens it.",
+                    "neverssl.com",
+                ),
+            ])
+            .spacing(14)
+            .into(),
+            widget::text("about:welcome · rendered from scratch, painted on the GPU")
+                .size(12)
+                .class(cosmic::theme::Text::Color(shell_theme::turquoise()))
+                .into(),
+        ])
+    }
+
     /// The Settings page (settings-as-a-tab-page, 2026-11-29):
     /// the same controls the floating dialog had, laid out as a
     /// full page in the settings tab — a centered 640px column
@@ -5001,7 +5443,7 @@ impl PlutoBrowser {
                 .width(Length::Fill)
                 .into(),
             widget::text(
-                "The page Pluto opens at startup and for an empty address bar. New tabs open a blank page.",
+                "The page Pluto opens at startup and for an empty address bar. Default is the new-tab page (about:newtab).",
             )
             .size(12)
             .into(),
@@ -6836,18 +7278,29 @@ impl
 /// shade. Shared by `tab_chip_style` and the title-fade end
 /// colour, so the fade always matches the chip it covers.
 fn tab_chip_background(
-    theme: &cosmic::Theme,
+    _theme: &cosmic::Theme,
     active: bool,
     frozen: bool,
 ) -> cosmic::iced::core::Color {
-    let component = &theme.current_container().component;
-    if frozen {
-        address_glow::GLOW_BLUE
-    } else if active {
-        cosmic::iced::core::Color::from(component.hover)
+    if frozen { address_glow::GLOW_BLUE }
+    else if active { shell_theme::violet() }
+    else { shell_theme::depth() }
+}
+
+/// Bright & Cool gradient tab fill (Erin, 2026-12-21): active
+/// Vibrant Blue -> Violet -> Turquoise; inactive Indigo ->
+/// depth. Frozen stays solid freeze blue.
+fn tab_chip_fill(theme: &cosmic::Theme, active: bool, frozen: bool)
+    -> cosmic::iced::core::Background {
+    use cosmic::iced::core::{Background, gradient::Linear};
+    if frozen { return Background::Color(tab_chip_background(theme, active, frozen)); }
+    let (a, b, c) = if active {
+        (shell_theme::accent(theme), shell_theme::violet(), shell_theme::turquoise())
     } else {
-        cosmic::iced::core::Color::from(component.base)
-    }
+        (shell_theme::indigo(), shell_theme::depth(), shell_theme::indigo())
+    };
+    Background::Gradient(Linear::new(std::f32::consts::FRAC_PI_2)
+        .add_stop(0.0, a).add_stop(0.55, b).add_stop(1.0, c).into())
 }
 
 /// A tab button's height inside the header tab strip (the
@@ -7480,6 +7933,63 @@ fn small_text_input_style() -> cosmic::theme::TextInput {
     }
 }
 
+
+/// Address-bar gradient fill (Erin, 2026-12-21): instead of a
+/// ring circling the bar, the bar itself fills with the mockup
+/// active-tab gradient (Vibrant Blue -> Violet -> Turquoise)
+/// while a page loads, then returns to white when loaded.
+/// `strength` 0.0 = white/dark text (loaded), 1.0 = full
+/// gradient/white text; in between blends every stop toward
+/// white so GlowTick's fade is a smooth return to white.
+fn address_bar_style(strength: f32) -> cosmic::theme::TextInput {
+    use cosmic::iced::core::{Background, Color, border::Radius, gradient::Linear};
+    use cosmic::widget::text_input::Appearance;
+    let strength = strength.clamp(0.0, 1.0);
+    let radius = Radius::from(SHELL_RADIUS);
+    let blend = move |c: Color| Color {
+        r: 1.0 + (c.r - 1.0) * strength,
+        g: 1.0 + (c.g - 1.0) * strength,
+        b: 1.0 + (c.b - 1.0) * strength,
+        a: 1.0,
+    };
+    // Text flips dark -> white as the fill saturates.
+    let ink = {
+        let t = ((strength - 0.25) / 0.5).clamp(0.0, 1.0);
+        Color { r: 0.06 + 0.94 * t, g: 0.06 + 0.94 * t, b: 0.08 + 0.92 * t, a: 1.0 }
+    };
+    let make = move |theme: &cosmic::Theme| {
+        let mut appearance: Appearance =
+            <cosmic::Theme as cosmic::widget::text_input::StyleSheet>::active(
+                theme,
+                &cosmic::theme::TextInput::Default,
+            );
+        appearance.background = if strength <= 0.0 {
+            Background::Color(Color::WHITE)
+        } else {
+            Background::Gradient(
+                Linear::new(std::f32::consts::FRAC_PI_2)
+                    .add_stop(0.0, blend(Color::from_rgb8(0x03, 0x39, 0xf8)))
+                    .add_stop(0.55, blend(Color::from_rgb8(0x8f, 0x00, 0xff)))
+                    .add_stop(1.0, blend(Color::from_rgb8(0x40, 0xe0, 0xd0)))
+                    .into(),
+            )
+        };
+        appearance.text_color = Some(ink);
+        appearance.placeholder_color = ink;
+        appearance.icon_color = Some(ink);
+        appearance.border_radius = radius;
+        appearance.border_offset = None;
+        appearance
+    };
+    cosmic::theme::TextInput::Custom {
+        active: Box::new(make),
+        error: Box::new(make),
+        hovered: Box::new(make),
+        focused: Box::new(make),
+        disabled: Box::new(make),
+    }
+}
+
 /// A floating tab chip's container style: the theme's component
 /// background, a 4.0px radius, a 1px divider border (2px accent
 /// when active), and a drop shadow so the chip stays readable
@@ -7499,16 +8009,15 @@ fn tab_chip_style(
     active: bool,
     frozen: bool,
 ) -> cosmic::iced::widget::container::Style {
-    use cosmic::iced::core::{Background, Border, Color, Shadow, Vector, border::Radius};
+    use cosmic::iced::core::{Border, Color, Shadow, Vector, border::Radius};
     let component = &theme.current_container().component;
     // Record 142: the background comes from
     // `tab_chip_background` (shared with the title fade), so
     // the two can never drift apart. The border depends only
     // on active: 2 px accent for the active tab, 1 px divider
     // otherwise — frozen or not.
-    let background = tab_chip_background(theme, active, frozen);
     cosmic::iced::widget::container::Style {
-        background: Some(Background::Color(background)),
+        background: Some(tab_chip_fill(theme, active, frozen)),
         border: Border {
             radius: Radius::from(SHELL_RADIUS),
             width: if active { 2.0 } else { 1.0 },
@@ -7799,9 +8308,13 @@ fn console_line_rows<'a>(level: &'a str, message: &'a str) -> Vec<Element<'a, Me
 /// should disappear (Erin, 2026-12-18, Firefox-style): shown
 /// while a load/download is in flight or the status is a
 /// failure/notice; hidden once the page has loaded. The
-/// persistent sandbox suffix (record 125) and non-default
-/// zoom (record 141) always show, alone if need be, so those
-/// states never go invisible.
+/// sandbox suffix (record 125) and non-default zoom (record
+/// 141) ride along while the overlay is up, but never keep it
+/// up alone: on-box 2026-12-20 the overlay sat bottom-left
+/// the whole session (a degraded-sandbox suffix is a
+/// session-long state, so "always show, alone if need be"
+/// turned the Firefox overlay into the pinned status bar it
+/// replaced). No main text, no overlay.
 fn status_overlay_text(
     progress: Option<(u64, Option<u64>)>,
     download_summary: Option<String>,
@@ -7817,9 +8330,14 @@ fn status_overlay_text(
         None => match download_summary {
             Some(summary) => Some(summary),
             None => {
+                // "Download:" is the save prompt, "Downloading"
+                // is in flight. NOT bare "Download": the
+                // terminal statuses "Downloaded …", "Download
+                // failed: …" and "Download cancelled …" matched
+                // that prefix and pinned the overlay forever.
                 let transient = status.starts_with("Loading")
                     || status.starts_with("Downloading")
-                    || status.starts_with("Download")
+                    || status.starts_with("Download:")
                     || status.starts_with("Failed")
                     || status.starts_with("Could not")
                     || status.starts_with("Tab frozen")
@@ -7828,17 +8346,18 @@ fn status_overlay_text(
             }
         },
     };
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(main) = main {
-        parts.push(main);
-    }
+    // Suffix/zoom are riders, not reasons: without a main
+    // (loading/download/failure) text the overlay is gone,
+    // however degraded the sandbox or off-default the zoom.
+    let main = main?;
+    let mut parts: Vec<String> = vec![main];
     if let Some(suffix) = sandbox_suffix {
         parts.push(suffix);
     }
     if let Some(zoom) = zoom_percent {
         parts.push(format!("Zoom {zoom}"));
     }
-    (!parts.is_empty()).then(|| parts.join(" — "))
+    Some(parts.join(" — "))
 }
 
 /// The status overlay panel: the theme component colour at
@@ -8040,6 +8559,9 @@ struct ShellPrefs {
     show_bookmarks_bar: bool,
     theme: ThemePref,
     homepage: String,
+    welcome_seen: bool,
+    newtab_tiles: Vec<NewTabTile>,
+    newtab_removed: Vec<String>,
     search_provider: page::SearchProvider,
     /// The DevTools panel's height fraction (Stage 21, M9
     /// stage 6): 0.45 of the window height by default.
@@ -8088,6 +8610,9 @@ impl PartialEq for ShellPrefs {
         self.show_bookmarks_bar == other.show_bookmarks_bar
             && self.theme == other.theme
             && self.homepage == other.homepage
+            && self.welcome_seen == other.welcome_seen
+            && self.newtab_tiles == other.newtab_tiles
+            && self.newtab_removed == other.newtab_removed
             && self.search_provider == other.search_provider
             && self.devtools_height_frac == other.devtools_height_frac
             && self.devtools_view == other.devtools_view
@@ -8106,7 +8631,10 @@ impl Default for ShellPrefs {
         Self {
             show_bookmarks_bar: true,
             theme: ThemePref::default(),
-            homepage: page::DEFAULT_URL.to_string(),
+            homepage: NEW_TAB_URL.to_string(),
+            welcome_seen: false,
+            newtab_tiles: Vec::new(),
+            newtab_removed: Vec::new(),
             search_provider: page::SearchProvider::default(),
             devtools_height_frac: DEVTOOLS_HEIGHT_DEFAULT_FRAC,
             devtools_view: DevToolsView::default(),
@@ -8183,6 +8711,24 @@ fn parse_shell_prefs(text: &str) -> ShellPrefs {
         return ShellPrefs::default();
     };
     let mut prefs = ShellPrefs::default();
+    // An existing prefs file means an existing install: the
+    // welcome page is first-install only, so a missing key in
+    // an old file counts as seen. A fresh profile has no file
+    // and keeps the default (unseen).
+    prefs.welcome_seen = true;
+    if let Some(JsonValue::Bool(seen)) = parsed.get("welcome_seen") {
+        prefs.welcome_seen = *seen;
+    }
+    if let Some(items) = parsed.get("newtab_tiles").and_then(JsonValue::as_array) {
+        prefs.newtab_tiles = items.iter().filter_map(|v| Some(NewTabTile {
+            title: v.get("title")?.as_str()?.to_string(),
+            url: v.get("url")?.as_str()?.to_string(),
+        })).collect();
+    }
+    if let Some(items) = parsed.get("newtab_removed").and_then(JsonValue::as_array) {
+        prefs.newtab_removed = items.iter()
+            .filter_map(|v| v.as_str().map(str::to_string)).collect();
+    }
     if let Some(JsonValue::Bool(show)) = parsed.get("show_bookmarks_bar") {
         prefs.show_bookmarks_bar = *show;
     }
@@ -8191,13 +8737,20 @@ fn parse_shell_prefs(text: &str) -> ShellPrefs {
     {
         prefs.theme = theme;
     }
-    if let Some(homepage) = parsed.get("homepage").and_then(JsonValue::as_str)
-        && let Ok(normalized) = page::normalize_url(homepage)
-    {
-        // A hand-edited or stale homepage that no longer
-        // normalizes falls back to the default, never a
-        // broken startup URL.
-        prefs.homepage = normalized;
+    if let Some(homepage) = parsed.get("homepage").and_then(JsonValue::as_str) {
+        if matches!(homepage, NEW_TAB_URL | WELCOME_URL | SETTINGS_URL) {
+            prefs.homepage = homepage.to_string();
+        } else if homepage == page::DEFAULT_URL {
+            // Migration (Erin, 2026-12-21): the old default
+            // homepage was example.com; the new-tab page is
+            // the default open page now.
+            prefs.homepage = NEW_TAB_URL.to_string();
+        } else if let Ok(normalized) = page::normalize_url(homepage) {
+            // A hand-edited or stale homepage that no longer
+            // normalizes falls back to the default, never a
+            // broken startup URL.
+            prefs.homepage = normalized;
+        }
     }
     if let Some(key) = parsed
         .get("search_provider")
@@ -8263,10 +8816,11 @@ fn parse_shell_prefs(text: &str) -> ShellPrefs {
 /// Serialise the shell preferences for the profile file.
 fn shell_prefs_json(prefs: &ShellPrefs) -> String {
     let mut text = format!(
-        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{},\"user_agent\":{},\"user_agent_overrides\":{},\"user_agent_random\":{},\"user_agent_override_domain\":{}}}",
+        "{{\"version\":3,\"show_bookmarks_bar\":{},\"theme\":{},\"homepage\":{},\"welcome_seen\":{},\"search_provider\":{},\"devtools_height_frac\":{:.2},\"devtools_view\":{},\"reverse_scrolling\":{},\"javascript\":{},\"user_agent\":{},\"user_agent_overrides\":{},\"user_agent_random\":{},\"user_agent_override_domain\":{}}}",
         prefs.show_bookmarks_bar,
         json_escape(prefs.theme.key()),
         json_escape(&prefs.homepage),
+        prefs.welcome_seen,
         json_escape(prefs.search_provider.key()),
         prefs.devtools_height_frac,
         json_escape(prefs.devtools_view.key()),
@@ -8277,6 +8831,18 @@ fn shell_prefs_json(prefs: &ShellPrefs) -> String {
         prefs.user_agent_random,
         prefs.user_agent_override_domain,
     );
+    {
+        let tiles: Vec<String> = prefs.newtab_tiles.iter().map(|t| format!(
+            "{{\"title\":{},\"url\":{}}}", json_escape(&t.title), json_escape(&t.url)
+        )).collect();
+        let removed: Vec<String> = prefs.newtab_removed.iter()
+            .map(|u| json_escape(u)).collect();
+        text.pop();
+        text.push_str(&format!(
+            ",\"newtab_tiles\":[{}],\"newtab_removed\":[{}]}}",
+            tiles.join(","), removed.join(",")
+        ));
+    }
     // Record 135: the saved geometry rides in the same file,
     // as an optional key — an old file without it loads as
     // `None`, and a file that gains it stays readable by the
@@ -8344,6 +8910,9 @@ fn save_shell_prefs(prefs: &mut ShellPrefs) {
     replay!(show_bookmarks_bar);
     replay!(theme);
     replay!(homepage);
+    replay!(welcome_seen);
+    replay!(newtab_tiles);
+    replay!(newtab_removed);
     replay!(search_provider);
     replay!(devtools_height_frac);
     replay!(devtools_view);
@@ -9009,7 +9578,12 @@ impl Application for PlutoBrowser {
         // Record 174: User-Agent settings apply before the
         // first tab spawns, so wire and navigator agree.
         apply_user_agent_settings(&prefs.user_agent, &prefs.user_agent_overrides);
-        let url = prefs.homepage.clone();
+        let first_run = !prefs.welcome_seen;
+        let url = if first_run {
+            WELCOME_URL.to_string()
+        } else {
+            prefs.homepage.clone()
+        };
         eprintln!("[pluto] starting, loading {url}");
         // Stage 21 (M9 stage 6): the CLI socket listener starts
         // once per process — a second Pluto defers to the live
@@ -9131,6 +9705,15 @@ impl Application for PlutoBrowser {
             // preferences.
             theme_pref: prefs.theme,
             homepage: prefs.homepage.clone(),
+            welcome_seen: prefs.welcome_seen,
+            newtab_tiles: prefs.newtab_tiles.clone(),
+            newtab_removed: prefs.newtab_removed.clone(),
+            tile_editor: None,
+            tile_favicons: prefs.newtab_tiles.iter().filter_map(|t| {
+                let bytes = load_bookmark_favicon(&t.url)?;
+                let img = decode_image(&bytes).ok()?;
+                Some((t.url.clone(), resize_rgba(&img, 44, 44)))
+            }).collect(),
             search_provider: prefs.search_provider,
             devtools_panel: None,
             // Record 144 (M10 Rec 8): the canvas restores
@@ -9183,6 +9766,10 @@ impl Application for PlutoBrowser {
         // homepage tab exists, so a colliding saved id (the
         // frozen homepage tab, id 0) is reassigned, never
         // shared with the live tab.
+        if first_run {
+            app.welcome_seen = true;
+            app.save_prefs();
+        }
         app.restore_frozen_tabs();
         // Settings round (2026-11-28): a forced theme applies
         // at startup — the shell chrome switches before the
@@ -9219,7 +9806,14 @@ impl Application for PlutoBrowser {
         // maximised), else the saved size (+ position, when the
         // platform reports one).
         let restore_task = window_restore_task(prefs.window_geometry);
-        (app, Task::batch(vec![theme_task, refresh_task, restore_task]))
+        // A startup new-tab page focuses the address bar,
+        // ready to type, like a user-opened new tab.
+        let focus_task = if app.active().is_new_tab() {
+            Self::focus_text_input(ADDRESS_INPUT_ID)
+        } else {
+            Task::none()
+        };
+        (app, Task::batch(vec![theme_task, refresh_task, restore_task, focus_task]))
     }
 
     /// The OS theme mode changed (M6 Phase 3, Rec 12): libcosmic
@@ -9267,7 +9861,7 @@ impl Application for PlutoBrowser {
             // tab has no worker — never subscribe one for it.
             // When the tab converts to a web tab the
             // subscription re-evaluates and the worker starts.
-            .filter(|tab| !tab.is_settings())
+            .filter(|tab| !tab.is_internal())
             .map(|tab| renderer_subscription_for_tab(tab.id, tab.javascript))
             .collect();
         subscriptions.push(cosmic::iced::event::listen_with(window_visibility));
@@ -9354,9 +9948,11 @@ impl Application for PlutoBrowser {
                 // handled here so it never reaches the scheme
                 // guard (which only allows about:blank) or the
                 // search provider.
-                if input.trim().eq_ignore_ascii_case(SETTINGS_URL) {
-                    self.commit(SETTINGS_URL.to_string());
-                    return Task::none();
+                for internal in [SETTINGS_URL, NEW_TAB_URL, WELCOME_URL] {
+                    if input.trim().eq_ignore_ascii_case(internal) {
+                        self.commit(internal.to_string());
+                        return Task::none();
+                    }
                 }
                 // Settings round (2026-11-28): an empty address
                 // bar goes to the homepage, and a query (words,
@@ -9409,14 +10005,103 @@ impl Application for PlutoBrowser {
                 self.commit(homepage);
             }
             Message::NewTab => {
-                // Record 93: the "+" button (and the menu's New
-                // Tab entry) opens a blank tab — the user types
-                // where to go, instead of loading the homepage.
-                // Record 142: the tab indices shift, so the
-                // hover preview (if any) is stale — clear it.
-                self.menu_open = false;
-                self.tab_preview = None;
-                self.new_tab("about:blank".to_string());
+                // Erin, 2026-12-21: the mockup new-tab page,
+                // address bar focused ready to type.
+                return self.open_new_tab();
+            }
+            Message::NewTabSearchChanged(value) => {
+                self.active_mut().newtab_query = value;
+            }
+            Message::NewTabSearchSubmit => {
+                let query = self.active().newtab_query.trim().to_string();
+                if !query.is_empty() {
+                    self.active_mut().url_input = query;
+                    return self.update(Message::Navigate);
+                }
+            }
+            Message::TileAdd => {
+                self.tile_editor = Some(TileEditor {
+                    original: None, title: String::new(),
+                    url: String::new(), error: None,
+                });
+            }
+            Message::TileEdit(url) => {
+                let title = self.display_tiles().into_iter()
+                    .find(|(_, u)| u == &url).map(|(t, _)| t)
+                    .unwrap_or_else(|| tile_host(&url));
+                self.tile_editor = Some(TileEditor {
+                    original: Some(url.clone()), title, url, error: None,
+                });
+            }
+            Message::TileRemove(url) => {
+                self.newtab_tiles.retain(|t| t.url != url);
+                if !self.newtab_removed.contains(&url) {
+                    self.newtab_removed.push(url);
+                }
+                self.tile_editor = None;
+                self.save_prefs();
+            }
+            Message::TileEditorTitleChanged(v) => {
+                if let Some(e) = &mut self.tile_editor { e.title = v; }
+            }
+            Message::TileEditorUrlChanged(v) => {
+                if let Some(e) = &mut self.tile_editor { e.url = v; e.error = None; }
+            }
+            Message::TileEditorCancel => { self.tile_editor = None; }
+            Message::TileEditorSave => {
+                let Some(editor) = self.tile_editor.clone() else {
+                    return Task::none();
+                };
+                let raw = editor.url.trim().to_string();
+                let normalized = if matches!(raw.as_str(), NEW_TAB_URL | WELCOME_URL) {
+                    Ok(raw.clone())
+                } else if page::is_search_query(&raw) {
+                    Err("enter an address, e.g. google.com".to_string())
+                } else {
+                    page::normalize_url(&raw)
+                };
+                match normalized {
+                    Err(reason) => {
+                        if let Some(e) = &mut self.tile_editor { e.error = Some(reason); }
+                    }
+                    Ok(url) => {
+                        let title = {
+                            let t = editor.title.trim();
+                            if t.is_empty() { tile_host(&url) } else { t.to_string() }
+                        };
+                        if let Some(original) = &editor.original {
+                            if let Some(slot) = self.newtab_tiles.iter_mut()
+                                .find(|t| &t.url == original)
+                            {
+                                *slot = NewTabTile { title, url: url.clone() };
+                            } else {
+                                // Editing a most-visited tile: hide
+                                // the original, pin the edited one.
+                                if !self.newtab_removed.contains(original) {
+                                    self.newtab_removed.push(original.clone());
+                                }
+                                self.newtab_tiles.insert(0, NewTabTile { title, url: url.clone() });
+                            }
+                        } else {
+                            self.newtab_tiles.retain(|t| t.url != url);
+                            self.newtab_tiles.insert(0, NewTabTile { title, url: url.clone() });
+                        }
+                        self.newtab_removed.retain(|u| u != &url);
+                        self.tile_editor = None;
+                        self.save_prefs();
+                        // Favicon on save/enter (Erin): fetch now,
+                        // letter disc until/unless it lands.
+                        return self.fetch_tile_favicon(url);
+                    }
+                }
+            }
+            Message::TileFaviconFetched(url, bytes) => {
+                if let Some(bytes) = bytes {
+                    if let Ok(img) = decode_image(&bytes) {
+                        let _ = save_bookmark_favicon(&url, &bytes);
+                        self.tile_favicons.insert(url, resize_rgba(&img, 44, 44));
+                    }
+                }
             }
             Message::CloseTab(index) => {
                 // Record 142: closing a tab shifts every later
@@ -10059,7 +10744,18 @@ impl Application for PlutoBrowser {
                             self.convert_video_frame(tab_index, element_id);
                         }
                     }
-                    RendererToBrowser::LoadProgress { received, total } => {
+                    RendererToBrowser::LoadProgress { epoch, received, total } => {
+                        // 2026-12-20: progress for an already-
+                        // committed (or superseded) navigation is
+                        // stale — the worker's progress channel can
+                        // emit the final chunk after DidCommit
+                        // cleared progress, resurrecting the
+                        // "Loading… N bytes" overlay on a loaded
+                        // page. Only a newer-than-committed epoch
+                        // is a live load.
+                        if epoch <= self.tabs[tab_index].nav_epoch {
+                            return Task::none();
+                        }
                         // Stage 11 Rec 9: document-load progress —
                         // the address-bar glow (see `view`) plus the
                         // status text. Cleared on the next commit.
@@ -11466,8 +12162,7 @@ impl Application for PlutoBrowser {
                             // Record 93: Ctrl+T is the keyboard
                             // form of the "+" button — a blank tab,
                             // like `Message::NewTab`.
-                            self.new_tab("about:blank".to_string());
-                            return Task::none();
+                            return self.open_new_tab();
                         }
                         "w" | "W" => {
                             let index = self.active_tab;
@@ -12755,7 +13450,11 @@ impl Application for PlutoBrowser {
                 // gains `https://`); an invalid one shows an
                 // error and saves nothing, so the saved
                 // homepage is never a broken URL.
-                match page::normalize_url(&state.homepage_draft) {
+                let draft = state.homepage_draft.trim().to_string();
+                let validated = if matches!(draft.as_str(), NEW_TAB_URL | WELCOME_URL) {
+                    Ok(draft)
+                } else { page::normalize_url(&draft) };
+                match validated {
                     Ok(normalized) => {
                         state.homepage_error = None;
                         if normalized != self.homepage {
@@ -12813,11 +13512,6 @@ impl Application for PlutoBrowser {
         // Go is an icon button in the theme icon color like the
         // other nav icons — never a cyan text button — and Home
         // is a round icon button like Back/Forward/Reload.
-        let go = widget::button::icon(bundled_icon(include_bytes!(
-            "../assets/icons/go-symbolic.svg"
-        )))
-        .class(icon_button_style())
-        .on_press(Message::Navigate);
         let nav_bar = widget::row([
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/go-previous-symbolic.svg"
@@ -12843,54 +13537,35 @@ impl Application for PlutoBrowser {
             .class(icon_button_style())
             .on_press(Message::Home)
             .into(),
-            // Address-bar load glow (2026-11-30): the input is the
-            // stack's BASE layer and the glow canvas rides UNDER it
-            // (`push_under`) — the stack sizes to the input, and
-            // the canvas is laid out inside the input's rect, so
-            // the glow traces the address bar without changing the
-            // nav row's height. The canvas must never be the base:
-            // as base, a Fill-height canvas sizes the stack (and
-            // the whole nav row) to the row's offered max height
-            // — on-box the row blew up to ~355px, the input sat at
-            // its top and the icons at its vertical centre
-            // (iced `Stack` sizes to its base layer, `base_layer`
-            // 0, and the canvas's Fill height resolves to the max
-            // the row offers). The canvas sits BELOW the input, so
-            // it never intercepts clicks, typing, the Go icon, or
-            // the I-beam cursor — and the stack is always present,
-            // never added or removed with the load, so the input
-            // keeps its widget-tree state (focus, cursor) when the
-            // glow appears or fades. The canvas draws nothing
-            // while idle.
-            cosmic::iced::widget::stack(vec![
-                widget::text_input("Enter URL...", &active.url_input)
-                    .on_input(Message::UrlChanged)
-                    .on_submit(|_| Message::Navigate)
-                    .style(small_text_input_style())
-                    .trailing_icon(go.into())
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .push_under({
-                // The canvas's `.into()` target cannot be
-                // inferred through `push_under`'s generic bound
-                // (the renderer type stays ambiguous), so spell
-                // the element type out.
-                let glow: cosmic::iced::Element<
-                    '_,
-                    Message,
-                    cosmic::Theme,
-                    cosmic::iced::Renderer,
-                > = cosmic::iced::widget::canvas(address_glow::AddressGlow::for_active(
-                    active.progress,
-                    self.address_glow_fade,
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-                glow
-            })
-            .width(Length::Fill)
+            // Address-bar gradient fill (Erin, 2026-12-21) in a
+            // lazy widget keyed on (url, fill permille): GlowTick
+            // only advances the fade, so only this little area
+            // rebuilds per tick — the rest of the shell view is
+            // not re-laid-out for a colour change. Fill = mockup
+            // active-tab gradient while loading, white loaded.
+            cosmic::iced::widget::lazy(
+                (
+                    active.url_input.clone(),
+                    (address_glow::fill_strength(
+                        active.progress,
+                        self.address_glow_fade,
+                    ) * 1000.0) as u32,
+                ),
+                |(url, permille)| {
+                    let go = widget::button::icon(bundled_icon(include_bytes!(
+                        "../assets/icons/go-symbolic.svg"
+                    )))
+                    .class(icon_button_style())
+                    .on_press(Message::Navigate);
+                    widget::text_input("Enter URL...", url.clone())
+                        .id(ADDRESS_INPUT_ID.into())
+                        .on_input(Message::UrlChanged)
+                        .on_submit(|_| Message::Navigate)
+                        .style(address_bar_style(*permille as f32 / 1000.0))
+                        .trailing_icon(go.into())
+                        .width(Length::Fill)
+                },
+            )
             .into(),
             star.on_press(Message::ToggleBookmark).into(),
             // UA Switcher extension icon + active-profile
@@ -12943,6 +13618,10 @@ impl Application for PlutoBrowser {
         // still goes through pending/activate).
         let content: Element<'_, Message> = if self.canvas_open {
             self.canvas_view()
+        } else if active.is_new_tab() {
+            self.new_tab_page()
+        } else if active.is_welcome() {
+            self.welcome_page()
         } else if active.is_settings() {
             match active.settings_draft.as_ref() {
                 Some(draft) => self.settings_page(draft),
@@ -13007,8 +13686,10 @@ impl Application for PlutoBrowser {
         // saying) a semi-translucent panel floats bottom-left
         // over the page, exactly as wide as its text; when the
         // load finishes it disappears and the page keeps the
-        // room. Persistent sandbox/zoom notes still ride it
-        // (records 125/141) — alone when nothing else shows.
+        // room. Sandbox/zoom notes (records 125/141) ride along
+        // while it is up but never keep it up alone — a
+        // session-long suffix pinned it bottom-left all session
+        // on-box 2026-12-20.
         let status_overlay_text = status_overlay_text(
             active.progress,
             self.downloads.active_summary(),
@@ -13154,7 +13835,26 @@ impl Application for PlutoBrowser {
 /// libcosmic browser window. `main()` is a thin wrapper over this
 /// so integration tests can use the crate as a library (notably to
 /// spawn real `--renderer` children via `renderer_process`).
+/// `WGPU_POWER_PREF` to set at launch: `high` unless the user
+/// already chose a value or forced software rendering.
+fn wgpu_power_pref_default(current: Option<&str>, force_software: bool)
+    -> Option<&'static str> {
+    if current.is_some() || force_software { None } else { Some("high") }
+}
+
 pub fn run() -> cosmic::iced::Result {
+    // Hardware-first (Erin 2026-12-21): default
+    // WGPU_POWER_PREF=high before any child dispatch, so the
+    // shell and every spawned renderer/worker inherit it.
+    // A user-set value always wins.
+    if let Some(pref) = wgpu_power_pref_default(
+        std::env::var("WGPU_POWER_PREF").ok().as_deref(),
+        pluto_paint::gpu::force_software(),
+    ) {
+        // SAFETY: single-threaded startup, before libcosmic
+        // spawns its event loop or any renderer child.
+        unsafe { std::env::set_var("WGPU_POWER_PREF", pref); }
+    }
     // Stage 9 Rec 9: the `--renderer` child runs headless — no
     // window, no wgpu device, no libcosmic — so it is dispatched
     // before any GUI setup. The child only parses, lays out, runs
@@ -13195,13 +13895,6 @@ pub fn run() -> cosmic::iced::Result {
              software rendering forced by env override"
         );
     } else {
-        if std::env::var_os("WGPU_POWER_PREF").is_none() {
-            // SAFETY: single-threaded startup, before libcosmic
-            // spawns its event loop or any renderer child.
-            unsafe {
-                std::env::set_var("WGPU_POWER_PREF", "high");
-            }
-        }
         eprintln!(
             "[pluto] gpu (shell): hardware-first \
              (WGPU_POWER_PREF={})",
@@ -13230,8 +13923,9 @@ mod tests {
 
     /// Firefox-style status overlay (Erin, 2026-12-18): shows
     /// while loading/downloading or on failure, disappears
-    /// when the load finishes, and persistent sandbox/zoom
-    /// notes still show alone.
+    /// when the load finishes. Sandbox/zoom notes ride along
+    /// but never keep it up alone (on-box 2026-12-20: stuck
+    /// bottom-left the whole session).
     #[test]
     fn status_overlay_shows_loading_and_hides_when_done() {
         assert_eq!(
@@ -13261,6 +13955,9 @@ mod tests {
             ),
             Some("Downloading a.pdf…".to_string())
         );
+        // Sandbox/zoom alone do NOT keep the overlay up once
+        // the load has finished — that pinned it bottom-left
+        // for the whole session on-box.
         assert_eq!(
             status_overlay_text(
                 None,
@@ -13269,7 +13966,45 @@ mod tests {
                 Some("Sandbox degraded: chroot OFF".to_string()),
                 Some("150%".to_string())
             ),
-            Some("Sandbox degraded: chroot OFF — Zoom 150%".to_string())
+            None
+        );
+        // …but they still ride along while a load is in flight.
+        assert_eq!(
+            status_overlay_text(
+                None,
+                None,
+                "Loading https://example.com…",
+                Some("Sandbox degraded: chroot OFF".to_string()),
+                Some("150%".to_string())
+            ),
+            Some(
+                "Loading https://example.com… — Sandbox degraded: chroot OFF — Zoom 150%"
+                    .to_string()
+            )
+        );
+        // Terminal download statuses are not transient: the
+        // bare "Download" prefix used to pin the overlay on
+        // "Downloaded …" forever. The save prompt still shows.
+        for done in [
+            "Downloaded a.pdf to /home/x",
+            "Download failed: dns",
+            "Download cancelled — the tab navigated away",
+        ] {
+            assert_eq!(
+                status_overlay_text(None, None, done, None, None),
+                None,
+                "{done:?} must not pin the overlay"
+            );
+        }
+        assert_eq!(
+            status_overlay_text(
+                None,
+                None,
+                "Download: a.pdf — choose where to save",
+                None,
+                None
+            ),
+            Some("Download: a.pdf — choose where to save".to_string())
         );
     }
 
@@ -14379,13 +15114,14 @@ mod tests {
         for (active, frozen) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
-            assert_eq!(
-                tab_chip_style(&theme, active, frozen).background,
-                Some(Background::Color(tab_chip_background(
-                    &theme, active, frozen
-                ))),
-                "chip background must equal the fade end colour (active={active}, frozen={frozen})"
-            );
+            let bg = tab_chip_style(&theme, active, frozen).background;
+            if frozen {
+                assert_eq!(bg, Some(Background::Color(tab_chip_background(
+                    &theme, active, frozen))));
+            } else {
+                assert!(matches!(bg, Some(Background::Gradient(_))),
+                    "Bright & Cool gradient tab (active={active})");
+            }
         }
     }
 
@@ -14607,6 +15343,48 @@ mod tests {
         restore_test_home(home);
     }
 
+    // 2026-12-20: progress landing after its navigation committed
+    // (the worker's progress channel races the commit) must not
+    // resurrect the "Loading… N bytes" overlay on a loaded page
+    // (mozilla.org stuck loading overlay on-box). Live progress
+    // (newer epoch than the committed one) still shows.
+    #[test]
+    fn stale_load_progress_after_commit_does_not_resurrect_overlay() {
+        let (dir, home, mut app) = test_shell("stale-progress");
+        let tab_id = app.active().id;
+        let progress = |epoch: u64| RendererToBrowser::LoadProgress {
+            epoch,
+            received: 4096,
+            total: Some(8192),
+        };
+        // Live load (epoch 1 > committed 0): progress shows.
+        let _ = app.update(Message::RendererEvent(tab_id, progress(1)));
+        assert_eq!(app.active().progress, Some((4096, Some(8192))));
+        // Commit epoch 1: progress clears.
+        let _ = app.update(Message::RendererEvent(
+            tab_id,
+            RendererToBrowser::DidCommit {
+                url: "https://example.com/".to_string(),
+                status: "Loaded https://example.com/".to_string(),
+                replace: false,
+                epoch: 1,
+                meta_refresh: None,
+            },
+        ));
+        assert!(app.active().progress.is_none());
+        // The final chunk's late progress for epoch 1: dropped.
+        let _ = app.update(Message::RendererEvent(tab_id, progress(1)));
+        assert!(
+            app.active().progress.is_none(),
+            "stale progress must not resurrect the loading overlay"
+        );
+        // Next navigation (epoch 2): progress shows again.
+        let _ = app.update(Message::RendererEvent(tab_id, progress(2)));
+        assert_eq!(app.active().progress, Some((4096, Some(8192))));
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
     // Record 142: an arrow step is one tab width, clamped to
     // [0, max] — left never goes below 0, right never past
     // the max, and a zero max pins both.
@@ -14792,20 +15570,14 @@ mod tests {
         }
         // Not frozen: the old backgrounds stand — active is the
         // hover shade, inactive the base shade.
-        assert_eq!(
+        assert!(matches!(
             tab_chip_style(&theme, true, false).background,
-            Some(Background::Color(cosmic::iced::core::Color::from(
-                component.hover
-            ))),
-            "an active unfrozen tab keeps the hover chip background"
-        );
-        assert_eq!(
+            Some(Background::Gradient(_))
+        ), "active tab is a Bright & Cool gradient");
+        assert!(matches!(
             tab_chip_style(&theme, false, false).background,
-            Some(Background::Color(cosmic::iced::core::Color::from(
-                component.base
-            ))),
-            "an inactive unfrozen tab keeps the base chip background"
-        );
+            Some(Background::Gradient(_))
+        ), "inactive tab is a dimmer gradient");
         // The strip builds with an active tab (plain blue outline,
         // no glow ring) and with a frozen tab (blue fill + ❄).
         let (dir, home, mut app) = test_shell("tab-outline-fill");
@@ -14827,7 +15599,7 @@ mod tests {
         // no ticker. Selecting the active tab stays a no-op.
         let (dir, home, mut app) = test_shell("switch-instant");
         let _ = app.update(Message::NewTab);
-        assert_eq!(app.active().active_url, "about:blank");
+        assert_eq!(app.active().active_url, NEW_TAB_URL);
         assert_eq!(app.active_tab, 1);
         app.new_tab("https://example.com".to_string());
         app.new_tab("https://example.org".to_string());
@@ -15297,6 +16069,25 @@ mod tests {
     }
 
     #[test]
+    fn address_bar_fill_gradient_loading_white_loaded() {
+        // Erin 2026-12-21: gradient fill while loading, white loaded.
+        let theme = cosmic::Theme::dark();
+        let appearance = |strength: f32| {
+            <cosmic::Theme as cosmic::widget::text_input::StyleSheet>::active(
+                &theme, &address_bar_style(strength))
+        };
+        assert_eq!(appearance(0.0).background,
+            cosmic::iced::core::Background::Color(cosmic::iced::core::Color::WHITE));
+        assert!(matches!(appearance(1.0).background,
+            cosmic::iced::core::Background::Gradient(_)));
+        assert!(matches!(appearance(0.5).background,
+            cosmic::iced::core::Background::Gradient(_)));
+        // White text on full gradient, dark text on white.
+        assert_eq!(appearance(1.0).text_color, Some(cosmic::iced::core::Color::WHITE));
+        assert!(appearance(0.0).text_color.unwrap().r < 0.2);
+    }
+
+    #[test]
     fn resize_reasserts_sharp_window_corners() {
         // Corner fix (2026-11-30): libcosmic's `WindowMaximized`
         // arm overwrites `sharp_corners = maximized` on every X11
@@ -15420,6 +16211,12 @@ mod tests {
     /// page so the dialog prefills from the tab title.
     fn test_shell(tag: &str) -> (std::path::PathBuf, DialogTestHome, PlutoBrowser) {
         let (dir, guard) = with_test_home(tag);
+        // Installed-user profile: welcome seen, known homepage.
+        let profile = dir.join(".config/pluto");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join(PREFS_FILE),
+            "{\"version\":3,\"welcome_seen\":true,\"homepage\":\"https://example.org\"}")
+            .unwrap();
         let (mut app, _) = PlutoBrowser::init(Core::default(), false);
         app.active_mut().title = "Example Domain".to_string();
         (dir, guard, app)
@@ -16129,9 +16926,10 @@ mod tests {
     #[test]
     fn prefs_default_visible_and_round_trip() {
         let (dir, home, _app) = test_shell("prefs-default");
-        // Nothing was saved yet in this temp HOME: the default is
-        // visible.
-        assert_eq!(load_shell_prefs(), ShellPrefs::default());
+        // test_shell seeds an installed profile; defaults proper:
+        assert_eq!(ShellPrefs::default().homepage, NEW_TAB_URL);
+        assert!(!ShellPrefs::default().welcome_seen);
+        assert_eq!(load_shell_prefs().homepage, "https://example.org");
         assert!(ShellPrefs::default().show_bookmarks_bar);
         save_shell_prefs(&mut ShellPrefs {
             show_bookmarks_bar: false,
@@ -17830,7 +18628,7 @@ mod tests {
         let prefs = load_shell_prefs();
         assert!(!prefs.show_bookmarks_bar);
         assert_eq!(prefs.theme, ThemePref::System);
-        assert_eq!(prefs.homepage, page::DEFAULT_URL);
+        assert_eq!(prefs.homepage, NEW_TAB_URL);
         assert_eq!(
             prefs.search_provider,
             page::SearchProvider::DuckDuckGo
@@ -19010,7 +19808,7 @@ mod tests {
     }
 
     #[test]
-    fn record94_cli_tab_open_without_url_is_about_blank() {
+    fn record94_cli_tab_open_without_url_is_new_tab_page() {
         // Record 94 item 2: the second new-tab path — the
         // DevTools terminal / external CLI `tab open` with no URL
         // used to open the homepage (Google for Joel). Like the
@@ -19024,9 +19822,9 @@ mod tests {
         assert!(opened.ok);
         assert_eq!(app.tabs.len(), 2);
         let tab = app.active();
-        assert_eq!(tab.active_url, "about:blank");
-        // Record 161: the address bar shows empty for a fresh
-        // tab, ready to type — internal URL stays about:blank.
+        assert_eq!(tab.active_url, NEW_TAB_URL);
+        assert!(tab.is_new_tab());
+        // Address bar empty, ready to type.
         assert_eq!(tab.url_input, "");
         assert_eq!(tab.favicon_id, None);
         assert!(app.default_favicon.is_some());
@@ -19035,15 +19833,16 @@ mod tests {
     }
 
     #[test]
-    fn new_tab_is_local_blank_not_a_load() {
+    fn new_tab_is_local_page_not_a_load() {
         // Erin 2026-12-16: a new tab must not load about:blank
         // as a page — no pending navigation (so RendererReady
         // flushes no fetch), no loading status/progress, empty
         // address bar. Typing a URL then navigates normally.
         let (dir, home, mut app) = test_shell("new-tab-local-blank");
-        app.new_tab("about:blank".to_string());
+        let _ = app.update(Message::NewTab);
         let tab = app.active();
-        assert_eq!(tab.active_url, "about:blank");
+        assert_eq!(tab.active_url, NEW_TAB_URL);
+        assert!(tab.is_new_tab());
         assert_eq!(tab.url_input, "");
         assert_eq!(tab.title, "New Tab");
         assert!(tab.pending_url.is_none(), "no navigation to flush");
@@ -19062,6 +19861,78 @@ mod tests {
         assert_eq!(tab.status, "Loading https://example.com…");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
+    }
+
+    #[test]
+    fn wgpu_power_pref_defaults_high_unless_user_set() {
+        assert_eq!(wgpu_power_pref_default(None, false), Some("high"));
+        assert_eq!(wgpu_power_pref_default(Some("low"), false), None);
+        assert_eq!(wgpu_power_pref_default(None, true), None);
+    }
+
+    #[test]
+    fn first_run_welcome_then_new_tab_default() {
+        // Fresh profile: welcome first, seen persisted; next
+        // launch opens the new-tab page (default homepage).
+        let (dir, home) = with_test_home("first-run-welcome");
+        let (app, _) = PlutoBrowser::init(Core::default(), false);
+        assert!(app.active().is_welcome(), "first launch: welcome");
+        assert_eq!(app.active().title, "Welcome to Pluto");
+        assert!(app.active().pending_url.is_none());
+        assert!(load_shell_prefs().welcome_seen, "seen persisted");
+        let (app2, _) = PlutoBrowser::init(Core::default(), false);
+        assert!(app2.active().is_new_tab(), "later launches: new-tab page");
+        assert_eq!(app2.active().url_input, "");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn most_visited_top5_and_tile_edit_remove_add() {
+        let rec = |url: &str, title: &str| HistoryRecord {
+            url: url.to_string(), title: Some(title.to_string()),
+        };
+        let records = vec![
+            rec("https://a.example/", "A"), rec("https://b.example/", "B"),
+            rec("https://a.example/", "A"), rec("about:newtab", "skip"),
+            rec("https://c.example/", "C"), rec("https://a.example/", "A"),
+            rec("https://b.example/", "B"), rec("https://d.example/", "D"),
+            rec("https://e.example/", "E"), rec("https://f.example/", "F"),
+        ];
+        let top = most_visited(&records);
+        assert_eq!(top.len(), 5);
+        assert_eq!(top[0].1, "https://a.example/");
+        assert_eq!(top[1].1, "https://b.example/");
+
+        let (dir, home, mut app) = test_shell("tile-edit-remove");
+        // Add via plus-tile form: google.com normalizes.
+        let _ = app.update(Message::TileAdd);
+        let _ = app.update(Message::TileEditorUrlChanged("google.com".to_string()));
+        let _ = app.update(Message::TileEditorSave);
+        assert_eq!(app.newtab_tiles.len(), 1);
+        assert_eq!(app.newtab_tiles[0].url, "https://google.com");
+        assert_eq!(app.newtab_tiles[0].title, "google.com");
+        assert!(load_shell_prefs().newtab_tiles.len() == 1, "tile persisted");
+        // Edit it, then remove it.
+        let _ = app.update(Message::TileEdit("https://google.com".to_string()));
+        let _ = app.update(Message::TileEditorTitleChanged("Google".to_string()));
+        let _ = app.update(Message::TileEditorSave);
+        assert_eq!(app.newtab_tiles[0].title, "Google");
+        let _ = app.update(Message::TileRemove("https://google.com".to_string()));
+        assert!(app.newtab_tiles.is_empty());
+        assert!(app.newtab_removed.contains(&"https://google.com".to_string()));
+        assert!(app.display_tiles().len() <= 5);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn prefs_old_homepage_migrates_and_existing_install_skips_welcome() {
+        let prefs = parse_shell_prefs(
+            "{\"version\":3,\"homepage\":\"https://example.com\"}");
+        assert_eq!(prefs.homepage, NEW_TAB_URL);
+        assert!(prefs.welcome_seen, "existing install: no welcome");
+        assert!(!ShellPrefs::default().welcome_seen, "fresh: welcome");
     }
 
     #[test]
