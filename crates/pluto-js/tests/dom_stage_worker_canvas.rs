@@ -61,6 +61,25 @@ fn diff_wrap(script: &str) -> String {
 }
 
 fn normalize_line(line: &str) -> String {
+    // Top-level Error console lines carry a stack whose
+    // frames/positions differ per engine; drop the frame
+    // block. (tok-js Error has no .stack at all yet —
+    // probed 2026-12-22 — so only QuickJS lines carry one;
+    // requiring it both sides would gate on that gap.)
+    let line_owned;
+    let line = if line.contains("\n") {
+        let mut parts = line.splitn(2, '\n');
+        let head = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        if rest.trim_start().starts_with("at ") {
+            line_owned = head.to_string();
+            &line_owned
+        } else {
+            line
+        }
+    } else {
+        line
+    };
     // console.time* lines carry a duration; shape only.
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();

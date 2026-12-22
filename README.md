@@ -9,12 +9,14 @@ for the cosmic desktop: the shell is libcosmic, pages render through
 wgpu, and the engine is embeddable in other Rust apps (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.59** (tok-js complete-Math JIT intrinsics:
-Pluto host shim now serves libm ids 13–24 — hypot/log2/log10/log1p/
-expm1/cbrt/sinh/cosh/tanh/asinh/acosh/atanh; on-box painting partials:
-SVG cascade/mask icons, scroll-repaint identity, load-progress guards;
-Bright & Cool new-tab/welcome, gradient tabs, gradient address-bar
-loading fill).
+Current version: **0.10.60** (DDG IntersectionObserver fix — observer
+wrapper copies native registry id and inherits __pluto_* helpers through
+the ctor chain, spec prototype surface guaranteed; matchMedia
+mediaFeature JS/CSS evaluator agreement; top-level Error.stack kept in
+console/rejection reports; corpus text_sample for bot-wall
+classification and honest engine labelling; tok-js arena 448 MiB).
+Previous: 0.10.59 tok-js complete-Math JIT intrinsics (host shim libm
+ids 13–24).
 Pluto is under active
 development and is not yet a daily-driver browser — see
 [Honest limits](#honest-limits) before relying on it.

@@ -953,7 +953,7 @@ fn main() {
         Command::new(&tokc)
     };
     cmd.arg(&wrapper_path)
-        .args(["--target", "x86_64", "--lib", "--arena-mib", "320", "-o"])
+        .args(["--target", "x86_64", "--lib", "--arena-mib", "448", "-o"])
         .arg(out.join("tokjs"));
     run(&mut cmd, "tokc --lib");
 

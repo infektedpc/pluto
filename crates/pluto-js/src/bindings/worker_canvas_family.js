@@ -475,7 +475,24 @@
            typeof v.message === "string" &&
            typeof v.stack === "string")) {
         seen.pop();
-        return v.name + ": " + v.message;
+        var errText = v.name + ": " + v.message;
+        // Top-level Error keeps its stack (browsers show it
+        // for console.error(err)): React/Next log the caught
+        // error object, and name:message alone hid which
+        // API was missing on DDG/X (2026-12-22). Nested
+        // errors stay one-line so objects don't explode.
+        // QuickJS stacks are frames-only; tok-js stacks may
+        // repeat the message line — drop that duplicate.
+        if (!nested && typeof v.stack === "string" &&
+            v.stack.indexOf("\n") >= 0) {
+          var stack = v.stack;
+          if (stack.indexOf(errText) === 0) {
+            stack = stack.slice(errText.length)
+              .replace(/^\n/, "");
+          }
+          if (stack) errText += "\n" + stack;
+        }
+        return errText;
       }
       var keys = Object.keys(v);
       var tag = v[Symbol.toStringTag];

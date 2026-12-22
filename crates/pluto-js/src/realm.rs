@@ -1132,7 +1132,15 @@ fn rejection_report_text(reason: &Value<'_>) -> String {
         let message = obj
             .get::<_, String>("message")
             .unwrap_or_else(|_| format!("{reason:?}"));
-        format!("Uncaught (in promise) {name}: {message}")
+        // Keep the stack: X's toLowerCase rejection reported
+        // name:message only, hiding the calling frame
+        // (2026-12-22). QuickJS stacks are frames-only.
+        match obj.get::<_, String>("stack") {
+            Ok(stack) if stack.contains('\n') => {
+                format!("Uncaught (in promise) {name}: {message}\n{stack}")
+            }
+            _ => format!("Uncaught (in promise) {name}: {message}"),
+        }
     } else {
         format!("Uncaught (in promise) {reason:?}")
     }

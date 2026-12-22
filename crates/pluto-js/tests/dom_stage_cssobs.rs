@@ -932,6 +932,21 @@ const SYNC: &[(&str, &str)] = &[
       "(hover: hover)","(pointer: fine)",
       "(prefers-color-scheme: light)",
       "(prefers-color-scheme: dark)",
+      // JS/CSS evaluator agreement (pluto-css desktop
+      // truth): bare (prefers-reduced-motion) means
+      // reduce=false, (monochrome)/(grid) false, integer
+      // exact/min/max not swapped.
+      "(prefers-reduced-motion)",
+      "(prefers-reduced-motion: no-preference)",
+      "(prefers-reduced-motion: reduce)",
+      "(prefers-reduced-data: no-preference)",
+      "(forced-colors: none)", "(forced-colors)",
+      "(color)", "(color: 8)", "(color: 4)",
+      "(min-color: 8)", "(max-color: 4)",
+      "(monochrome)", "(monochrome: 0)",
+      "(min-monochrome: 1)", "(max-monochrome: 0)",
+      "(grid)", "(grid: 0)", "(color-gamut: srgb)",
+      "(dynamic-range: standard)",
       "(min-width: 60em)","(width >= 600px)",
       "(unknown-feature: 1)","bogus-type",
       "screen and (min-width: 600px)",

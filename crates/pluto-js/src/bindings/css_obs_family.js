@@ -1697,6 +1697,21 @@
       // returned instance; register the slot there too.
       if (this && typeof this === "object") {
         slots.set(this, { options: checked });
+        // The native registry id lives on the returned
+        // instance; without copying it, observe() on the
+        // subclass `this` passes slotOf then dies in the
+        // native layer ("called on an object that is not
+        // a …Observer", dom_prelude observerIdOf). Copy
+        // it so both objects address the same registry
+        // entry (DDG observer queue, 2026-12-19).
+        if (this !== instance &&
+            typeof instance.__pluto_id === "number" &&
+            typeof this.__pluto_id !== "number") {
+          try {
+            Object.defineProperty(this, "__pluto_id",
+              { value: instance.__pluto_id });
+          } catch (e) { /* frozen this: leave it */ }
+        }
       }
       return instance;
     };
@@ -1705,43 +1720,89 @@
     // Preserve native statics/helpers hung off the ctor
     // (QuickJS __pluto_* host functions resolve through the
     // global constructor name in prototype methods).
-    Object.getOwnPropertyNames(Native).forEach(
-      function (key) {
-        if (key === "prototype" || key === "name" ||
-            key === "length") {
-          return;
-        }
-        try {
-          Object.defineProperty(ctor, key,
-            Object.getOwnPropertyDescriptor(Native, key));
-        } catch (e) { /* ignore */ }
-      });
+    // Walk the ctor prototype chain, not just own props:
+    // api178.js runs first and its IntersectionObserver
+    // Wrapped inherits __pluto_observe/__pluto_new from
+    // OrigIO via Object.setPrototypeOf, so an own-only
+    // copy dropped them and the native observe (which
+    // resolves helpers through the global ctor) died
+    // "not a function" on DuckDuckGo in both engines
+    // (live probe 2026-12-22). First definition wins.
+    var seen = {};
+    for (var link = Native;
+         link && link !== Function.prototype;
+         link = Object.getPrototypeOf(link)) {
+      Object.getOwnPropertyNames(link).forEach(
+        function (key) {
+          if (key === "prototype" || key === "name" ||
+              key === "length" || seen[key]) {
+            return;
+          }
+          seen[key] = true;
+          try {
+            Object.defineProperty(ctor, key,
+              Object.getOwnPropertyDescriptor(link, key));
+          } catch (e) { /* ignore */ }
+        });
+    }
     defGlobal(name, ctor);
+    // Guarantee the spec prototype surface even when a
+    // native layer omits a member: previously a missing
+    // native method left `instance.observe` undefined, so
+    // page code died with "observe is not a function"
+    // (DuckDuckGo flaky runs, painting queue 2026-12-19)
+    // instead of observing nothing. The fallback keeps
+    // the brand check and is an honest no-op — callbacks
+    // simply never fire for that member, the page paints.
+    // Only spec members per interface are installed:
+    // MutationObserver has no unobserve, ResizeObserver
+    // has no takeRecords.
     if (typeof nativeObserve === "function") {
       defMethod(proto, "observe", function (target, options) {
         slotOf(this, "observe");
         return nativeObserve.apply(this, arguments);
       }, name === "MutationObserver" ? 2 : 1);
+    } else {
+      defMethod(proto, "observe", function (target, options) {
+        slotOf(this, "observe");
+      }, name === "MutationObserver" ? 2 : 1);
     }
-    if (typeof nativeUnobserve === "function") {
-      defMethod(proto, "unobserve", function (target) {
-        slotOf(this, "unobserve");
-        return nativeUnobserve.apply(this, arguments);
-      }, 1);
+    if (name !== "MutationObserver") {
+      if (typeof nativeUnobserve === "function") {
+        defMethod(proto, "unobserve", function (target) {
+          slotOf(this, "unobserve");
+          return nativeUnobserve.apply(this, arguments);
+        }, 1);
+      } else {
+        defMethod(proto, "unobserve", function (target) {
+          slotOf(this, "unobserve");
+        }, 1);
+      }
     }
     if (typeof nativeDisconnect === "function") {
       defMethod(proto, "disconnect", function () {
         slotOf(this, "disconnect");
         return nativeDisconnect.apply(this, arguments);
       }, 0);
-    }
-    if (typeof nativeTakeRecords === "function") {
-      defMethod(proto, "takeRecords", function () {
-        slotOf(this, "takeRecords");
-        var records = nativeTakeRecords.apply(this,
-                                              arguments);
-        return (records || []).map(convert);
+    } else {
+      defMethod(proto, "disconnect", function () {
+        slotOf(this, "disconnect");
       }, 0);
+    }
+    if (name !== "ResizeObserver") {
+      if (typeof nativeTakeRecords === "function") {
+        defMethod(proto, "takeRecords", function () {
+          slotOf(this, "takeRecords");
+          var records = nativeTakeRecords.apply(this,
+                                                arguments);
+          return (records || []).map(convert);
+        }, 0);
+      } else {
+        defMethod(proto, "takeRecords", function () {
+          slotOf(this, "takeRecords");
+          return [];
+        }, 0);
+      }
     }
     return { ctor: ctor, proto: proto, slots: slots,
              slotOf: slotOf };
@@ -2755,30 +2816,51 @@
         return value === undefined || value === "hover";
       case "pointer": case "any-pointer":
         return value === undefined || value === "fine";
+      // Desktop-truth keyword features must agree with the
+      // CSS evaluator (pluto-css MediaCondition::eval), or
+      // page JS and page CSS see opposite environments.
+      // Bare boolean forms follow MQ: `(prefers-reduced-
+      // motion)` means reduce — false here, NOT true; the
+      // old `value === undefined ||` made matchMedia report
+      // reduced motion while CSS applied no-preference
+      // rules (mozilla.org allowsMotion queue, 2026-12-19).
       case "prefers-reduced-motion":
-        return value === undefined ||
-          value === "no-preference";
-      case "prefers-color-scheme":
-        return value === "light";
+      case "prefers-reduced-transparency":
+      case "prefers-reduced-data":
       case "prefers-contrast":
         return value === "no-preference";
+      case "prefers-color-scheme":
+        return value === "light";
       case "forced-colors":
-        return value === "none";
       case "inverted-colors":
         return value === "none";
       case "display-mode":
         return value === "browser";
-      case "color": case "min-color":
-        return value === undefined ||
-          8 >= Number(value);
+      case "color-gamut":
+        return value === "srgb";
+      case "dynamic-range": case "video-dynamic-range":
+        return value === "standard";
+      case "environment-blending":
+        return value === "opaque";
+      // Integer features, mirroring pluto-css: 8 bits per
+      // colour channel, no monochrome, not a grid terminal.
+      // Boolean form is actual !== 0; exact form is
+      // equality (the old color/monochrome arms merged
+      // min/max and had monochrome's comparisons swapped).
+      case "color":
+        return value === undefined || Number(value) === 8;
+      case "min-color":
+        return value === undefined || 8 >= Number(value);
       case "max-color":
-        return 8 <= Number(value);
-      case "monochrome": case "max-monochrome":
-        return value === undefined || Number(value) >= 0;
+        return value === undefined || 8 <= Number(value);
+      case "monochrome":
+        return value !== undefined && Number(value) === 0;
       case "min-monochrome":
-        return Number(value) <= 0;
+        return value !== undefined && 0 >= Number(value);
+      case "max-monochrome":
+        return value !== undefined && 0 <= Number(value);
       case "grid":
-        return value === undefined || Number(value) === 0;
+        return value !== undefined && Number(value) === 0;
       case "update":
         return value === "fast";
       case "overflow-block":

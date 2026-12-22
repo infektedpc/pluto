@@ -1,6 +1,11 @@
 //! Live-site corpus through the production headless tab.
 //! Engine from PLUTO_JS_ENGINE (tok-js default since the
-//! 2026-12-16 flip; =quickjs forces QuickJS). One process
+//! 2026-12-16 flip; =quickjs forces QuickJS). BUILD WITH
+//! `--features tok-js`: pluto-engine's tok-js feature is
+//! off by default (pluto-browser turns it on), so a plain
+//! example build silently runs QuickJS while labelling
+//! rows tok-js (caught 2026-12-22; the engine field now
+//! reports the fallback honestly). One process
 //! per engine (tok realm is one-per-process). URLs from
 //! argv; default example + Wikipedia. Emits one
 //! `CORPUS {json}` line per site: commit url/status,
@@ -31,7 +36,15 @@ async fn main() {
     } else {
         urls
     };
-    let engine = std::env::var("PLUTO_JS_ENGINE").unwrap_or_else(|_| "tok-js".into());
+    let selected = std::env::var("PLUTO_JS_ENGINE").unwrap_or_else(|_| "tok-js".into());
+    // Report the engine that will actually run, not the
+    // selection: without the tok-js feature the renderer
+    // falls back to QuickJS (see module doc).
+    let engine = if selected != "quickjs" && !cfg!(feature = "tok-js") {
+        "quickjs(fallback:no-tok-js-feature)".to_string()
+    } else {
+        selected
+    };
     let mut tab = HeadlessTab::spawn();
     for url in &urls {
         let started = Instant::now();
@@ -89,7 +102,10 @@ async fn main() {
                     for (level, text) in lines {
                         console_lines += 1;
                         if level == "error" && console_errors.len() < 5 {
-                            console_errors.push(text.chars().take(160).collect());
+                            // 2000, not 160: the X toLowerCase / DDG observe
+                            // stacks were truncated to the message line,
+                            // hiding the root-cause frame (2026-12-22).
+                            console_errors.push(text.chars().take(2000).collect());
                         }
                     }
                 }
@@ -101,11 +117,20 @@ async fn main() {
                 Err(_) => {}
             }
         }
+        // text_sample (first 200 chars of body text) is the
+        // bot-wall classifier's evidence in scoreboard.py:
+        // Reddit's js_challenge / network-security wall and
+        // Cloudflare-style interstitials are blank by glyphs
+        // but must classify "bot-wall", not Pluto blank
+        // (painting queue item 5, 2026-12-19). Capped so a
+        // painting page does not dump its article into the
+        // corpus line.
         let obs = tab
             .eval(
                 "JSON.stringify({title:document.title,href:location.href,\
                  nodes:document.getElementsByTagName('*').length,\
                  text:(document.body?document.body.innerText.length:-1),\
+                 text_sample:(document.body?document.body.innerText.slice(0,200):''),\
                  ready:document.readyState})",
                 Duration::from_secs(15),
             )
