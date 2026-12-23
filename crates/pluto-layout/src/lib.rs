@@ -5768,6 +5768,7 @@ impl LayoutTree {
             Affine::identity(),
             false,
             false,
+            false,
             None,
             Mat4::identity(),
             false,
@@ -10698,11 +10699,24 @@ impl<'a, 't> Builder<'a, 't> {
             .taffy
             .new_leaf_with_context(Style::default(), Some(leaf.clone()))
             .expect("taffy insert cannot fail");
+        // The anonymous leaf inherits text properties from the
+        // parent, but NOT its box extras: taffy already placed
+        // this leaf inside the parent's content box, so carrying
+        // the parent's padding/border here made
+        // `leaf_content_rect` subtract them a second time —
+        // google.com's "Sign in" text shifted right by the
+        // button padding and wrapped "in" below the button
+        // (2026-12-23, Erin). Same for margin (the leaf's taffy
+        // style is default, no margin).
+        let mut leaf_style = parent_style.clone();
+        leaf_style.padding = [Spacing::Px(0.0); 4];
+        leaf_style.margin = [Spacing::Px(0.0); 4];
+        leaf_style.border = Border::none();
         self.meta.insert(
             node,
             BoxMeta {
                 dom: None,
-                style: parent_style.clone(),
+                style: leaf_style,
                 children: Vec::new(),
                 text: Some(leaf),
                 svg_canvas: None,
@@ -13519,6 +13533,11 @@ fn collect_boxes(
     // for `fixed` descendants, so they stop being
     // viewport-relative and fall back to the absolute path.
     ancestor_transformed: bool,
+    // Whether any ancestor is positioned (non-static): such an
+    // ancestor is the containing block for absolute descendants.
+    // With none, the initial containing block (viewport-sized,
+    // at the document origin) is — see the re-anchor below.
+    ancestor_positioned: bool,
     // Record 181: the parent element's `perspective` length in
     // resolved px (`None` = no perspective), the accumulated 3D
     // linear transform of the ancestor chain (for backface
@@ -13597,6 +13616,42 @@ fn collect_boxes(
             (Some(top), _) => top + oy,
             (None, Some(bottom)) => viewport.1 - bottom - height + oy,
             (None, None) => y_ns,
+        };
+    }
+    // Absolute with no positioned ancestor: the containing
+    // block is the initial containing block (viewport width,
+    // document origin), NOT the static parent. Taffy resolves
+    // the inset against the root size but reports the location
+    // relative to the parent, so collecting added the parent
+    // offset on top — Google's apps menu (absolute, right: 0,
+    // inside a static flex header) painted at x=1552 in a
+    // 1024 viewport (2026-12-23). Re-anchor from the insets
+    // like viewport-fixed above; auto insets keep the taffy
+    // (static) position on that axis.
+    if m.dom.is_some()
+        && m.style.position == PositionKind::Absolute
+        && !ancestor_positioned
+        && !ancestor_transformed
+    {
+        let resolve = |d: Option<Dim>, basis: f32| {
+            d.map(|dim| match dim {
+                Dim::Px(v) => v,
+                Dim::Pct(f) => f * basis,
+                Dim::Vh(v) => v / 100.0 * viewport.1,
+                Dim::Vw(v) => v / 100.0 * viewport.0,
+                Dim::MinContent | Dim::MaxContent | Dim::FitContent => 0.0,
+            })
+        };
+        let inset = m.style.inset;
+        x = match (resolve(inset[3], viewport.0), resolve(inset[1], viewport.0)) {
+            (Some(left), _) => left + ox,
+            (None, Some(right)) => viewport.0 - right - width + ox,
+            (None, None) => x,
+        };
+        y = match (resolve(inset[0], viewport.1), resolve(inset[2], viewport.1)) {
+            (Some(top), _) => top + oy,
+            (None, Some(bottom)) => viewport.1 - bottom - height + oy,
+            (None, None) => y,
         };
     }
     // A viewport-fixed box is clipped by the viewport alone (M6
@@ -13874,6 +13929,8 @@ fn collect_boxes(
             // clone) is the containing block for `fixed`
             // descendants below it.
             ancestor_transformed || (m.dom.is_some() && m.style.is_transform_containing_block()),
+            ancestor_positioned
+                || (m.dom.is_some() && m.style.position != PositionKind::Static),
             child_perspective,
             accumulated_linear,
             backface_hidden,
@@ -24528,6 +24585,79 @@ mod tests {
             .unwrap();
         assert_eq!((b.x, b.y), (cb.x + 10.0, cb.y));
         assert_eq!(b.width, 100.0);
+    }
+
+
+    /// Google apps menu (2026-12-23): absolute `right: 0`
+    /// menu inside a static flex header resolves against the
+    /// initial containing block (viewport), not some wider
+    /// ancestor — it painted at x=1552 in a 1024 viewport.
+    #[test]
+    fn absolute_right_zero_menu_in_static_flex_header() {
+        let dom = parse_html(r#"<header class="h"><div class="sp"></div><div class="tools"><div class="menu"></div></div></header>"#);
+        let sheet = Stylesheet::parse(
+            "body { margin: 0; } .h { display: flex; width: 100%; height: 48px; } \
+             .sp { flex: 1; } .tools { width: 93px; height: 48px; } \
+             .menu { position: absolute; right: 0px; top: 60px; width: 370px; height: 570px; }",
+        );
+        let tree =
+            LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
+        let menu = tree
+            .boxes
+            .iter()
+            .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("menu")))
+            .unwrap();
+        assert_eq!((menu.x, menu.y), (1024.0 - 370.0, 60.0), "menu {menu:?}");
+    }
+
+    /// Google "Sign in" (2026-12-23, Erin): button text painted
+    /// outside its button. The anonymous text leaf cloned the
+    /// button's padding, so glyph shaping subtracted it twice —
+    /// text shifted right by the padding and wrapped below.
+    /// Glyphs must sit inside the button rect, one line.
+    #[test]
+    fn signin_button_text_stays_inside_button() {
+        let variants = [
+            ".btn { display: inline-block; line-height: 28px; padding: 0 12px; }",
+            ".btn { display: flex; align-items: center; height: 36px; padding: 0 16px; }",
+            ".btn { display: block; text-align: center; line-height: 36px; padding: 0 16px; }",
+            ".btn { line-height: 28px; padding: 9px 16px; }",
+        ];
+        for btn_css in variants {
+            let dom = parse_html(
+                r#"<header class="h"><div class="sp"></div><div class="tools"><a class="btn" href="/signin">Sign in</a></div></header>"#,
+            );
+            let css = format!(
+                "body {{ margin: 0; }} .h {{ display: flex; align-items: center; justify-content: flex-end; width: 100%; height: 48px; padding: 6px; box-sizing: border-box; }} \
+                 .sp {{ flex: 1; }} .tools {{ display: flex; align-items: center; }} {btn_css}"
+            );
+            let sheet = Stylesheet::parse(&css);
+            let tree = LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).unwrap();
+            let btn = tree
+                .boxes
+                .iter()
+                .find(|b| b.dom.is_some_and(|id| dom.attr(id, "class") == Some("btn")))
+                .unwrap();
+            let glyphs: Vec<_> = tree.boxes.iter().flat_map(|b| b.glyphs.iter()).collect();
+            assert_eq!(glyphs.len(), 7, "{btn_css}: glyphs {glyphs:?}");
+            for g in &glyphs {
+                assert!(
+                    g.x >= btn.x && g.x + g.advance <= btn.x + btn.width + 0.5,
+                    "{btn_css}: glyph x={} adv={} outside button x={} w={}",
+                    g.x, g.advance, btn.x, btn.width
+                );
+                assert!(
+                    g.line_top >= btn.y && g.line_top < btn.y + btn.height,
+                    "{btn_css}: glyph line_top={} outside button y={} h={}",
+                    g.line_top, btn.y, btn.height
+                );
+            }
+            let line_top = glyphs[0].line_top;
+            assert!(
+                glyphs.iter().all(|g| (g.line_top - line_top).abs() < 0.5),
+                "{btn_css}: text wrapped to a second line: {glyphs:?}"
+            );
+        }
     }
 
     /// Rec 2: the `inset` shorthand (parsed in Phase 1) positions

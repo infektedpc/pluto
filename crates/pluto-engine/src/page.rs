@@ -1046,7 +1046,7 @@ async fn fetch_module_graph_into(
                 // Record 174: import-map aware, same resolution
                 // the realm resolver uses.
                 let Ok(resolved) = store.resolve_specifier(url, &spec) else {
-                    // Bare / data: specifier — the loader rejects it
+                    // Bare specifier — the loader rejects it
                     // at link time with the reason; nothing to fetch.
                     continue;
                 };
@@ -1062,8 +1062,23 @@ async fn fetch_module_graph_into(
         if wanted.is_empty() {
             break;
         }
+        // data: imports decode inline — never broker-fetched
+        // (Reddit's shreddit bootstrap is data: modules; the
+        // broker fetch failed and the graph never linked).
+        let mut next_level: Vec<(String, String)> = Vec::new();
+        let mut network: Vec<String> = Vec::new();
+        for resolved in wanted {
+            if resolved.starts_with("data:") {
+                if let Some(text) = pluto_js::decode_data_module(&resolved) {
+                    store.insert(&resolved, text.clone());
+                    next_level.push((resolved, text));
+                }
+            } else {
+                network.push(resolved);
+            }
+        }
         let fetched: Vec<Option<(String, String)>> =
-            futures_util::future::join_all(wanted.iter().map(|url| {
+            futures_util::future::join_all(network.iter().map(|url| {
                 fetch_module_source_from(
                     fetch,
                     url,
@@ -1075,8 +1090,7 @@ async fn fetch_module_graph_into(
                 )
             }))
             .await;
-        let mut next_level: Vec<(String, String)> = Vec::new();
-        for (resolved, result) in wanted.into_iter().zip(fetched) {
+        for (resolved, result) in network.into_iter().zip(fetched) {
             let Some((final_url, text)) = result else {
                 continue;
             };

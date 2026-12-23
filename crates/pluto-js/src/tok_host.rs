@@ -492,18 +492,51 @@ pub fn snapshot_file_path() -> Option<std::path::PathBuf> {
     std::env::var_os("PLUTO_TOK_SNAPSHOT_FILE").map(std::path::PathBuf::from)
 }
 
+/// Why a snapshot file load did not produce a blob.
+/// `Missing` is the normal first run (Erin 2026-12-23:
+/// `~/.config/pluto/tok-snapshot.bin: No such file` printed
+/// as a startup error) — callers stay silent and install +
+/// save. `Failed` is a file that exists but is corrupt or
+/// unreadable — that one is worth reporting.
+#[derive(Debug)]
+pub enum SnapshotLoadError {
+    Missing,
+    Failed(String),
+}
+
+impl std::fmt::Display for SnapshotLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapshotLoadError::Missing => write!(f, "no snapshot file yet"),
+            SnapshotLoadError::Failed(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
 /// Load + validate the snapshot file into memory.
-pub fn snapshot_load_file() -> Result<usize, String> {
-    let path = snapshot_file_path().ok_or("no snapshot file configured")?;
-    let bytes =
-        std::fs::read(&path).map_err(|e| format!("snapshot file {}: {e}", path.display()))?;
+pub fn snapshot_load_file() -> Result<usize, SnapshotLoadError> {
+    let path = snapshot_file_path()
+        .ok_or_else(|| SnapshotLoadError::Failed("no snapshot file configured".into()))?;
+    snapshot_load_file_from(&path)
+}
+
+/// Path-taking half of [`snapshot_load_file`], split out so
+/// tests can drive missing-vs-corrupt without mutating env.
+fn snapshot_load_file_from(path: &std::path::Path) -> Result<usize, SnapshotLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SnapshotLoadError::Missing
+        } else {
+            SnapshotLoadError::Failed(format!("snapshot file {}: {e}", path.display()))
+        }
+    })?;
     {
         let mut s = snap_lock();
         s.blob = Some(bytes);
         s.validated = false;
         s.cursor = SNAP_HEADER;
     }
-    snapshot_validate()
+    snapshot_validate().map_err(SnapshotLoadError::Failed)
 }
 
 /// Persist the current blob to the snapshot file (atomic
@@ -7451,6 +7484,22 @@ pub fn set_selection_from_points(
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    /// Erin 2026-12-23: first run has no tok-snapshot.bin;
+    /// that is Missing (silent), not a startup error. A
+    /// present-but-corrupt file stays Failed via validate.
+    #[test]
+    fn snapshot_missing_file_is_missing_not_failed() {
+        let path = std::env::temp_dir().join(format!(
+            "pluto-no-snapshot-{}-tok-snapshot.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(
+            snapshot_load_file_from(&path),
+            Err(SnapshotLoadError::Missing)
+        ));
+    }
 
     /// Emit `double f(double *args) { return args[0] + args[1]; }`
     /// by hand, seal it W^X, and call it through the trampoline —

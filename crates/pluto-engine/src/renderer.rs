@@ -10444,11 +10444,32 @@ async fn handle_pointer_up(
     if target != down {
         return;
     }
-    // A link navigates (new epoch, Stage 5 cancellation); any
-    // other hit dispatches a bubbling click into the JS event
-    // loop. The tick drives the dispatch and the re-layout that
-    // follows it.
-    if let Some(url) = click_target(state, x, y).await {
+    // Dispatch the bubbling click FIRST, synchronously, link
+    // or not: a page handler may preventDefault() to turn an
+    // anchor into a menu/button (Google apps grid, SPA
+    // routers) — navigating without dispatching made every
+    // such anchor follow its href and never run its handler
+    // (2026-12-23). Only an unprevented click runs the
+    // anchor's default action (navigation, new epoch).
+    // Stage 12 Rec 7: a typed mouse event, so the click
+    // listener reads `clientX` / `clientY` / `button`
+    // instead of a bare `click`.
+    let not_prevented = match state.tab_js.as_mut() {
+        Some(js) => js
+            .dispatch_typed_event_sync(
+                target,
+                "click",
+                true,
+                TypedEventKind::Mouse {
+                    client_x: x as f64,
+                    client_y: y as f64,
+                    button: 0,
+                },
+            )
+            .unwrap_or(true),
+        None => true,
+    };
+    if not_prevented && let Some(url) = click_target(state, x, y).await {
         // Record 171: a `javascript:` link in a no-JS view does
         // nothing — no execution (there is no realm) and no
         // error-page navigation either.
@@ -10460,20 +10481,6 @@ async fn handle_pointer_up(
         {
             if !handle_frame_link_target(state, events, target, &url).await { start_navigation(state, url); }
         }
-    } else if let Some(js) = state.tab_js.as_mut() {
-        // Stage 12 Rec 7: a typed mouse event, so the click
-        // listener reads `clientX` / `clientY` / `button`
-        // instead of a bare `click`.
-        js.dispatch_typed_event(
-            target,
-            "click",
-            true,
-            TypedEventKind::Mouse {
-                client_x: x as f64,
-                client_y: y as f64,
-                button: 0,
-            },
-        );
     }
 }
 
@@ -11062,7 +11069,28 @@ async fn activate_focused(
     };
     match tag.as_deref() {
         Some("a") => {
-            if let Some(url) = href {
+            // Same rule as pointer clicks: dispatch first,
+            // navigate only if the handler did not
+            // preventDefault() (menu anchors).
+            let not_prevented = match state.tab_js.as_mut() {
+                Some(js) => js
+                    .dispatch_typed_event_sync(
+                        focused,
+                        "click",
+                        true,
+                        TypedEventKind::Keyboard {
+                            key: key.to_string(),
+                            code: match key {
+                                "Enter" => "Enter".to_string(),
+                                " " => "Space".to_string(),
+                                other => other.to_string(),
+                            },
+                        },
+                    )
+                    .unwrap_or(true),
+                None => true,
+            };
+            if not_prevented && let Some(url) = href {
                 start_navigation(state, url);
             }
         }
@@ -16007,6 +16035,40 @@ mod tests {
         assert!(
             wait_for_glyphs(&mut event_rx, 5, Duration::from_secs(5)).await,
             "counter did not reach 10 after the click"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
+
+    /// Google apps grid (2026-12-23): an anchor whose click
+    /// handler preventDefault()s is a menu button, not a
+    /// navigation. Physical clicks used to navigate without
+    /// ever dispatching to JS. The handler toggles the label;
+    /// an unprevented anchor still navigates.
+    #[tokio::test]
+    async fn worker_anchor_click_handler_prevent_default_blocks_navigation() {
+        let page = "<!doctype html><html><head><style>body{margin:0}            a{display:block;width:200px;height:40px}</style></head><body>            <a id=\"apps\" href=\"/products\" aria-expanded=\"false\">Apps</a><span id=\"out\">?</span>            <script>document.getElementById('apps').addEventListener('click', (e) => {            e.preventDefault(); const b=document.getElementById('apps');            b.setAttribute('aria-expanded','true');            document.getElementById('out').textContent='Gmail Drive YouTube Maps'; });</script>            </body></html>";
+        let products = "<!doctype html><html><body>ProductsPage</body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.to_string()),
+            ("/products".to_string(), "text/html".to_string(), products.to_string()),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        // "Apps" (4) + "?" (1) = 5 glyphs.
+        assert_eq!(load_and_count(&cmd_tx, &mut event_rx, url).await, 5);
+        send_click(&cmd_tx, 100.0, 20.0);
+        // Menu text paints instead of navigating to /products
+        // ("ProductsPage" would be 12 glyphs, menu is 4+24=28).
+        assert!(
+            wait_for_glyphs(&mut event_rx, 28, Duration::from_secs(5)).await,
+            "preventDefault anchor click did not open the menu in place"
         );
         cmd_tx
             .send(BrowserToRenderer::Shutdown)

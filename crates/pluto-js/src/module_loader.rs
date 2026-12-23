@@ -20,8 +20,11 @@
 //! through `<script type="importmap">` when the document
 //! provides one — github.com's React modules were the
 //! evidence. A bare specifier no map covers rejects with a
-//! message saying so. `data:` specifiers are rejected the
-//! same way (inline modules are not decoded).
+//! message saying so. `data:` specifiers resolve to
+//! themselves and decode inline (Reddit's shreddit shell
+//! ships its bootstrap as `data:text/javascript,…` module
+//! scripts; rejecting them left the page blank and, under
+//! tok-js, the renderer died on the unresolved graph).
 //!
 //! Dynamic `import()` goes through the same loader, so a
 //! string-literal dynamic import that the pre-fetch scan saw works;
@@ -346,7 +349,11 @@ pub fn resolve_module_specifier(base: &str, spec: &str) -> Result<String, String
         ));
     }
     if spec.starts_with("data:") {
-        return Err("data: module specifiers are not supported in M4".to_string());
+        // A data: module carries its source in the specifier;
+        // it is its own resolved name (identity = exact URL,
+        // as browsers dedup data: modules by URL). Decoding
+        // happens in the loader / graph walk, never network.
+        return Ok(spec.to_string());
     }
     if let Ok(base_url) = url::Url::parse(base) {
         return base_url
@@ -366,6 +373,62 @@ pub fn resolve_module_specifier(base: &str, spec: &str) -> Result<String, String
         joined.truncate(i);
     }
     Ok(joined)
+}
+
+/// Decode a `data:` module specifier to its source text.
+/// Percent-encoded and `;base64` forms; `None` when the
+/// specifier is not a well-formed data: URL. Shared by the
+/// loader (cache-miss decode) and the graph pre-fetch
+/// (inline insert, no network).
+pub fn decode_data_module(spec: &str) -> Option<String> {
+    let rest = spec.trim().strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let bytes = if meta
+        .split(';')
+        .any(|p| p.eq_ignore_ascii_case("base64"))
+    {
+        let mut out = Vec::new();
+        let mut acc: u32 = 0;
+        let mut nbits = 0;
+        for c in data.chars() {
+            let v = match c {
+                'A'..='Z' => c as u32 - 'A' as u32,
+                'a'..='z' => c as u32 - 'a' as u32 + 26,
+                '0'..='9' => c as u32 - '0' as u32 + 52,
+                '+' => 62,
+                '/' => 63,
+                '=' => break,
+                c if c.is_whitespace() => continue,
+                _ => return None,
+            };
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push((acc >> nbits) as u8);
+            }
+        }
+        out
+    } else {
+        let bytes = data.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(v) =
+                    u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16)
+                {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        out
+    };
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Scan JS source for module specifiers, in order, deduped:
@@ -678,7 +741,14 @@ impl Loader for PlutoLoader {
                 ),
             ));
         }
-        let Some(source) = self.sources.get(name) else {
+        // data: modules decode inline on a store miss — the
+        // source is in the name, so a runtime-computed
+        // import('data:…') works without pre-fetch too.
+        let Some(source) = self
+            .sources
+            .get(name)
+            .or_else(|| decode_data_module(name))
+        else {
             return Err(Error::new_loading_message(
                 name,
                 "module was not pre-fetched (its import was never seen by the loader, or its fetch failed)",
@@ -786,14 +856,25 @@ mod tests {
                 .unwrap_err()
                 .contains("import map")
         );
-        assert!(
+        // data: modules resolve to themselves and decode
+        // inline (Reddit shreddit bootstrap shape).
+        assert_eq!(
             resolve_module_specifier(
                 "https://example.com/main.mjs",
                 "data:text/javascript,export default 1"
-            )
-            .unwrap_err()
-            .contains("data:")
+            ),
+            Ok("data:text/javascript,export default 1".to_string())
         );
+        assert_eq!(
+            decode_data_module("data:text/javascript,export%20default%201").as_deref(),
+            Some("export default 1")
+        );
+        assert_eq!(
+            decode_data_module("data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgMQ==")
+                .as_deref(),
+            Some("export default 1")
+        );
+        assert_eq!(decode_data_module("https://example.com/x.mjs"), None);
         assert!(is_bare_specifier("react"));
         assert!(is_bare_specifier("@scope/pkg"));
         assert!(!is_bare_specifier("./rel.mjs"));

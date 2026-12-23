@@ -108,31 +108,81 @@ fn parse_pem_certs(
         .collect()
 }
 
-/// Add `SSL_CERT_FILE` roots to the store (record 174).
-/// Returns how many were added; logs and returns 0 on any
-/// problem. Split from the env read so tests can drive the
-/// file half without mutating process env.
-fn add_ca_bundle(roots: &mut rustls::RootCertStore, path: &std::path::Path) -> usize {
-    let pem = match std::fs::read(path) {
-        Ok(pem) => pem,
-        Err(e) => {
-            eprintln!("[pluto] SSL_CERT_FILE {} unreadable: {e}", path.display());
-            return 0;
+/// System CA bundle locations, in order (Erin 2026-12-23:
+/// startup screamed `/usr/lib/ssl/cert.pem unreadable` on
+/// Debian, where that path does not exist — the bundle is
+/// `/etc/ssl/certs/ca-certificates.crt`). `SSL_CERT_FILE`
+/// still wins when set and readable; a stale env value
+/// pointing at a missing file falls through to these
+/// instead of warning, because the compiled-in webpki
+/// roots work either way.
+const SYSTEM_CA_BUNDLES: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt", // Debian/Ubuntu
+    "/etc/ssl/cert.pem",                  // Fedora/RHEL, Alpine, BSD
+    "/usr/lib/ssl/cert.pem",              // OpenSSL default prefix
+];
+
+/// Candidate bundles to try: `SSL_CERT_FILE` first, then the
+/// system locations, de-duplicated. Split from the env read
+/// so tests can drive it without mutating process env.
+fn ca_bundle_candidates(
+    env_value: Option<std::ffi::OsString>,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(path) = env_value.filter(|v| !v.is_empty()) {
+        candidates.push(std::path::PathBuf::from(path));
+    }
+    for path in SYSTEM_CA_BUNDLES {
+        let path = std::path::PathBuf::from(path);
+        if !candidates.contains(&path) {
+            candidates.push(path);
         }
-    };
+    }
+    candidates
+}
+
+/// Add one PEM bundle's roots to the store (record 174).
+/// `None` = unreadable (missing counts: first-run/normal on
+/// distros that use a different path, so the caller tries
+/// the next candidate silently); `Some(n)` = readable, n
+/// roots added (0 for a garbage/empty bundle).
+fn add_ca_bundle(
+    roots: &mut rustls::RootCertStore,
+    path: &std::path::Path,
+) -> Option<usize> {
+    let pem = std::fs::read(path).ok()?;
     let certs = parse_pem_certs(&pem);
     let (added, ignored) = roots.add_parsable_certificates(certs);
     eprintln!(
-        "[pluto] SSL_CERT_FILE {}: {added} CA roots added, {ignored} ignored",
+        "[pluto] CA bundle {}: {added} CA roots added, {ignored} ignored",
         path.display()
     );
-    added
+    Some(added)
 }
 
+/// Add OS CA roots to the store: first readable bundle that
+/// actually adds roots wins. Warns only when no candidate
+/// is readable at all — and even then the compiled-in
+/// webpki roots still cover public sites, so it is a
+/// warning, never fatal.
 fn add_env_ca_roots(roots: &mut rustls::RootCertStore) {
-    if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty()) {
-        add_ca_bundle(roots, std::path::Path::new(&path));
+    let candidates = ca_bundle_candidates(std::env::var_os("SSL_CERT_FILE"));
+    for path in &candidates {
+        if let Some(added) = add_ca_bundle(roots, path) {
+            if added > 0 {
+                return;
+            }
+        }
     }
+    eprintln!(
+        "[pluto] no readable system CA bundle (tried {}); \
+         using compiled-in roots only",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 }
 
 /// The one shared TLS config for the whole browser process
@@ -288,18 +338,47 @@ vXpu7pBW+R/hvu3uBl8yBpc5l0cVyfvTzzKErLRSsIy64NAyUPrJNAM=\n\
         std::fs::write(&bundle, TEST_CA_PEM).unwrap();
 
         let mut roots = rustls::RootCertStore::empty();
-        assert_eq!(add_ca_bundle(&mut roots, &bundle), 1, "test CA added");
+        assert_eq!(add_ca_bundle(&mut roots, &bundle), Some(1), "test CA added");
         assert_eq!(roots.len(), 1);
 
         let garbage = dir.join("garbage.pem");
         std::fs::write(&garbage, "not a pem bundle").unwrap();
-        assert_eq!(add_ca_bundle(&mut roots, &garbage), 0);
+        assert_eq!(add_ca_bundle(&mut roots, &garbage), Some(0));
         assert_eq!(
             add_ca_bundle(&mut roots, &dir.join("missing.pem")),
-            0,
-            "missing bundle is logged, not fatal"
+            None,
+            "missing bundle is silent fall-through, not an error"
         );
         assert_eq!(roots.len(), 1, "compiled-in roots untouched by failures");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Erin 2026-12-23: Debian has no /usr/lib/ssl/cert.pem;
+    /// a stale SSL_CERT_FILE pointing there must fall through
+    /// to the Debian bundle, not scream at startup.
+    #[test]
+    fn ca_candidates_env_first_then_system_paths() {
+        let candidates =
+            ca_bundle_candidates(Some("/usr/lib/ssl/cert.pem".into()));
+        assert_eq!(
+            candidates,
+            vec![
+                std::path::PathBuf::from("/usr/lib/ssl/cert.pem"),
+                std::path::PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+                std::path::PathBuf::from("/etc/ssl/cert.pem"),
+            ],
+            "env first, Debian next, no duplicate of the env path"
+        );
+        let no_env = ca_bundle_candidates(None);
+        assert_eq!(
+            no_env.first().map(|p| p.as_path()),
+            Some(std::path::Path::new("/etc/ssl/certs/ca-certificates.crt")),
+            "without env, Debian bundle is first"
+        );
+        assert_eq!(
+            ca_bundle_candidates(Some("".into())),
+            no_env,
+            "empty env value is ignored"
+        );
     }
 }

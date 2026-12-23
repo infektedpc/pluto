@@ -42,6 +42,28 @@ use pluto_ipc::{BrowserToRenderer, CommandSender, Destination, InputEvent, Rende
 use pluto_paint::{DisplayList, Resource, ResourceId, ResourceTable, decode_image, perf, resize_rgba};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set the moment the user asks the window to close (WM
+/// close request or Pluto's own close control). Erin
+/// 2026-12-23: closing Pluto made erin.sh print COMPLETELY
+/// FAILED — the event loop's teardown after a normal close
+/// surfaces as an `Err`/panic from `cosmic::app::run`, and
+/// `main() -> Result` turned that into exit 1. A close the
+/// user asked for is success; `run()` consults this flag
+/// before letting a teardown error fail the process. A
+/// crash with no close requested still fails loudly.
+static WINDOW_CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn note_window_close_requested() {
+    WINDOW_CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Pure half of the close-exit classification, for tests:
+/// teardown errors are success only after a user close.
+fn teardown_is_success(close_requested: bool) -> bool {
+    close_requested
+}
 use viewport::{SharedThumbnail, ThumbnailSlot, WebViewport};
 
 /// One session-history entry (Stage 16 Phase 3, Rec 8 — finisher):
@@ -4599,16 +4621,25 @@ impl PlutoBrowser {
         // `TabTitleFade`) — no global-theme read here, so the
         // fade always lands on this chip's actual background.
         let theme = cosmic::theme::active();
+        // Erin 2026-12-23: the title was wrapping to a second
+        // line inside the 28 px chip instead of fading. iced
+        // text defaults to Wrapping::Word, so a long title
+        // newlined at the title box edge and the fade overlay
+        // had nothing to dissolve. Single line, no wrap: the
+        // glyphs run under the fade and clip at the box edge.
         let title_area = cosmic::iced::widget::stack(vec![
             widget::container(
-                widget::text(title)
+                widget::text(single_line_title(&title))
                     .class(cosmic::theme::Text::Color(crate::shell_theme::white(&theme)))
+                    .wrapping(cosmic::iced::core::text::Wrapping::None)
                     .width(Length::Fill)
+                    .height(Length::Fill)
                     .size(12),
             )
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(Alignment::Center)
+            .clip(true)
             .into(),
             widget::container(
                 cosmic::iced::widget::canvas(TabTitleFade {
@@ -4623,19 +4654,32 @@ impl PlutoBrowser {
             .align_x(Alignment::End)
             .into(),
         ])
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .height(Length::Fill);
         row_children.push(title_area.into());
         row_children.push(
             widget::button::text("×")
                 .class(accent_hover_button_style(SmallButtonBase::Text, false))
                 .on_press(Message::CloseTab(index))
+                .width(Length::Fixed(20.0))
+                .height(Length::Fixed(20.0))
+                .padding(0)
                 .into(),
         );
+        // The row must be Fill inside the fixed-width button:
+        // a shrink row let a long (unwrapped) title push the
+        // title area — and the fade canvas at its right edge —
+        // past the chip, so visible glyphs hard-clipped at the
+        // chip edge with no fade. Fill bounds the title area
+        // between favicon and close ×, fade included.
         let button = widget::button::custom(
             widget::row(row_children)
                 .spacing(TAB_GAP)
+                .width(Length::Fill)
+                .height(Length::Fill)
                 .align_y(Alignment::Center),
         )
+        .padding([0, 6])
         .class(cosmic::theme::Button::Transparent)
         // Record 158: a stable widget id per tab, keyed by the
         // tab's own id — without it iced reconciles the strip
@@ -6894,10 +6938,12 @@ pub const TAB_STRIP_LEFT: f32 = 16.0;
 pub const TAB_STRIP_SCROLL_ID: &str = "pluto-tab-strip";
 
 /// How wide the title-fade overlay is (record 142): the
-/// rightmost 24 px of a tab's title area fade from transparent
+/// rightmost 36 px of a tab's title area fade from transparent
 /// to the chip background, so a clipped title dissolves
-/// instead of ending in a hard edge.
-pub const TAB_TITLE_FADE_WIDTH: f32 = 24.0;
+/// instead of ending in a hard edge. (Widened from 24 px
+/// 2026-12-23 — Erin: text still didn't fade; 24 px at 12 px
+/// type is ~3 glyphs, too abrupt to read as a fade.)
+pub const TAB_TITLE_FADE_WIDTH: f32 = 36.0;
 
 /// The tab preview popup's top edge (record 142): the header
 /// is 48 px tall (32 px bar + padding, floating or maximised),
@@ -7045,12 +7091,20 @@ pub fn tab_title_fade_gradient(
     end: cosmic::iced::core::Color,
     width: f32,
 ) -> cosmic::iced::widget::canvas::gradient::Linear {
+    // Same hue at every stop, alpha ramping 0 -> 1: starting
+    // from Color::TRANSPARENT (transparent BLACK) interpolated
+    // through dark grey, so glyphs darkened before they
+    // dissolved. Ease the ramp (slow start) so the fade reads
+    // as dissolving, not a translucent slab.
+    let at = |a: f32| cosmic::iced::core::Color { a, ..end };
     cosmic::iced::widget::canvas::gradient::Linear::new(
         cosmic::iced::core::Point::new(0.0, 0.0),
         cosmic::iced::core::Point::new(width, 0.0),
     )
-    .add_stop(0.0, cosmic::iced::core::Color::TRANSPARENT)
-    .add_stop(1.0, end)
+    .add_stop(0.0, at(0.0))
+    .add_stop(0.45, at(0.35))
+    .add_stop(0.75, at(0.75))
+    .add_stop(1.0, at(1.0))
 }
 
 /// The tab-title fade (record 142): a canvas that paints the
@@ -7421,18 +7475,34 @@ impl
     }
 }
 
-/// The tab chip's background colour (record 142): frozen is
-/// the freeze blue, active the hover shade, inactive the base
-/// shade. Shared by `tab_chip_style` and the title-fade end
-/// colour, so the fade always matches the chip it covers.
+/// The tab chip's background colour at its right edge
+/// (record 142, corrected 2026-12-23): the chip fill is a
+/// horizontal Bright & Cool gradient (see `tab_chip_fill`,
+/// angle FRAC_PI_2 = left-to-right in iced), so the colour
+/// under the title fade's end is the gradient's LAST stop —
+/// turquoise active, indigo inactive — not the middle stop
+/// (violet/depth) this used to return. Fading to violet over
+/// a turquoise edge left a visible slab and the text never
+/// read as dissolved (Erin, 2026-12-23). Frozen is solid
+/// freeze blue everywhere. Shared by the frozen fill and
+/// the title-fade end colour.
 fn tab_chip_background(
     _theme: &cosmic::Theme,
     active: bool,
     frozen: bool,
 ) -> cosmic::iced::core::Color {
     if frozen { address_glow::GLOW_BLUE }
-    else if active { shell_theme::violet() }
-    else { shell_theme::depth() }
+    else if active { shell_theme::turquoise() }
+    else { shell_theme::indigo() }
+}
+
+/// A tab title on one line (Erin, 2026-12-23): page titles
+/// can carry literal newlines/tabs; in the chip they must
+/// never newline — collapse all whitespace runs to single
+/// spaces. Pair with `Wrapping::None` on the text widget:
+/// this stops explicit breaks, that stops soft wrapping.
+fn single_line_title(title: &str) -> String {
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Bright & Cool gradient tab fill (Erin, 2026-12-21): active
@@ -9448,6 +9518,10 @@ fn window_visibility(
         // event, so the handler may never run; the debounced
         // save is the reliable one.
         cosmic::iced::event::Event::Window(cosmic::iced::window::Event::CloseRequested) => {
+            // Record the close here, at event arrival: the
+            // update handler may never run before teardown,
+            // and run() needs the flag to classify the exit.
+            note_window_close_requested();
             Some(Message::WindowCloseRequested)
         }
         _ => None,
@@ -13391,6 +13465,7 @@ impl Application for PlutoBrowser {
                 return self.core.toggle_maximize(None);
             }
             Message::WindowClose => {
+                note_window_close_requested();
                 // Same close libcosmic's Action::Close performs
                 // (Pluto has no on_app_exit override): close the
                 // main window; CloseRequested still fires for
@@ -14262,7 +14337,37 @@ pub fn run() -> cosmic::iced::Result {
     if let WindowRestore::Rect { size, .. } = resolve_window_restore(saved_geometry, None) {
         settings = settings.size(cosmic::iced::Size::new(size.0, size.1));
     }
-    cosmic::app::run::<PlutoBrowser>(settings, client_decorations)
+    // Erin 2026-12-23: a normal window close made erin.sh
+    // verdict COMPLETELY FAILED. Teardown after the user
+    // closes (surface/event-loop going away under the
+    // shell) can surface here as an Err or a panic; neither
+    // is a failure when the close was asked for. Anything
+    // before a close request — startup failure, real
+    // crash — keeps its error/panic and exit code.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cosmic::app::run::<PlutoBrowser>(settings, client_decorations)
+    }));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            if teardown_is_success(WINDOW_CLOSE_REQUESTED.load(Ordering::SeqCst)) {
+                eprintln!(
+                    "[pluto] closed by user; ignoring teardown error: {error}"
+                );
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        Err(panic) => {
+            if teardown_is_success(WINDOW_CLOSE_REQUESTED.load(Ordering::SeqCst)) {
+                eprintln!("[pluto] closed by user; ignoring teardown panic");
+                Ok(())
+            } else {
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -15444,11 +15549,23 @@ mod tests {
         assert_eq!(gradient.end.x, 24.0);
         assert_eq!(gradient.start.y, gradient.end.y);
         let stops: Vec<_> = gradient.stops.iter().flatten().collect();
-        assert_eq!(stops.len(), 2);
+        assert_eq!(stops.len(), 4);
         assert_eq!(stops[0].offset, 0.0);
-        assert_eq!(stops[0].color, cosmic::iced::core::Color::TRANSPARENT);
-        assert_eq!(stops[1].offset, 1.0);
-        assert_eq!(stops[1].color, end);
+        // Same hue, alpha 0 — never transparent black.
+        assert_eq!(stops[0].color, cosmic::iced::core::Color { a: 0.0, ..end });
+        assert!(stops.windows(2).all(|w| w[0].color.a < w[1].color.a));
+        assert!(stops.iter().all(|s| (s.color.r, s.color.g, s.color.b)
+            == (end.r, end.g, end.b)));
+        assert_eq!(stops[3].offset, 1.0);
+        assert_eq!(stops[3].color, end);
+    }
+
+    #[test]
+    fn tab_title_is_single_line() {
+        assert_eq!(single_line_title("a\nb\r\nc\td"), "a b c d");
+        assert_eq!(single_line_title("  spaced   out  "), "spaced out");
+        assert_eq!(single_line_title("Plain Title"), "Plain Title");
+        assert_eq!(single_line_title(""), "");
     }
 
     // Record 142: the fade's end colour is the chip's own
@@ -20322,6 +20439,15 @@ mod tests {
         assert_eq!(tab.status, "Loading https://example.com…");
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
+    }
+
+    /// Erin 2026-12-23: closing the window must verdict
+    /// SUCCESS in erin.sh; a crash before any close must
+    /// still verdict FAILED.
+    #[test]
+    fn teardown_after_user_close_is_success() {
+        assert!(teardown_is_success(true), "user close = success");
+        assert!(!teardown_is_success(false), "no close = real failure");
     }
 
     #[test]

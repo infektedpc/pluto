@@ -257,6 +257,11 @@ fn first_engine_realm() -> i64 {
                            short-read; installing prelude"
                 );
             }
+            Err(crate::tok_host::SnapshotLoadError::Missing) => {
+                // First run: no snapshot file yet is normal,
+                // not an error (Erin 2026-12-23). Install +
+                // save below creates it for the next tab.
+            }
             Err(reason) => {
                 eprintln!(
                     "[pluto] tok-js snapshot file unavailable \

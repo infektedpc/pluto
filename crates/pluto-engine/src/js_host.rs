@@ -7036,6 +7036,13 @@ impl ScriptExecutor {
         // kill with no script identity is undebuggable (the
         // YouTube skeleton hunt).
         let started = std::time::Instant::now();
+        if std::env::var_os("PLUTO_SCRIPT_LOG").is_some() {
+            eprintln!(
+                "[pluto] exec classic {url} ({} bytes) head={:?}",
+                source.len(),
+                &source.chars().take(80).collect::<String>()
+            );
+        }
         let result = tab.eval_script(source, url);
         let elapsed = started.elapsed();
         if elapsed > std::time::Duration::from_secs(1) {
@@ -7129,6 +7136,14 @@ impl ScriptExecutor {
                 .lock()
                 .unwrap()
                 .note_script_executing(node, trusted);
+            if std::env::var_os("PLUTO_SCRIPT_LOG").is_some() {
+                eprintln!(
+                    "[pluto] exec module {} ({} bytes) head={:?}",
+                    &url.chars().take(120).collect::<String>(),
+                    source.len(),
+                    &source.chars().take(80).collect::<String>()
+                );
+            }
             let result = tab.start_module_async(&url, &source);
             self.host.lock().unwrap().script_finished_executing(node);
             if let Err(e) = result {
@@ -7151,6 +7166,7 @@ impl ScriptExecutor {
         // Defer scripts (classic + module), in document order,
         // before `DOMContentLoaded`. A throwing defer script is
         // recorded at its own boundary and never blocks the rest.
+        if std::env::var_os("PLUTO_SCRIPT_LOG").is_some() { eprintln!("[pluto] finish_page defer={}", document.defer_scripts.len()); }
         let defer: Vec<NodeId> = document.defer_scripts.clone();
         for node in defer {
             let held = document
@@ -7166,12 +7182,14 @@ impl ScriptExecutor {
         // `DOMContentLoaded`: dispatched on the document as a task,
         // so listeners registered by the defer scripts run on the
         // loop, not inline here.
+        if std::env::var_os("PLUTO_SCRIPT_LOG").is_some() { eprintln!("[pluto] finish_page DCL"); }
         if let Some(doc) = self.host.lock().unwrap().document_node() {
             tab.dispatch_event(doc, "DOMContentLoaded", false);
         }
         // Drive the loop briefly so timers / fetches / modules the
         // scripts started settle promptly; the tab thread keeps
         // driving afterwards on its frame tick.
+        if std::env::var_os("PLUTO_SCRIPT_LOG").is_some() { eprintln!("[pluto] finish_page drive1"); }
         if let Err(e) = tab.drive_until_idle_or_timeout(POST_PARSE_DRIVE_BUDGET) {
             eprintln!("[pluto] post-parse drive failed: {e}");
         }
@@ -7181,6 +7199,7 @@ impl ScriptExecutor {
         // event; without it no testharness file ever completes.
         // v1 fires at parse completion and does not wait for
         // in-flight subresources — see `dispatch_window_load`.
+        if std::env::var_os("PLUTO_SCRIPT_LOG").is_some() { eprintln!("[pluto] finish_page load"); }
         tab.dispatch_window_load();
         // Drive again so the queued load task (tok-js queues
         // window events) and load handlers' setTimeout(0) run

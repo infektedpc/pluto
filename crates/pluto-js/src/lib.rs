@@ -68,7 +68,7 @@ pub use host::{
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry,
 };
 pub use module_loader::{
-    ImportMap, ModuleSources, PlutoLoader, PlutoResolver, is_bare_specifier,
+    ImportMap, ModuleSources, PlutoLoader, PlutoResolver, decode_data_module, is_bare_specifier,
     resolve_module_specifier, scan_module_imports,
 };
 pub use observers::{
