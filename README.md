@@ -1,50 +1,55 @@
 # Pluto
 
-Pluto is a web browser written from scratch in Rust. No Mozilla code, no
-Google code, no Apple code — no Servo, no Chromium, no WebKit. Every line
-of the engine is written originally for Pluto: its own HTML tokenizer and
-WHATWG tree builder, its own CSS parser and cascade, its own layout,
-paint, networking, JavaScript bindings, and IPC. It is built in mind
-for the cosmic desktop: the shell is libcosmic, pages render through
-wgpu, and the engine is embeddable in other Rust apps (see
+**A web browser written from scratch in Rust — engine, JavaScript, and all.**
+
+Pluto contains no Chromium, WebKit, Gecko, or Servo code. Its HTML
+tokenizer and WHATWG tree builder, CSS parser and cascade, layout,
+paint, networking, DOM bindings, and IPC were written originally for
+this project. Page JavaScript runs by default on **tok-js**, a
+JavaScript engine written in [Tok](https://github.com/Erinsahootie/tok-lang)
+and compiled into the browser at build time; QuickJS-NG remains
+available as an explicitly logged fallback. Pages render through
+wgpu on the GPU, the shell is built on libcosmic, and the engine is
+embeddable in other Rust applications (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-Current version: **0.10.60** (DDG IntersectionObserver fix — observer
-wrapper copies native registry id and inherits __pluto_* helpers through
-the ctor chain, spec prototype surface guaranteed; matchMedia
-mediaFeature JS/CSS evaluator agreement; top-level Error.stack kept in
-console/rejection reports; corpus text_sample for bot-wall
-classification and honest engine labelling; tok-js arena 448 MiB).
-Previous: 0.10.59 tok-js complete-Math JIT intrinsics (host shim libm
-ids 13–24).
-Pluto is under active
-development and is not yet a daily-driver browser — see
-[Honest limits](#honest-limits) before relying on it.
+> **Status:** Pluto is under active development (version **0.10.61**)
+> and is not yet a daily-driver browser. It loads and paints many
+> real sites — in our current headless painting corpus, 14 of 21
+> sites paint recognisably — but parts of the web platform are still
+> missing or partial. See [Honest limits](#honest-limits) before
+> relying on it. Nothing here is faked: unsupported features report
+> themselves unsupported rather than pretending to work.
 
-## Goals
+## Why Pluto
 
-- **Fast.** Pages render through a wgpu display list with glyph and
-  image atlases, style and layout run in parallel where the design
-  allows, and the network layer pools connections per origin. The bar
-  for "done" on real sites is 60+ FPS scrolling and clicking. (Not met
-  everywhere yet: layout on heavy pages is still 100 ms+ — see limits.)
-- **Robust.** The parser recovers from malformed HTML the way the
-  WHATWG spec says to (it passes 99.6% of the html5lib tree-construction
-  corpus); a failed fetch renders an error page, never a blank window;
-  a renderer that dies must not take the browser with it.
-- **Rust, end to end.** Memory safety from the language, not from a
-  sandbox bolted on afterwards — and then a sandbox anyway (see
-  Security below).
-- **Independent.** Pluto shares no code with Google, Apple, or Mozilla
-  projects. It builds on Rust libraries (hyper, rustls, rquickjs, wgpu,
-  taffy, cosmic-text, libcosmic) and on web standards text — never on
-  another browser's code.
+- **Independent.** No code from Google, Apple, or Mozilla browser
+  projects. Pluto builds on Rust libraries (hyper, rustls, wgpu,
+  taffy, cosmic-text, libcosmic) and on the web standards themselves.
+- **Rust, end to end.** Memory safety from the language — and then a
+  per-tab sandboxed renderer process anyway (see
+  [Security](#security)).
+- **Its own JavaScript engine.** tok-js is written in Tok, with its
+  own parser, interpreter, and JIT. `PLUTO_JS_ENGINE=quickjs` selects
+  the QuickJS-NG fallback; the active engine is always labelled in
+  the log, never silently substituted.
+- **GPU-first.** Shell and page paint are hardware-accelerated
+  through wgpu; the selected adapter is logged by name at startup,
+  and any software rendering path is a loud, labelled fallback.
 - **Embeddable.** The GUI is split from the engine. `pluto-embed` +
-  `pluto-engine` host a page view in any Rust app with no libcosmic or
-  iced in the dependency graph; the libcosmic shell is one consumer
+  `pluto-engine` host a page view in any Rust app with no libcosmic
+  or iced in the dependency graph; the desktop shell is one consumer
   among equals.
+- **Robust by design.** The parser recovers from malformed HTML the
+  way the WHATWG specification prescribes (99.6% of the html5lib
+  tree-construction corpus), a failed fetch renders an error page
+  rather than a blank window, and a renderer that dies must not take
+  the browser with it.
 
 ## Build and run
+
+Pluto's default JavaScript engine is compiled at build time, so three
+sibling checkouts are required:
 
 ```sh
 git clone https://github.com/infektedpc/pluto.git
@@ -54,104 +59,66 @@ cd pluto
 cargo run --release -p pluto-browser
 ```
 
-Pluto's default page-JS engine is tok-js, compiled at build time
-by tokc, so the three checkouts sit side by side
-(`Workspace/{pluto,tok-js,tok-lang}`) and the build finds the
-siblings itself — no environment variables needed. Checkouts
-elsewhere: set `TOK_JS_DIR=/path/to/tok-js` and
-`TOKC=/path/to/tok-lang/tokc.py` to override discovery. If a
-checkout is missing, the build error lists every path tried and
+The build discovers `../tok-js` and `../tok-lang` itself — no
+environment variables needed. For checkouts elsewhere, set
+`TOK_JS_DIR=/path/to/tok-js` and `TOKC=/path/to/tok-lang/tokc.py`.
+If a checkout is missing, the build error lists every path tried and
 the exact clone commands.
 
-Release is recommended for browsing real sites; a debug build works but
-is noticeably slower on heavy pages.
+- **Toolchain:** stable Rust 1.99+ via [rustup](https://rustup.rs);
+  the workspace uses edition 2024. The first build downloads the
+  dependency tree (including the pinned libcosmic), so allow a few
+  minutes and a network connection.
+- **System libraries:** the libcosmic/Wayland/X11 stack. If a build
+  error names a missing system library, that is the one to install.
+- **Release builds** are recommended for real sites; debug builds
+  work but are noticeably slower on heavy pages.
+- No libclang is required, and there are no submodules — three plain
+  git clones.
 
-- Toolchain: stable Rust 1.99+ (`cargo` on `PATH`; install via
-  https://rustup.rs if it's missing). The workspace is edition 2024.
-  First build downloads the dependency tree including the libcosmic git
-  pin, so allow a few minutes and a network connection.
-- System libraries: the libcosmic/Wayland/X11 stack. If a build error
-  names a missing system library, that's the one to install.
-- No libclang needed: `pluto-js` uses rquickjs with pre-generated
-  bindings (the `bindgen` feature was dropped during bootstrap).
-- Clones are plain git — three sibling repos, no submodules.
-
-The window opens with tabs in the header bar (client-side decorations,
-always — Pluto draws its own frame, record 131), a nav bar (Back /
-Forward / Reload / address bar / bookmark star / menu), a loading glow
-on the address bar, and a status line. A new tab opens with an empty
-address bar, ready to type; a bare host works (`example.com` becomes
-`https://example.com`), plain `http://` loads normally, and text that
-isn't a URL goes to the default search engine, DuckDuckGo. A failed
-fetch renders an error page instead of a blank window. Bookmarks,
-history, cookies, and settings persist across restarts in the profile
-directory (`~/.config/pluto/`).
+A new tab opens ready to type (address bar focused). A bare host
+works (`example.com` becomes `https://example.com`), plain `http://`
+loads normally, and text that is not a URL goes to the default search
+engine, DuckDuckGo. Bookmarks, history, cookies, and settings
+persist in `~/.config/pluto/`.
 
 ## What's built
 
-- **Tabs**: one sandboxed renderer process per tab, shrinking tab strip
-  with scroll arrows, title fade, hover preview with a real page
-  thumbnail, site favicons, frozen-tab restore, per-tab zoom
-  (25%–500%, persisted per origin).
-- **Navigation & chrome**: Back/Forward, find-in-page (Ctrl+F, match
-  count, match-case / whole-word), bookmarks, history with substring
-  search, downloads panel, `about:settings`, reverse-scrolling toggle,
-  draggable page scrollbar styled to match libcosmic's.
-- **Engine**: streaming HTML parse (first paint before the document
+- **Tabs and chrome** — one sandboxed renderer process per tab,
+  shrinking tab strip with scroll arrows and hover thumbnails,
+  favicons, frozen-tab restore, per-tab zoom (25%–500%, persisted
+  per origin), find-in-page, bookmarks, history search, downloads,
+  `about:settings`, and the Bright & Cool theme: gradient tabs, a
+  loading glow that fills the address bar, and a Firefox-style
+  bottom loading overlay that disappears when the page is done.
+- **Engine** — streaming HTML parse (first paint before the document
   finishes arriving), CSS with flex/grid, positioning, transforms,
-  transitions/animations, `@font-face`; inline SVG and 2D canvas;
-  images (PNG/JPEG/WebP/GIF, `srcset`/`<picture>`, animated GIF);
-  audio/video playback; forms with constraint validation.
-- **JavaScript**: QuickJS-NG via rquickjs, ES2020, one realm per tab,
-  modules, `fetch`, WebSocket, `EventSource`, Mutation/Resize/
-  Intersection observers, History API, Web Components
-  (`customElements`) and Shadow DOM (open/closed roots, slots, style
-  encapsulation, event retargeting), `crypto.getRandomValues` /
-  `randomUUID` / `crypto.subtle` (symmetric first slice), and
-  dedicated Web Workers (classic + module, structured-clone
-  messaging, `importScripts`, worker `fetch`), service workers
-  (register/install/activate, fetch interception, persisted Cache
-  Storage), and IndexedDB (object stores, indexes, transactions,
-  cursors, per-origin profile persistence; page, worker, and
-  service-worker realms), WebGL 1.0 (record 170: real
-  GLSL ES 1.00 shaders, buffers/textures/framebuffers on wgpu,
-  compositing through the same canvas bitmap path as 2D), and
-  `TextEncoder`/`TextDecoder` (record 173: full WHATWG label
-  table via `encoding_rs`, `fatal`/`ignoreBOM`/streaming decode;
-  page, worker, and service-worker realms), and import maps
-  (record 174: `<script type="importmap">` with scopes and
-  prefix mappings, so bare specifiers like `react` resolve).
-- **DevTools**: console + REPL, DOM/style inspector with pick and
-  highlight, matched rules with live CSS overrides, network waterfall,
+  transitions/animations and `@font-face`; inline SVG and 2D canvas;
+  PNG/JPEG/WebP/GIF images with `srcset`/`<picture>` and animated
+  GIF; audio/video playback; forms with constraint validation.
+- **JavaScript and web APIs** — tok-js by default (QuickJS-NG
+  fallback), ES modules and import maps, `fetch`, WebSocket,
+  `EventSource`, Mutation/Resize/Intersection observers, History API,
+  Web Components and Shadow DOM, Web Crypto, dedicated and service
+  workers, IndexedDB, Cache Storage, and WebGL 1.0 on wgpu. The
+  tok-js API surface is developed in differential rounds against
+  reference engines; gaps deopt loudly rather than silently.
+- **DevTools** — console and REPL, DOM/style inspector with element
+  picking, matched rules with live CSS overrides, network waterfall,
   and a terminal (also reachable from the external `pluto` CLI).
-- **Content blocking**: native EasyList/EasyPrivacy-compatible engine —
-  network rules, cosmetic element hiding, scriptlets, procedural
-  `:upward()`/`:remove()`, `:style()` rules, `$redirect` resources,
-  per-site toggles and stats.
-- **Extensions**: native Wasm only — no Chrome/Firefox WebExtension
-  support, ever. Extensions are wasmtime components with Ed25519-signed
-  manifests, capability-gated `tabs`/`ui`/`archive` imports, fuel
-  and memory limits, and popups rendered as native widgets. The
-  TabCounter sample and the Pluto Archiver ship as signed fixtures:
-  the archiver captures the live (post-JS) DOM of the active tab —
-  permission-gated, stylesheet assets from memory, no refetch —
-  and posts it to the local vault (`pluto-vault/`, 127.0.0.1:8420,
-  systemd `--user` unit included; `post-json` is loopback-only).
-  Background workers, content scripts, and distribution are not
-  built yet.
-- **Networking**: HTTP proxies from the environment
-  (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`, curl
-  rules; CONNECT tunnels for https/wss, absolute-form for
-  http, basic auth; record 174), `SSL_CERT_FILE` CA bundles
-  added to the compiled-in Mozilla roots, and a switchable
-  User-Agent (toolbar User Agent Switcher extension:
-  Chrome/WebKit/Firefox/Safari/Edge profiles per OS, Desktop
-  and Mobile menus, per-domain override, random mode;
-  `navigator.userAgent`, the wire header and `Sec-CH-UA`
-  client hints always move together).
-- **Spatial canvas mode**: first slice — the mode switch only (menu
-  entry, `canvas open|close`, Escape to leave). Nodes and dragging are
-  not built yet.
+- **Content blocking** — a native EasyList/EasyPrivacy-compatible
+  engine: network rules, cosmetic hiding, scriptlets, procedural
+  rules, `$redirect` resources, per-site toggles and statistics.
+- **Extensions** — native WebAssembly only, by design: no
+  Chrome/Firefox WebExtension support. Extensions are wasmtime
+  components with Ed25519-signed manifests, capability-gated imports,
+  and fuel/memory limits. A User Agent Switcher and a page Archiver
+  ship as signed fixtures.
+- **Networking** — connection pooling per origin, partitioned
+  cookies, HSTS, CSP, subresource integrity, environment-configured
+  HTTP proxies, custom CA bundles via `SSL_CERT_FILE`, and a
+  switchable User-Agent whose `navigator.userAgent`, wire header,
+  and Client Hints always move together.
 
 ## Embedding Pluto in another app
 
@@ -203,7 +170,7 @@ embedded engine is the browser's engine, not a fork of it.
 desktop widget, a docs viewer, a kiosk page. Spawn with
 `HeadlessTab::spawn_with_config(EmbedConfig { javascript: false, ..Default::default() })`
 (or `renderer::run_tab_with_scripting(id, tx, false)` for the process
-model): no QuickJS runtime or realm is created, no media stack
+model): no JavaScript runtime or realm is created, no media stack
 starts, and page scripts — inline, external, module, event-handler
 attributes, `javascript:` links — never execute; external scripts are
 not even fetched. The page still loads, styles, lays out, paints,
@@ -229,7 +196,7 @@ Settings → JavaScript, applying to new tabs.
 | `pluto-css` | CSS parser, selectors, cascade. |
 | `pluto-layout` | Layout and text: taffy (flex/grid) + cosmic-text shaping. |
 | `pluto-paint` | Display list + wgpu 2D/text renderer. |
-| `pluto-js` | JavaScript host: rquickjs/QuickJS-NG bindings, DOM, event loop. |
+| `pluto-js` | JavaScript host and DOM bindings: tok-js by default, QuickJS-NG (rquickjs) as the logged fallback. |
 | `pluto-ipc` | Browser ↔ renderer message protocol (version 29). |
 | `pluto-media` | Audio/video demux and decode. |
 | `pluto-ext` | Native-Wasm extension host (wasmtime, signed manifests). |

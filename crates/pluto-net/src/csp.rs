@@ -61,7 +61,13 @@
 //!   ([`FetchElement::trusted`]). Before that record the nonce
 //!   never reached the fetch gate, so every nonce'd first-party
 //!   script on a strict-dynamic page (YouTube, Bing) was
-//!   refused and the app shell never booted.
+//!   refused and the app shell never booted. Round C follow-up:
+//!   element fetches map to `script-src-elem` / `style-src-elem`
+//!   ([`directive_for_destination`]) so an explicit `-elem`
+//!   strict-dynamic list actually governs the external fetch,
+//!   and the keyword is scoped to script checks — the same list
+//!   reached via `default-src` fallback for images/styles keeps
+//!   its host sources there instead of refusing everything.
 //! * `frame-ancestors` ENFORCEMENT stays out (needs iframes,
 //!   which do not exist yet) — only the parser + the pure check
 //!   (`frame_ancestors_allows`) exist.
@@ -534,11 +540,22 @@ pub fn fallback_chain(directive: &str) -> &'static [&'static str] {
 /// gates it, or `None` when no fetch directive gates it
 /// (top-level navigations are gated by `frame-ancestors` on the
 /// response instead — see [`PolicySet::frame_ancestors_allows`]).
+///
+/// Script/stylesheet element fetches map to the `-elem`
+/// directives (CSP3): an explicit `script-src-elem` /
+/// `style-src-elem` is the whole rulebook for element loads —
+/// including a `'strict-dynamic'` list there — and the fallback
+/// chain (`-elem` → `-src` → `default-src`, see
+/// [`fallback_chain`]) keeps plain `script-src` / `style-src`
+/// policies behaving exactly as before. Mapping to `-src`
+/// directly (the old shape) skipped an explicit `-elem`
+/// directive entirely, so its nonce/`'strict-dynamic'` list
+/// never governed the external fetch it was written for.
 pub fn directive_for_destination(destination: Destination) -> Option<&'static str> {
     match destination {
         Destination::Document => None,
-        Destination::Script => Some("script-src"),
-        Destination::Stylesheet => Some("style-src"),
+        Destination::Script => Some("script-src-elem"),
+        Destination::Stylesheet => Some("style-src-elem"),
         Destination::Image => Some("img-src"),
         Destination::Font => Some("font-src"),
         // Stage 16 Phase 3, Rec 12: a streaming fetch is still a
@@ -1021,7 +1038,7 @@ impl PolicySet {
             let Some(exprs) = policy.directive(directive) else {
                 continue;
             };
-            if !url_source_list_allows(exprs, url, origin) {
+            if !url_source_list_allows(exprs, url, origin, false) {
                 return false;
             }
         }
@@ -1082,6 +1099,27 @@ fn policy_decision(
     origin: &Origin,
     element: FetchElement<'_>,
 ) -> (bool, Option<String>) {
+    // `'strict-dynamic'` is a script-only keyword (CSP3): it
+    // switches off host/scheme/`'self'` matching and enables
+    // trust propagation only for script checks
+    // (`script-src-elem` / `script-src-attr`, with `script-src`
+    // kept for callers that name the umbrella directive). The
+    // same source list reached as a fallback for another fetch
+    // type — e.g. `default-src 'strict-dynamic' 'nonce-…' https:`
+    // governing an image — must NOT ignore its host sources
+    // there, or every non-script subresource on such a page is
+    // refused. Nonce/hash element rescues likewise only exist
+    // for script/style element fetches.
+    let directive_lower = directive.to_ascii_lowercase();
+    let script_context = matches!(
+        directive_lower.as_str(),
+        "script-src-elem" | "script-src-attr" | "script-src"
+    );
+    let nonceable_context = script_context
+        || matches!(
+            directive_lower.as_str(),
+            "style-src-elem" | "style-src"
+        );
     for name in fallback_chain(directive) {
         if let Some(exprs) = policy.directive(name) {
             // The URL itself, or the element itself: a hash
@@ -1092,10 +1130,12 @@ fn policy_decision(
             // matches — under `'strict-dynamic'` no URL source
             // ever matches, so the element rescues are the only
             // way in.
-            let allowed = url_source_list_allows(exprs, url, origin)
-                || nonce_source_list_allows(exprs, element.nonce)
-                || hash_source_list_allows(exprs, element.integrity)
-                || (element.trusted
+            let allowed = url_source_list_allows(exprs, url, origin, script_context)
+                || (nonceable_context
+                    && (nonce_source_list_allows(exprs, element.nonce)
+                        || hash_source_list_allows(exprs, element.integrity)))
+                || (script_context
+                    && element.trusted
                     && exprs
                         .iter()
                         .any(|e| matches!(e, SourceExpr::StrictDynamic)));
@@ -1192,16 +1232,25 @@ fn hash_source_list_allows(exprs: &[SourceExpr], integrity: Option<&str>) -> boo
 }
 
 /// Whether a URL passes a source list. An empty list ≡ `'none'`
-/// (matches nothing). When `'strict-dynamic'` is present, host /
-/// scheme / `'self'` / `'unsafe-inline'` sources are ignored, so
-/// no URL can match (nonces/hashes never match a URL fetch).
-fn url_source_list_allows(exprs: &[SourceExpr], url: &str, origin: &Origin) -> bool {
+/// (matches nothing). When `'strict-dynamic'` is present AND
+/// applies (`strict_dynamic_applies`: a script check — see
+/// [`policy_decision`]), host / scheme / `'self'` /
+/// `'unsafe-inline'` sources are ignored, so no URL can match
+/// (nonces/hashes never match a URL fetch). Outside script
+/// checks the keyword is inert and host sources match normally.
+fn url_source_list_allows(
+    exprs: &[SourceExpr],
+    url: &str,
+    origin: &Origin,
+    strict_dynamic_applies: bool,
+) -> bool {
     if exprs.is_empty() {
         return false;
     }
-    if exprs
-        .iter()
-        .any(|e| matches!(e, SourceExpr::StrictDynamic))
+    if strict_dynamic_applies
+        && exprs
+            .iter()
+            .any(|e| matches!(e, SourceExpr::StrictDynamic))
     {
         return false;
     }
@@ -1523,9 +1572,13 @@ fn inline_source_list_allows(
     if exprs.is_empty() {
         return false;
     }
-    let strict_dynamic = exprs
-        .iter()
-        .any(|e| matches!(e, SourceExpr::StrictDynamic));
+    // `'strict-dynamic'` is script-only (CSP3, see
+    // `policy_decision`): in a style list it is inert and must
+    // not switch off `'unsafe-inline'` there.
+    let strict_dynamic = matches!(kind, InlineKind::Script | InlineKind::EventHandler)
+        && exprs
+            .iter()
+            .any(|e| matches!(e, SourceExpr::StrictDynamic));
     let has_nonce_or_hash = exprs.iter().any(|e| e.is_nonce_or_hash());
     let unsafe_hashes = exprs
         .iter()
@@ -2408,6 +2461,177 @@ mod tests {
     }
 
     #[test]
+    fn strict_dynamic_bing_shaped_policy() {
+        // Round C: the Bing-shaped header — back-compat
+        // `'unsafe-inline' https: http:` beside the nonce and
+        // `'strict-dynamic'`, plus the surrounding directives.
+        // The nonce'd boot script and its trusted children are
+        // the only scripts allowed; everything else the header
+        // permits (images, eval) still works.
+        let o = origin("https://www.bing.com");
+        let p = set(
+            &["default-src https:; \
+              script-src 'unsafe-inline' 'unsafe-eval' 'strict-dynamic' \
+                'nonce-BingNonce123' https: http:; \
+              style-src 'unsafe-inline' https:; \
+              img-src https: data:; connect-src https:; \
+              object-src 'none'; base-uri 'self'"],
+            &[],
+        );
+        let gate = |element: FetchElement<'_>| {
+            p.check_violation(
+                directive_for_destination(Destination::Script).unwrap(),
+                "https://www.bing.com/rb/bing.js",
+                &o,
+                "https://www.bing.com/",
+                element,
+            )
+            .is_none()
+        };
+        // Parser-inserted boot script carrying the nonce: in.
+        assert!(gate(FetchElement {
+            nonce: Some("BingNonce123"),
+            ..FetchElement::default()
+        }));
+        // Same URL, wrong/absent nonce: refused — the `https:`
+        // host source is ignored under 'strict-dynamic'.
+        assert!(!gate(FetchElement {
+            nonce: Some("stale"),
+            ..FetchElement::default()
+        }));
+        assert!(!gate(FetchElement::default()));
+        // Dynamically inserted by the trusted boot script: in,
+        // with no nonce of its own (trust propagation).
+        assert!(gate(FetchElement {
+            trusted: true,
+            ..FetchElement::default()
+        }));
+        // Inline: nonce in, bare inline out ('unsafe-inline' is
+        // ignored beside nonce + 'strict-dynamic').
+        assert!(inline_script_allowed(
+            &p,
+            &o,
+            Some("BingNonce123"),
+            b"boot()"
+        ));
+        assert!(!inline_script_allowed(&p, &o, None, b"boot()"));
+        // The rest of the header is untouched by strict-dynamic:
+        // images load, eval is as the header left it.
+        assert!(p.check("img-src", "https://www.bing.com/th?id=1", &o));
+        assert!(eval_allowed(&p, &o));
+        // The boot script counts as a trusted inserter; a
+        // nonce-less script does not.
+        assert!(script_element_trusted(
+            &p,
+            Some("BingNonce123"),
+            None,
+            None
+        ));
+        assert!(!script_element_trusted(&p, None, None, None));
+    }
+
+    #[test]
+    fn strict_dynamic_in_script_src_elem_governs_external_fetch() {
+        // Round C: an explicit `script-src-elem` strict-dynamic
+        // list is the rulebook for element loads even when a
+        // permissive `script-src` sits beside it — the fetch
+        // gate used to map scripts to `script-src` and skip the
+        // `-elem` directive entirely.
+        let o = doc_origin();
+        let p = set(
+            &["script-src https:; \
+              script-src-elem 'nonce-abc123' 'strict-dynamic' https:"],
+            &[],
+        );
+        let directive = directive_for_destination(Destination::Script).unwrap();
+        let gate = |element: FetchElement<'_>| {
+            p.check_violation(
+                directive,
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                element,
+            )
+        };
+        assert!(gate(FetchElement {
+            nonce: Some("abc123"),
+            ..FetchElement::default()
+        })
+        .is_none());
+        assert!(gate(FetchElement {
+            trusted: true,
+            ..FetchElement::default()
+        })
+        .is_none());
+        // No nonce/trust: refused despite `script-src https:`,
+        // and the violation names the effective directive.
+        let violation = gate(FetchElement::default()).expect("must refuse");
+        assert_eq!(violation.effective_directive, "script-src-elem");
+        // No strict-dynamic anywhere = old behaviour unchanged:
+        // a plain host list still allows by URL alone.
+        let p = set(&["script-src https://cdn.example.com"], &[]);
+        assert!(p.check(directive, "https://cdn.example.com/app.js", &o));
+        assert!(!p.check(directive, "https://evil.example.com/app.js", &o));
+    }
+
+    #[test]
+    fn strict_dynamic_scoped_to_script_checks() {
+        // Round C: 'strict-dynamic' is script-only. Reached via
+        // `default-src` fallback it still governs scripts, but
+        // images/styles keep their host sources — the keyword
+        // must not refuse every non-script subresource.
+        let o = doc_origin();
+        let p = set(
+            &["default-src 'strict-dynamic' 'nonce-abc123' https:"],
+            &[],
+        );
+        // Script check: host ignored, nonce/trust are the way in.
+        assert!(!p.check(
+            "script-src-elem",
+            "https://cdn.example.com/app.js",
+            &o
+        ));
+        assert!(p
+            .check_violation(
+                "script-src-elem",
+                "https://cdn.example.com/app.js",
+                &o,
+                "https://example.com/",
+                FetchElement {
+                    nonce: Some("abc123"),
+                    ..FetchElement::default()
+                },
+            )
+            .is_none());
+        // Image/style checks against the same list: `https:`
+        // matches normally, and a stray trusted flag or nonce
+        // does not rescue a non-matching image URL.
+        assert!(p.check("img-src", "https://cdn.example.com/pic.png", &o));
+        assert!(p.check(
+            "style-src-elem",
+            "https://cdn.example.com/app.css",
+            &o
+        ));
+        assert!(p
+            .check_violation(
+                "img-src",
+                "http://cdn.example.com/pic.png",
+                &o,
+                "https://example.com/",
+                FetchElement {
+                    nonce: Some("abc123"),
+                    trusted: true,
+                    ..FetchElement::default()
+                },
+            )
+            .is_some());
+        // Inline style: 'strict-dynamic' in a style list is
+        // inert, 'unsafe-inline' still allows the block.
+        let p = set(&["style-src 'unsafe-inline' 'strict-dynamic'"], &[]);
+        assert!(inline_style_allowed(&p, &o, None, b"body{}"));
+    }
+
+    #[test]
     fn event_handlers_need_unsafe_hashes_for_hash_match() {
         let o = doc_origin();
         let hash_policy = "script-src 'sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ='";
@@ -2483,13 +2707,17 @@ mod tests {
 
     #[test]
     fn directive_for_destination_mapping() {
+        // Element fetches map to the `-elem` directives (round
+        // C): the fallback chain still reaches plain
+        // `script-src` / `style-src`, but an explicit `-elem`
+        // directive now governs the load it was written for.
         assert_eq!(
             directive_for_destination(Destination::Script),
-            Some("script-src")
+            Some("script-src-elem")
         );
         assert_eq!(
             directive_for_destination(Destination::Stylesheet),
-            Some("style-src")
+            Some("style-src-elem")
         );
         assert_eq!(
             directive_for_destination(Destination::Image),

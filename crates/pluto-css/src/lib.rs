@@ -2328,9 +2328,10 @@ pub enum AttrOp {
 
 /// A pseudo-class. Structural and link variants are static (checkable
 /// from the DOM); dynamic variants need event/hit-test state; logical
-/// variants take forgiving selector lists; `:has()` is parsed and
-/// stored but matching is not implemented (see
-/// [`Selector::has_unimplemented`]).
+/// variants take forgiving selector lists. `:has()` matching lives
+/// in `pluto-layout`'s `selector_matches` (record 104) — this crate
+/// has no DOM to match against; see [`Selector::has_unimplemented`]
+/// for what the flag does and does not mean.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PseudoClass {
     Root,
@@ -2471,7 +2472,52 @@ impl PseudoClass {
             PseudoClass::Not(args) => format!(":not({})", list(args)),
             PseudoClass::Is(args) => format!(":is({})", list(args)),
             PseudoClass::Where(args) => format!(":where({})", list(args)),
-            PseudoClass::Has(args) => format!(":has({})", list(args)),
+            PseudoClass::Has(args) => {
+                // A leading combinator is stored against an implied
+                // universal subject (`> img` is kept as `* > img`);
+                // serialise it back as written, not as `* > img` —
+                // the two spellings mean different things to a real
+                // browser even though Pluto's matcher anchors both
+                // at the `:has()` element. An authored `* > img`
+                // is indistinguishable in storage and serialises
+                // the same way, which matches how Pluto matches it.
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        let implied_subject = arg.compounds.len() >= 2
+                            && arg.compounds[0].parts.len() == 1
+                            && matches!(
+                                arg.compounds[0].parts[0],
+                                SimpleSelector::Universal
+                            )
+                            && matches!(
+                                arg.combinators.first(),
+                                Some(
+                                    Combinator::Child
+                                        | Combinator::NextSibling
+                                        | Combinator::SubsequentSibling
+                                )
+                            );
+                        if implied_subject {
+                            let comb = match arg.combinators[0] {
+                                Combinator::Child => "> ",
+                                Combinator::NextSibling => "+ ",
+                                _ => "~ ",
+                            };
+                            let rest = Selector {
+                                compounds: arg.compounds[1..].to_vec(),
+                                combinators: arg.combinators[1..].to_vec(),
+                                pseudo_element: arg.pseudo_element,
+                                has_unimplemented: arg.has_unimplemented,
+                            };
+                            format!("{comb}{}", rest.to_css())
+                        } else {
+                            arg.to_css()
+                        }
+                    })
+                    .collect();
+                format!(":has({})", rendered.join(", "))
+            }
             PseudoClass::Host(None) => ":host".to_string(),
             PseudoClass::Host(Some(args)) => format!(":host({})", list(args)),
             PseudoClass::HostContext(args) => {
@@ -2694,11 +2740,18 @@ pub struct Selector {
     pub compounds: Vec<CompoundSelector>,
     pub combinators: Vec<Combinator>,
     pub pseudo_element: Option<PseudoElement>,
-    /// True when the selector contains `:has(...)`. `:has()` is
-    /// parsed and stored, and matched by layout's
-    /// `selector_matches` (record 104); the compound-only
-    /// `Selector::matches` helper below still returns false for
-    /// it — that helper cannot see the DOM around the element.
+    /// True when the selector contains `:has(...)` anywhere,
+    /// including nested inside `:is()` / `:not()` / `:where()`
+    /// arguments. The name is historical: `:has()` IS matched, by
+    /// layout's `selector_matches` (record 104, descendant / child
+    /// / next-sibling / subsequent-sibling relative selectors,
+    /// selector lists, nesting in compounds and in
+    /// `:not()` / `:is()`). What remains unimplemented is only
+    /// deciding it in THIS crate: the compound-only
+    /// `Selector::matches` helper below returns false for it,
+    /// because that helper sees just (tag, id, classes) and cannot
+    /// see the DOM around the element. Read the flag as "contains
+    /// `:has()`; needs the DOM matcher", never as "never matches".
     pub has_unimplemented: bool,
 }
 
@@ -6232,21 +6285,37 @@ fn parse_selector_list(text: &str, errors: &mut Vec<String>) -> Option<Vec<Selec
 /// Parse a forgiving selector list (inside `:is()` / `:not()` /
 /// `:where()` / `:has()`): invalid entries are dropped, the valid
 /// ones are kept.
-fn parse_forgiving_selector_list(text: &str) -> Vec<Selector> {
+///
+/// `allow_relative` is true only for `:has()`, whose argument is a
+/// relative selector list: a leading combinator (`> p`, `+ p`,
+/// `~ p`) is stored against an implied universal subject (the
+/// anchor element layout matches against). Everywhere else a
+/// leading combinator is invalid — `:is(> p)` must drop the entry,
+/// not silently become `* > p` and match any `p` with a parent.
+///
+/// Entries carrying a pseudo-element are dropped too:
+/// pseudo-elements are not allowed inside `:is()` / `:not()` /
+/// `:where()` / `:has()` (etc.) arguments, and layout's `:has()`
+/// matcher would otherwise ignore the pseudo-element and match
+/// the bare element — a silent wrong positive (`:has(p::before)`
+/// matching any `div` with a `p` descendant).
+fn parse_forgiving_selector_list(text: &str, allow_relative: bool) -> Vec<Selector> {
     let mut out = Vec::new();
     for item in split_top_level(text, ',') {
         let item = item.trim();
         if item.is_empty() {
             continue;
         }
-        // `:has()` takes relative selectors (`> p`); a leading
-        // combinator is stored against an implied universal subject.
-        let item = if item.starts_with('>') || item.starts_with('+') || item.starts_with('~') {
+        let item = if allow_relative
+            && (item.starts_with('>') || item.starts_with('+') || item.starts_with('~'))
+        {
             format!("* {item}")
         } else {
             item.to_string()
         };
-        if let Some(sel) = parse_complex_selector(&item) {
+        if let Some(sel) = parse_complex_selector(&item)
+            && sel.pseudo_element.is_none()
+        {
             out.push(sel);
         }
     }
@@ -6348,12 +6417,36 @@ fn parse_complex_selector(text: &str) -> Option<Selector> {
             }
         }
     }
-    sel.has_unimplemented = sel.compounds.iter().any(|c| {
-        c.parts.iter().any(|part| {
-            matches!(part, SimpleSelector::PseudoClass(PseudoClass::Has(_)))
-        })
-    });
+    sel.has_unimplemented = selector_contains_has(&sel);
     Some(sel)
+}
+
+/// True when `sel` contains `:has(...)` anywhere — in its own
+/// compounds or nested inside `:is()` / `:not()` / `:where()` /
+/// `:has()` / `:host()` / `:host-context()` / `::slotted()`
+/// arguments (`:not(:has(img))` counts). Backs
+/// [`Selector::has_unimplemented`]: the flag must not claim "no
+/// `:has()` here" for a selector whose `:has()` is merely nested.
+fn selector_contains_has(sel: &Selector) -> bool {
+    sel.compounds.iter().any(|compound| {
+        compound.parts.iter().any(|part| match part {
+            SimpleSelector::PseudoClass(pc) => match pc {
+                PseudoClass::Has(_) => true,
+                PseudoClass::Is(args)
+                | PseudoClass::Not(args)
+                | PseudoClass::Where(args)
+                | PseudoClass::HostContext(args)
+                | PseudoClass::Slotted(args) => {
+                    args.iter().any(selector_contains_has)
+                }
+                PseudoClass::Host(Some(args)) => {
+                    args.iter().any(selector_contains_has)
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    })
 }
 
 struct SelectorParser<'a> {
@@ -6667,7 +6760,7 @@ impl<'a> SelectorParser<'a> {
                 // `PseudoClass::Slotted`).
                 "slotted" => {
                     let arg = self.read_paren_arg()?;
-                    let list = parse_forgiving_selector_list(&arg);
+                    let list = parse_forgiving_selector_list(&arg, false);
                     if list.is_empty() {
                         return None;
                     }
@@ -6730,7 +6823,8 @@ impl<'a> SelectorParser<'a> {
             }
             "not" | "is" | "where" | "has" => {
                 let arg = self.read_paren_arg()?;
-                let list = parse_forgiving_selector_list(&arg);
+                // Only `:has()` takes relative selectors.
+                let list = parse_forgiving_selector_list(&arg, name == "has");
                 if list.is_empty() {
                     return None;
                 }
@@ -6745,7 +6839,7 @@ impl<'a> SelectorParser<'a> {
             // `:host-context(<compound>)` (Shadow DOM completion).
             "host-context" => {
                 let arg = self.read_paren_arg()?;
-                let list = parse_forgiving_selector_list(&arg);
+                let list = parse_forgiving_selector_list(&arg, false);
                 if list.is_empty() {
                     return None;
                 }
@@ -6754,7 +6848,7 @@ impl<'a> SelectorParser<'a> {
             "host" => {
                 if self.peek() == Some('(') {
                     let arg = self.read_paren_arg()?;
-                    let list = parse_forgiving_selector_list(&arg);
+                    let list = parse_forgiving_selector_list(&arg, false);
                     if list.is_empty() {
                         return None;
                     }
@@ -11454,7 +11548,9 @@ mod tests {
             sheet.rules[2].selectors[0].compounds[0].parts[1],
             SimpleSelector::PseudoClass(PseudoClass::NthChild(AnPlusB { a: 2, b: 1 }))
         ));
-        // :has() is parsed, stored, and flagged as unimplemented.
+        // :has() is parsed, stored, and flagged as containing
+        // :has() (matched by layout, not by the compound-only
+        // helper below).
         let has = &sheet.rules[5].selectors[0];
         assert!(has.has_unimplemented);
         assert!(!has.matches("div", None, &[]));
@@ -13604,6 +13700,174 @@ mod tests {
             .could_affect(&HasArgFeature::type_selector("img")));
     }
 
+    // `:has()` matching itself lives in pluto-layout
+    // (`selector_matches` / `match_has_arg`, record 104, tested
+    // there against a real DOM: descendant, child, `+`, `~`,
+    // non-match, nested). This crate has no DOM, so the tests
+    // below pin the in-crate contract layout relies on: the
+    // stored relative-selector shapes, selector lists, nesting,
+    // specificity, serialisation, and honest rejection of the
+    // shapes that must never match silently-wrong.
+
+    fn has_args(sel: &Selector) -> &[Selector] {
+        for compound in &sel.compounds {
+            for part in &compound.parts {
+                if let SimpleSelector::PseudoClass(PseudoClass::Has(args)) = part {
+                    return args;
+                }
+            }
+        }
+        panic!("no :has() in {}", sel.to_css());
+    }
+
+    #[test]
+    fn has_relative_selector_shapes_are_stored_for_layout() {
+        // Descendant (default): no leading combinator stored.
+        let sel = &parse_selectors("div:has(img)")[0];
+        let args = has_args(sel);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].compounds.len(), 1);
+        assert!(args[0].combinators.is_empty());
+        assert!(sel.has_unimplemented);
+
+        // Child / next-sibling / subsequent-sibling: leading
+        // combinator stored against the implied universal subject
+        // layout anchors at the :has() element.
+        for (css, comb) in [
+            ("div:has(> img)", Combinator::Child),
+            ("div:has(+ img)", Combinator::NextSibling),
+            ("div:has(~ img)", Combinator::SubsequentSibling),
+        ] {
+            let sel = &parse_selectors(css)[0];
+            let args = has_args(sel);
+            assert_eq!(args[0].compounds.len(), 2, "{css}");
+            assert_eq!(
+                args[0].compounds[0].parts,
+                vec![SimpleSelector::Universal],
+                "{css}"
+            );
+            assert_eq!(args[0].combinators, vec![comb], "{css}");
+        }
+
+        // Selector list: every entry kept, mixed relations.
+        let sel = &parse_selectors("div:has(> img, .active, + p)")[0];
+        assert_eq!(has_args(sel).len(), 3);
+
+        // Complex argument: combinators after the first compound
+        // are the author's own.
+        let sel = &parse_selectors("div:has(> ul li.active)")[0];
+        assert_eq!(
+            has_args(sel)[0].combinators,
+            vec![Combinator::Child, Combinator::Descendant]
+        );
+
+        // Nested in a compound with other parts.
+        let sel = &parse_selectors("div.card#main:has(> img):hover")[0];
+        assert_eq!(sel.compounds[0].parts.len(), 5);
+        assert!(sel.has_unimplemented);
+    }
+
+    #[test]
+    fn has_nested_in_not_is_where_is_flagged() {
+        // The parser allows :has() inside :not()/:is()/:where()
+        // (real browsers do too), and the flag must say so —
+        // previously only top-level compounds were scanned, so
+        // these claimed "no :has() here".
+        for css in [
+            "div:not(:has(img))",
+            "div:is(:has(> img))",
+            "div:where(:has(img))",
+            "div:not(.a, :has(img))",
+        ] {
+            let sels = parse_selectors(css);
+            assert_eq!(sels.len(), 1, "{css}");
+            assert!(sels[0].has_unimplemented, "{css}");
+            // The compound-only helper still cannot decide it.
+            assert!(!sels[0].matches("div", None, &[]), "{css}");
+        }
+        // And a plain selector is not flagged.
+        assert!(!parse_selectors("div:not(.a)")[0].has_unimplemented);
+    }
+
+    #[test]
+    fn has_specificity_is_max_of_arguments() {
+        // Verified, not assumed: :has() contributes the max
+        // specificity of its arguments; the implied universal
+        // subject of a leading combinator contributes nothing.
+        assert_eq!(parse_selectors("div:has(img)")[0].specificity(), (0, 0, 2));
+        assert_eq!(
+            parse_selectors("div:has(> img)")[0].specificity(),
+            (0, 0, 2)
+        );
+        assert_eq!(
+            parse_selectors(":has(.a, #b, img)")[0].specificity(),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            parse_selectors("div:has(> #hero)")[0].specificity(),
+            (1, 0, 1)
+        );
+        assert_eq!(
+            parse_selectors("div:not(:has(img))")[0].specificity(),
+            (0, 0, 2)
+        );
+        assert_eq!(
+            parse_selectors("div:is(:has(.a))")[0].specificity(),
+            (0, 1, 1)
+        );
+    }
+
+    #[test]
+    fn has_serialises_as_written_and_round_trips() {
+        for css in [
+            "div:has(img)",
+            "div:has(> img)",
+            "div:has(+ p)",
+            "div:has(~ p)",
+            "div:has(> img, .active)",
+            "li:has(.active)",
+            "div:not(:has(img))",
+        ] {
+            let sel = &parse_selectors(css)[0];
+            assert_eq!(sel.to_css(), css, "serialisation of {css}");
+            // And the serialised form parses back to the same
+            // selector (no `* >` leak changing the meaning).
+            assert_eq!(&parse_selectors(&sel.to_css())[0], sel, "{css}");
+        }
+    }
+
+    #[test]
+    fn has_invalid_arguments_never_match_silently_wrong() {
+        // Forgiving list: the bad entry is dropped, the good one
+        // kept — the rule still means what the author wrote.
+        let sel = &parse_selectors("div:has(> img, ???)")[0];
+        assert_eq!(has_args(sel).len(), 1);
+
+        // Pseudo-element argument: invalid inside :has(); dropped
+        // rather than matching the bare element. Alone, it
+        // invalidates the whole selector.
+        let sel = &parse_selectors("div:has(p::before, img)")[0];
+        assert_eq!(has_args(sel).len(), 1);
+        assert!(parse_selectors("div:has(p::before)").is_empty());
+        assert!(parse_selectors("div:is(p::before)").is_empty());
+        assert!(parse_selectors("div:not(p::before)").is_empty());
+
+        // Empty / combinator-only arguments are invalid.
+        assert!(parse_selectors("div:has()").is_empty());
+        assert!(parse_selectors("div:has(>)").is_empty());
+
+        // Leading combinators are relative selectors ONLY in
+        // :has(). In :is()/:not()/:where() they are invalid and
+        // must not be rewritten to `* > p` (which matched any p
+        // with a parent). Forgiving: a valid sibling entry is
+        // still kept.
+        assert!(parse_selectors("div:is(> p)").is_empty());
+        assert!(parse_selectors("div:not(+ p)").is_empty());
+        assert!(parse_selectors("div:where(~ p)").is_empty());
+        let sel = &parse_selectors("div:is(> p, .a)")[0];
+        assert_eq!(sel.to_css(), "div:is(.a)");
+    }
+
     // Record 104: `color-mix()` parsing + mix math.
 
     #[test]
@@ -14237,8 +14501,10 @@ mod tests {
             ("[href$='.pdf' i]", "[href$=\".pdf\" i]"),
             (":root", ":root"),
             // The parser inserts the implied universal for a
-            // relative selector: `> img` is stored as `* > img`.
-            ("div:has(> img)", "div:has(* > img)"),
+            // relative selector (`> img` stored as `* > img`),
+            // but serialisation renders it back as written —
+            // `* > img` means something else to a real browser.
+            ("div:has(> img)", "div:has(> img)"),
         ];
         for (source, expected) in cases {
             let sheet = Stylesheet::parse(&format!("{source} {{ color: red; }}"));

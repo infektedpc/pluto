@@ -1,4 +1,5 @@
 mod address_glow;
+mod address_suggest;
 mod cli;
 mod compositor;
 mod embed_host;
@@ -30,6 +31,7 @@ use bookmarks::{
 use history::{HistoryRecord, HistoryStore};
 use crate::js_host::storage::{JsonValue, json_escape, parse_json, write_file_atomic};
 use crate::security::profile_dir;
+use address_suggest::{SuggestKey, SuggestionState};
 use compositor::Compositor;
 use embed_host::RendererView;
 use pluto_embed::{EmbedView, NavigateOptions, address_display, scrollbar};
@@ -1419,6 +1421,14 @@ pub struct PlutoBrowser {
     /// substring over URLs + titles, case-insensitive; empty
     /// shows the newest 50 unfiltered.
     history_search: String,
+    /// Address-bar autocomplete (round B, 2026-12-23): the
+    /// history-suggestion dropdown's rows + highlight. Fed by
+    /// typing in the address bar from `history_store` (no
+    /// network suggestions, no new persistence); dismissed by
+    /// Escape, navigation, and tab switches. The typed text
+    /// itself stays in the tab's `url_input`, untouched by
+    /// highlighting — see `address_suggest`.
+    address_suggest: SuggestionState,
     /// The open find-in-page bar, if any (Record 140, M10 Rec
     /// 6): opened by Ctrl+F / the menu's "Find in Page",
     /// closed by Escape / its × button.
@@ -1460,6 +1470,17 @@ pub enum Message {
     /// Record 179: captured Enter while an unsubmitted address
     /// edit exists (the text input may have lost focus).
     AddressEnterFallback,
+    /// Address-bar autocomplete (round B): Up / Down / Escape
+    /// while the suggestion dropdown is open (or Down to
+    /// reopen it over an unsubmitted edit).
+    AddressSuggestKey(SuggestKey),
+    /// Address-bar autocomplete: Enter with a suggestion
+    /// highlighted — opens the highlighted history entry
+    /// instead of the typed text.
+    AddressSuggestionAccept,
+    /// Address-bar autocomplete: a click on suggestion row
+    /// `index` — opens that history entry.
+    AddressSuggestionPick(usize),
     Back,
     Forward,
     Reload,
@@ -2062,6 +2083,9 @@ impl PlutoBrowser {
     /// a new blank tab shows the blank page at once (record 131:
     /// no splash, no slide — tab switches are instant).
     fn new_tab(&mut self, url: String) {
+        // Round B: the suggestion dropdown belongs to the tab
+        // being left; it never follows into the new tab.
+        self.address_suggest.dismiss();
         // Record 151: the tab being switched away from stops
         // producing frames — its worker hears it before the new
         // tab becomes active (a no-op when this is the first tab).
@@ -2129,6 +2153,7 @@ impl PlutoBrowser {
         name: Option<String>,
         opener: (Option<u64>, bool),
     ) -> u64 {
+        self.address_suggest.dismiss();
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new_script_opened(id, url, name, opener);
@@ -2148,6 +2173,7 @@ impl PlutoBrowser {
     /// still arise that way; each carries its own homepage
     /// draft, and both save to the same shell homepage.
     fn open_settings_tab(&mut self) {
+        self.address_suggest.dismiss();
         self.menu_open = false;
         self.close_bar_popups();
         if let Some(index) = self.tabs.iter().position(|tab| tab.is_settings()) {
@@ -2174,6 +2200,7 @@ impl PlutoBrowser {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return;
         }
+        self.address_suggest.dismiss();
         let mut tab = self.tabs.remove(index);
         let closed_id = tab.id;
         // Record 110: a frozen tab's disk state dies with it —
@@ -2230,6 +2257,7 @@ impl PlutoBrowser {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
         }
+        self.address_suggest.dismiss();
         // Record 110: clicking a frozen tab unfreezes it — the
         // saved state is restored from disk and the tab resumes
         // before the switch, so the switch shows the live page.
@@ -3392,6 +3420,32 @@ impl PlutoBrowser {
         )
     }
 
+    /// Recompute the address-bar suggestions from the active
+    /// tab's typed text against the persisted visit log
+    /// (round B). History only — ranking and caps live in
+    /// `address_suggest::rank_suggestions`.
+    fn refresh_address_suggestions(&mut self) {
+        let query = self.active().url_input.clone();
+        let items =
+            address_suggest::rank_suggestions(self.history_store.records(), &query);
+        self.address_suggest.refresh(items);
+    }
+
+    /// Whether a shell overlay that owns the keyboard (menu,
+    /// list panel, find bar, a dialog, DevTools) is up — the
+    /// suggestion dropdown hides under those and its keys
+    /// stand down, so e.g. ArrowDown in the history search
+    /// box never moves a hidden highlight.
+    fn address_suggest_blocked(&self) -> bool {
+        self.menu_open
+            || self.panel.is_some()
+            || self.find_bar.is_some()
+            || self.bookmark_dialog.is_some()
+            || self.download_dialog.is_some()
+            || self.folder_dialog.is_some()
+            || self.devtools_panel.is_some()
+    }
+
     /// Start a navigation in the active tab: update the address
     /// bar and status, reset the scroll, and hand the URL to the
     /// worker — or hold it until the worker starts. The old page
@@ -3417,6 +3471,12 @@ impl PlutoBrowser {
     /// applied when the new list lands (its max-scroll is known
     /// only then).
     fn commit_tab(&mut self, tab_index: usize, url: String) {
+        // Round B: navigating the active tab closes the
+        // suggestion dropdown (a background tab's navigation
+        // leaves the user's typing alone).
+        if tab_index == self.active_tab {
+            self.address_suggest.dismiss();
+        }
         // Stage 13 Rec 12c: restart policy — a dead tab (three
         // crashes in 60 s) accepts no navigation except Reload,
         // which clears `dead` before calling here.
@@ -4121,6 +4181,75 @@ impl PlutoBrowser {
                 .into(),
             ])
             .into(),
+        )
+    }
+
+    /// The address-bar suggestion dropdown (round B): up to
+    /// six history rows hanging under the address bar, as
+    /// wide as the bar itself (`address_bar_geometry`, the
+    /// same anchor the DevTools dropdown uses), title over
+    /// URL, the keyboard-highlighted row filled Bright &
+    /// Cool indigo. A click opens the row; Up/Down + Enter
+    /// and Escape are handled in `update`. Hidden while a
+    /// keyboard-owning overlay is up (see
+    /// `address_suggest_blocked`).
+    fn address_suggestions_overlay(&self) -> Option<Element<'_, Message>> {
+        if !self.address_suggest.is_open() || self.address_suggest_blocked() {
+            return None;
+        }
+        let highlight = self.address_suggest.highlight();
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        for (index, item) in self.address_suggest.items().iter().enumerate() {
+            let highlighted = highlight == Some(index);
+            // Title leads when known (the match may be in it),
+            // the URL follows so the row still says where it
+            // goes; no title, the URL leads alone.
+            let mut lines: Vec<Element<'_, Message>> = Vec::new();
+            if let Some(title) = &item.title {
+                let mut text = widget::text(ellipsize(title, 72)).size(13);
+                if highlighted {
+                    text = text.class(cosmic::theme::Text::Color(
+                        cosmic::iced::core::Color::WHITE,
+                    ));
+                }
+                lines.push(text.into());
+            }
+            let url_color = if highlighted {
+                shell_theme::turquoise()
+            } else {
+                shell_theme::violet()
+            };
+            lines.push(
+                widget::text(ellipsize(&item.url, 96))
+                    .size(11)
+                    .class(cosmic::theme::Text::Color(url_color))
+                    .into(),
+            );
+            items.push(
+                widget::button::custom(widget::column(lines).spacing(1))
+                    .class(suggestion_row_style(highlighted))
+                    .on_press(Message::AddressSuggestionPick(index))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        let (addr_left, addr_width) = address_bar_geometry(self.window_size.0);
+        let boxed = widget::container(widget::column(items).spacing(2).padding(6))
+            .width(Length::Fixed(addr_width))
+            .style(suggestion_panel_style);
+        Some(
+            widget::container(boxed)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(cosmic::iced::core::Padding {
+                    top: MENU_OVERLAY_TOP,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: addr_left,
+                })
+                .align_x(Alignment::Start)
+                .align_y(Alignment::Start)
+                .into(),
         )
     }
 
@@ -8422,6 +8551,69 @@ fn panel_container_style(theme: &cosmic::Theme) -> cosmic::iced::widget::contain
     }
 }
 
+/// The suggestion dropdown's panel (round B): the list
+/// panels' component background and shadow, with a Bright &
+/// Cool vibrant-blue border tying it to the address bar it
+/// hangs from.
+fn suggestion_panel_style(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
+    use cosmic::iced::core::{Background, Border, Color, Shadow, Vector, border::Radius};
+    let component = &theme.current_container().component;
+    cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(Color::from(component.base))),
+        border: Border {
+            radius: Radius::from(SHELL_RADIUS),
+            width: 1.0,
+            color: crate::shell_theme::accent(theme),
+        },
+        shadow: Shadow {
+            color: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.30,
+            },
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// One suggestion row (round B): plain at rest, a violet
+/// wash on hover, and the keyboard-highlighted row filled
+/// Bright & Cool indigo (its title/URL text colours flip in
+/// the view, where the text widgets are built).
+fn suggestion_row_style(highlighted: bool) -> cosmic::theme::Button {
+    use cosmic::iced::core::{Background, border::Radius};
+    use cosmic::widget::button::Style as ButtonStyle;
+    let radius = Radius::from(SHELL_RADIUS);
+    let row = move |background: Option<Background>| ButtonStyle {
+        background,
+        border_radius: radius,
+        ..Default::default()
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |_focused, _theme| {
+            row(highlighted.then(|| {
+                Background::Color(crate::shell_theme::indigo())
+            }))
+        }),
+        disabled: Box::new(move |_theme| row(None)),
+        hovered: Box::new(move |_focused, _theme| {
+            if highlighted {
+                row(Some(Background::Color(crate::shell_theme::indigo())))
+            } else {
+                let mut wash = crate::shell_theme::violet();
+                wash.a = 0.18;
+                row(Some(Background::Color(wash)))
+            }
+        }),
+        pressed: Box::new(move |_focused, _theme| {
+            row(Some(Background::Color(crate::shell_theme::indigo())))
+        }),
+    }
+}
+
 /// One Network-tab row's summary line (Stage 20, M9 stage 5):
 /// method, status, truncated URL, bytes, total. A free function
 /// (not inline in the view) so the shell tests can assert what
@@ -9266,9 +9458,13 @@ fn window_visibility(
 /// a widget has the keyboard. The Ignored-only `keyboard_event`
 /// filter never sees a captured key, so without this listener
 /// F12 would fail exactly when the user is typing in the address
-/// bar or the REPL. Only F12 is intercepted here: Escape does
-/// nothing in the panel (Joel's call, research Q4) and stays
-/// with whatever captured it.
+/// bar or the REPL. Escape does nothing in the DevTools panel
+/// (Joel's call, research Q4) and stays with whatever captured
+/// it — except that round B routes captured ArrowUp /
+/// ArrowDown / Escape to the address-bar suggestion dropdown;
+/// the handler no-ops unless the dropdown is open (or Down can
+/// reopen it over an unsubmitted edit) and no other overlay
+/// owns the keyboard, so other inputs keep their keys.
 fn captured_key_event(
     event: cosmic::iced::event::Event,
     status: cosmic::iced::event::Status,
@@ -9304,6 +9500,37 @@ fn captured_key_event(
                 ..
             },
         ) => Some(Message::AddressEnterFallback),
+        // Round B: suggestion-dropdown keys while the address
+        // input (or any widget) has focus. Arrows may repeat
+        // (holding Down walks the list); Escape is one press.
+        cosmic::iced::event::Event::Keyboard(
+            cosmic::iced::keyboard::Event::KeyPressed {
+                key:
+                    cosmic::iced::keyboard::Key::Named(
+                        cosmic::iced::keyboard::key::Named::ArrowDown,
+                    ),
+                ..
+            },
+        ) => Some(Message::AddressSuggestKey(SuggestKey::Down)),
+        cosmic::iced::event::Event::Keyboard(
+            cosmic::iced::keyboard::Event::KeyPressed {
+                key:
+                    cosmic::iced::keyboard::Key::Named(
+                        cosmic::iced::keyboard::key::Named::ArrowUp,
+                    ),
+                ..
+            },
+        ) => Some(Message::AddressSuggestKey(SuggestKey::Up)),
+        cosmic::iced::event::Event::Keyboard(
+            cosmic::iced::keyboard::Event::KeyPressed {
+                key:
+                    cosmic::iced::keyboard::Key::Named(
+                        cosmic::iced::keyboard::key::Named::Escape,
+                    ),
+                repeat: false,
+                ..
+            },
+        ) => Some(Message::AddressSuggestKey(SuggestKey::Dismiss)),
         _ => None,
     }
 }
@@ -9771,6 +9998,7 @@ impl Application for PlutoBrowser {
             menu_open: false,
             panel: None,
             history_search: String::new(),
+            address_suggest: SuggestionState::default(),
             find_bar: None,
             // Address-bar glow (2026-11-30): no fade running at
             // startup — the glow only appears once a load does.
@@ -9942,6 +10170,11 @@ impl Application for PlutoBrowser {
                 if let Some(panel) = self.devtools_panel.as_mut() {
                     panel.terminal_focused = false;
                 }
+                // Round B: typing refreshes the history
+                // suggestions (and clears any highlight — Enter
+                // opens the typed text until a row is arrowed
+                // onto). Empty / unmatched text closes the list.
+                self.refresh_address_suggestions();
             }
             Message::AddressEnterFallback => {
                 if self.active().url_input_dirty
@@ -9950,7 +10183,52 @@ impl Application for PlutoBrowser {
                     && self.find_bar.is_none()
                     && self.devtools_panel.is_none()
                 {
+                    // Round B: a highlighted suggestion wins
+                    // over the typed text, exactly as Enter in
+                    // the focused input does.
+                    if self.address_suggest.highlighted_url().is_some() {
+                        return self.update(Message::AddressSuggestionAccept);
+                    }
                     return self.update(Message::Navigate);
+                }
+            }
+            Message::AddressSuggestKey(key) => {
+                if self.address_suggest_blocked() {
+                    // Another overlay owns the keyboard; the
+                    // dropdown stands down (and closes, so it
+                    // does not resurface stale afterwards).
+                    self.address_suggest.dismiss();
+                } else {
+                    match key {
+                        SuggestKey::Down => {
+                            if !self.address_suggest.is_open()
+                                && self.active().url_input_dirty
+                            {
+                                // Down over an unsubmitted edit
+                                // reopens the list (e.g. after
+                                // Escape dismissed it).
+                                self.refresh_address_suggestions();
+                            }
+                            self.address_suggest.move_down();
+                        }
+                        SuggestKey::Up => self.address_suggest.move_up(),
+                        // Escape closes the list only — the
+                        // typed text is the tab's, untouched.
+                        SuggestKey::Dismiss => self.address_suggest.dismiss(),
+                    }
+                }
+            }
+            Message::AddressSuggestionAccept => {
+                match self.address_suggest.take_highlighted() {
+                    Some(url) => self.commit(url),
+                    // Defensive: no highlight (stale submit) —
+                    // Enter means the typed text.
+                    None => return self.update(Message::Navigate),
+                }
+            }
+            Message::AddressSuggestionPick(index) => {
+                if let Some(url) = self.address_suggest.take_pick(index) {
+                    self.commit(url);
                 }
             }
             Message::Navigate => {
@@ -12169,6 +12447,36 @@ impl Application for PlutoBrowser {
                     self.close_canvas();
                     return Task::none();
                 }
+                // Round B: while the address-bar suggestion
+                // dropdown is open, Up / Down / Escape belong
+                // to it, not the page — this is the path for
+                // keys no widget captured (the captured-key
+                // listener covers the focused-input case).
+                // Arrows may repeat; Escape is one press.
+                if pressed
+                    && !modifiers.ctrl
+                    && !modifiers.meta
+                    && !modifiers.alt
+                    && self.address_suggest.is_open()
+                    && !self.address_suggest_blocked()
+                {
+                    match key.as_str() {
+                        "ArrowDown" => {
+                            return self
+                                .update(Message::AddressSuggestKey(SuggestKey::Down));
+                        }
+                        "ArrowUp" => {
+                            return self
+                                .update(Message::AddressSuggestKey(SuggestKey::Up));
+                        }
+                        "Escape" if !repeat => {
+                            return self.update(Message::AddressSuggestKey(
+                                SuggestKey::Dismiss,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 // Stage 11 Rec 4: tab shortcuts, intercepted here
                 // — never forwarded to the page. Ctrl+T opens a
                 // tab, Ctrl+W closes the active tab, Ctrl+Tab
@@ -13570,17 +13878,30 @@ impl Application for PlutoBrowser {
                         self.address_glow_fade,
                     ) * 1000.0) as u32,
                     address_input_id(),
+                    // Round B: whether a suggestion is
+                    // highlighted decides what Enter opens, so
+                    // it is part of the lazy key — arrowing
+                    // onto a row must rebuild the input's
+                    // submit message, not leave a stale one.
+                    self.address_suggest.highlighted_url().is_some(),
                 ),
-                |(url, permille, input_id)| {
+                |(url, permille, input_id, suggestion_highlighted)| {
                     let go = widget::button::icon(bundled_icon(include_bytes!(
                         "../assets/icons/go-symbolic.svg"
                     )))
                     .class(icon_button_style())
                     .on_press(Message::Navigate);
+                    let suggestion_highlighted = *suggestion_highlighted;
                     widget::text_input("Enter URL...", url.clone())
                         .id(input_id.clone())
                         .on_input(Message::UrlChanged)
-                        .on_submit(|_| Message::Navigate)
+                        .on_submit(move |_| {
+                            if suggestion_highlighted {
+                                Message::AddressSuggestionAccept
+                            } else {
+                                Message::Navigate
+                            }
+                        })
                         .style(address_bar_style(*permille as f32 / 1000.0))
                         .trailing_icon(go.into())
                         .width(Length::Fill)
@@ -13785,6 +14106,13 @@ impl Application for PlutoBrowser {
                     .padding(8)
                     .into(),
             );
+        }
+        // Round B: the address-bar suggestion dropdown hangs
+        // under the bar, above the page and the status
+        // overlay, below every menu/dialog layer (and hidden
+        // outright while one of those owns the keyboard).
+        if let Some(dropdown) = self.address_suggestions_overlay() {
+            layers.push(dropdown);
         }
         if self.menu_open {
             // Backdrop under the panel: a full-window
@@ -18885,6 +19213,77 @@ mod tests {
         app.active_mut().url_input = "   ".to_string();
         let _ = app.update(Message::Navigate);
         assert_eq!(app.active().active_url, "https://example.org");
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Round B: typing in the address bar suggests history
+    /// entries (host-prefix first); Down + Enter opens the
+    /// highlighted entry, not the typed text; the dropdown
+    /// closes on navigation.
+    #[test]
+    fn address_suggestions_from_history_open_highlighted_on_enter() {
+        let (dir, home, mut app) = test_shell("address-suggest-enter");
+        app.history_store.record_visit("https://github.com/infektedpc/pluto");
+        app.history_store
+            .record_title("https://github.com/infektedpc/pluto", Some("Pluto".into()));
+        app.history_store.record_visit("https://example.com/git-notes");
+        let _ = app.update(Message::UrlChanged("git".to_string()));
+        assert!(app.address_suggest.is_open());
+        assert_eq!(app.address_suggest.items().len(), 2);
+        assert_eq!(
+            app.address_suggest.items()[0].url,
+            "https://github.com/infektedpc/pluto"
+        );
+        assert_eq!(
+            app.address_suggest.items()[0].title.as_deref(),
+            Some("Pluto")
+        );
+        assert_eq!(app.address_suggest.highlight(), None);
+        // Down highlights the first row without touching the
+        // typed text; Enter (the accept message the input's
+        // submit sends while highlighted) opens it.
+        let _ = app.update(Message::AddressSuggestKey(SuggestKey::Down));
+        assert_eq!(app.address_suggest.highlight(), Some(0));
+        assert_eq!(app.active().url_input, "git");
+        let _ = app.update(Message::AddressSuggestionAccept);
+        assert_eq!(
+            app.active().active_url,
+            "https://github.com/infektedpc/pluto"
+        );
+        assert!(!app.address_suggest.is_open());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    /// Round B: Escape dismisses the dropdown and keeps the
+    /// typed text; Down reopens it; a click opens its row;
+    /// switching tabs clears it.
+    #[test]
+    fn address_suggestions_escape_keeps_text_click_opens_tab_switch_clears() {
+        let (dir, home, mut app) = test_shell("address-suggest-esc");
+        app.history_store.record_visit("https://github.com/");
+        app.history_store.record_visit("https://gitlab.com/");
+        let _ = app.update(Message::UrlChanged("git".to_string()));
+        assert_eq!(app.address_suggest.items().len(), 2);
+        let _ = app.update(Message::AddressSuggestKey(SuggestKey::Dismiss));
+        assert!(!app.address_suggest.is_open());
+        assert_eq!(app.active().url_input, "git");
+        assert!(app.active().url_input_dirty);
+        // Down over the unsubmitted edit reopens + highlights.
+        let _ = app.update(Message::AddressSuggestKey(SuggestKey::Down));
+        assert!(app.address_suggest.is_open());
+        assert_eq!(app.address_suggest.highlight(), Some(0));
+        // Clicking the second row opens it (most recent first:
+        // gitlab, then github).
+        let _ = app.update(Message::AddressSuggestionPick(1));
+        assert_eq!(app.active().active_url, "https://github.com/");
+        assert!(!app.address_suggest.is_open());
+        // A fresh dropdown does not follow across tabs.
+        let _ = app.update(Message::UrlChanged("gitl".to_string()));
+        assert!(app.address_suggest.is_open());
+        let _ = app.update(Message::NewTab);
+        assert!(!app.address_suggest.is_open());
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
