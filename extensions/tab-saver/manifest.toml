@@ -1,0 +1,10 @@
+[extension]
+name = "Tab Saver"
+version = "0.1.0"
+id = "tab-saver"
+permissions = ["tabs", "ui"]
+entry = "extension.wasm"
+
+[signature]
+public-key = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+signature = "0502aafdea4a3ca86f0bad5350f1e58f3e2fa4de86b81c9f138263a77cdd26783bb3bb39b49a3de50857cb4f5ed03bfece4c6b03551de0ba7fbcde8688982f01"
