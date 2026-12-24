@@ -828,7 +828,7 @@ async fn run_fetch(
                         },
                     )
                     .await;
-                eprintln!("[pluto-broker] run_fetch error emit id={} code={} delivered={}", request.request_id, code, delivered);
+                eprintln!("[pluto-broker] run_fetch error emit id={} code={} delivered={} reason={}", request.request_id, code, delivered, e);
             }
         }
         Err(_) => {

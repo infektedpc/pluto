@@ -369,14 +369,18 @@ impl HostSource {
             match hostport.rfind(':') {
                 Some(idx) => {
                     let port_str = &hostport[idx + 1..];
-                    // A trailing colon with no port is malformed.
-                    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-                        return None;
+                    if port_str == "*" {
+                        // Wildcard port: any port matches.
+                        (hostport[..idx].to_string(), None)
+                    } else {
+                        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                            return None;
+                        }
+                        (
+                            hostport[..idx].to_string(),
+                            Some(port_str.parse::<u16>().ok()?),
+                        )
                     }
-                    (
-                        hostport[..idx].to_string(),
-                        Some(port_str.parse::<u16>().ok()?),
-                    )
                 }
                 None => (hostport.to_string(), None),
             }
@@ -2123,6 +2127,10 @@ mod tests {
         let p = set(&["frame-ancestors https://example.com https://trusted.com"], &[]);
         assert!(p.frame_ancestors_allows(&o, &[origin("https://trusted.com/")]));
         assert!(!p.frame_ancestors_allows(&o, &[origin("https://evil.com/")]));
+        // Google ogs shape: wildcard subdomain + wildcard port.
+        let p = set(&["frame-ancestors https://*.google.com:*"], &[]);
+        assert!(p.frame_ancestors_allows(&o, &[origin("https://www.google.com/")]));
+        assert!(!p.frame_ancestors_allows(&o, &[origin("https://google.com/")]));
     }
 
     // --- nonces, hashes, strict-dynamic, inline ---------------------

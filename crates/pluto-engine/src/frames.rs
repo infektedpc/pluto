@@ -326,7 +326,7 @@ pub fn framing_allowed(
             .collect();
         if !policies.frame_ancestors_allows(&document_origin, &ancestors) {
             return Err(format!(
-                "Refused to display '{document_url}' in a frame because an ancestor violates the following Content Security Policy directive: \"frame-ancestors\"."
+                "Refused to display '{document_url}' in a frame because an ancestor violates the following Content Security Policy directive: \"frame-ancestors\". ancestors={ancestor_origins:?} policies={csp:?}"
             ));
         }
     }

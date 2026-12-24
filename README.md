@@ -13,13 +13,24 @@ wgpu on the GPU, the shell is built on libcosmic, and the engine is
 embeddable in other Rust applications (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-> **Status:** Pluto is under active development (version **0.10.63**)
-> and is not yet a daily-driver browser. It loads and paints many
-> real sites — in our current headless painting corpus, 14 of 21
-> sites paint recognisably — but parts of the web platform are still
-> missing or partial. See [Honest limits](#honest-limits) before
-> relying on it. Nothing here is faked: unsupported features report
-> themselves unsupported rather than pretending to work.
+> **Status (2026-12-23):** Pluto is under active development
+> (version **0.10.69**, tok-js **0.4.4** as the default page-JS
+> engine) and is not yet a daily-driver browser. It loads and
+> paints many real sites — in our current headless painting corpus,
+> **14 of 21 sites (67%)** paint recognisably, counted honestly —
+> but parts of the web platform are still missing or partial. See
+> [Honest limits](#honest-limits) before relying on it. Nothing
+> here is faked: unsupported features report themselves unsupported
+> rather than pretending to work.
+>
+> Recent progress: Google's homepage, Share panel, and sign-in page
+> now render on real hardware (Windows-Chrome user-agent for Google
+> sister domains, consistent `navigator`/`window.chrome`, CORS
+> Origin fix, paint-order and box-sizing fixes, SVG data-URI logo
+> compositing, clean same-origin iframe realms). The apps-grid
+> pop-out is the current frontier — see the
+> [issue tracker](https://github.com/infektedpc/pluto/issues),
+> where bugs are filed one per issue and closed with proof.
 
 ## Why Pluto
 
@@ -86,11 +97,14 @@ persist in `~/.config/pluto/`.
 
 - **Tabs and chrome** — one sandboxed renderer process per tab,
   shrinking tab strip with scroll arrows and hover thumbnails,
-  favicons, frozen-tab restore, per-tab zoom (25%–500%, persisted
-  per origin), find-in-page, bookmarks, history search, downloads,
-  `about:settings`, and the Bright & Cool theme: gradient tabs, a
-  loading glow that fills the address bar, and a Firefox-style
-  bottom loading overlay that disappears when the page is done.
+  single-line tab titles that fade on overflow, favicons,
+  frozen-tab restore, per-tab zoom (25%–500%, persisted per
+  origin), find-in-page, bookmarks, history search with
+  address-bar autocomplete, downloads, `about:settings`, a
+  new-tab page with most-visited tiles, and the Bright & Cool
+  theme: blue→indigo→violet gradient tabs, a loading glow that
+  fills the address bar, and a Firefox-style bottom loading
+  overlay that disappears when the page is done.
 - **Engine** — streaming HTML parse (first paint before the document
   finishes arriving), CSS with flex/grid, positioning, transforms,
   transitions/animations and `@font-face`; inline SVG and 2D canvas;
@@ -295,10 +309,18 @@ partial. Absent rather than faked:
   (the 9.8 MB bundle takes seconds to tens of seconds) keep
   the home feed empty. tok-js deopts YouTube to QuickJS on
   a parse gap in an early inline script.
-- Google search submits, but Google answers Pluto with its bot-check
-  page instead of results. Some sites will still render wrong, hang,
-  or crash their renderer (the tab shows a crash state; the browser
-  survives).
+- Google is partly unlocked (2026-12-23): the homepage, Share
+  panel, and sign-in page render on real hardware, and the
+  apps-grid script runs with a clean iframe realm — but the grid
+  pop-out widget is still refused by a `frame-ancestors` check
+  ([#2](https://github.com/infektedpc/pluto/issues/2)),
+  about.google/products renders unstyled
+  ([#5](https://github.com/infektedpc/pluto/issues/5)), and a
+  Google long task can freeze input for seconds
+  ([#6](https://github.com/infektedpc/pluto/issues/6)). TLS/HTTP2
+  fingerprints are rustls/hyper, not Chrome's, and are not faked.
+  Some sites will still render wrong, hang, or crash their
+  renderer (the tab shows a crash state; the browser survives).
 - The scrollbar drags and track-clicks page-jump, but holding the
   track doesn't auto-repeat.
 - Proxy support is environment-configured only (no settings UI
@@ -404,6 +426,17 @@ corrected during bootstrap, verified against the actual sources:
 - **M12 — designed, not built.** Porn mode replacing private mode.
 
 See `ARCHITECTURE.md` for the full record-by-record history.
+
+## Bug tracker
+
+Bugs live in [GitHub Issues](https://github.com/infektedpc/pluto/issues)
+(one issue per bug, one solid fix, closed with proof — no layered
+duplicate fixes). Open as of 2026-12-23: apps-grid pop-out
+`frame-ancestors` refusal (#2), duplicate-fix dedupe trims (#3),
+forbidden-headers drift (#4), about.google unstyled (#5), and the
+Google long-task freeze (#6). If a site renders wrong, hangs, or
+crashes a tab, an issue with the URL and what you saw is the most
+useful report there is.
 
 ## License
 

@@ -211,8 +211,9 @@ pub struct HeaderClassification {
 
 /// Classify a request's method + script headers.
 ///
-/// Fails (fail closed) when the method is forbidden
-/// (`CONNECT`/`TRACE`/`TRACK`) or any header name is forbidden —
+/// Fails when the method is forbidden
+/// (`CONNECT`/`TRACE`/`TRACK`); forbidden header names are
+/// dropped (browser Headers-construction behaviour) —
 /// script may never set those, and silently dropping them would
 /// hide a script that believes it sent them.
 ///
@@ -235,7 +236,10 @@ pub fn classify_request_headers(
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
         if is_forbidden_request_header(&lower, value) {
-            return Err(format!("CORS: forbidden request header {name}"));
+            // Browsers silently drop forbidden headers at
+            // Headers construction; a script setting one
+            // (e.g. sec-*/referer) must not fail the fetch.
+            continue;
         }
         if lower == "content-type" {
             content_type_count += 1;
@@ -1146,10 +1150,11 @@ mod tests {
             } else {
                 "x"
             };
-            assert!(
-                classify_request_headers(name, &[(name.to_string(), value.to_string())]).is_err(),
-                "{name} must be forbidden"
-            );
+            // Forbidden headers are dropped, not fatal:
+            // browsers remove them at Headers construction.
+            let c = classify_request_headers("GET", &[(name.to_string(), value.to_string())])
+                .unwrap_or_else(|e| panic!("{name} must drop, not fail: {e}"));
+            assert!(!c.needs_preflight, "{name} dropped, no preflight");
         }
         // ...but `X-HTTP-Method-Override: GET` is allowed (and
         // unsafe — it is not a safelisted name — so it preflights).
