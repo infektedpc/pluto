@@ -7795,17 +7795,74 @@ fn paint_context(
     for m in neg {
         paint_context(m, members, boxes, out);
     }
-    out.extend(inflow);
+    // A positioned `z-index: auto` element paints as a unit
+    // (Appendix E step 8): its background first, then its
+    // in-flow descendants, then positioned descendants. The
+    // flattened member list otherwise emitted the descendants
+    // in the in-flow pass and the element itself in step 8, so
+    // its background painted OVER its own text — google.com's
+    // position:relative "Sign in" pill covered its white label
+    // (2026-12-23, Erin; a dozen layout fixes missed it because
+    // layout/glyphs were always correct). Group each such
+    // element's member descendants under it.
+    let by_dom: HashMap<DomId, usize> = boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, bx)| bx.dom.map(|d| (d, i)))
+        .collect();
+    let pos_auto_set: std::collections::HashSet<usize> = pos_auto.iter().copied().collect();
+    // Nearest positioned-auto ancestor member of `m`, if any.
+    let owner = |m: usize| -> Option<usize> {
+        let mut cur = boxes[m].parent;
+        while let Some(dom) = cur {
+            let &pi = by_dom.get(&dom)?;
+            if pos_auto_set.contains(&pi) {
+                return Some(pi);
+            }
+            if boxes[pi].is_stacking_context {
+                return None;
+            }
+            cur = boxes[pi].parent;
+        }
+        None
+    };
+    out.extend(inflow.iter().copied().filter(|&m| owner(m).is_none()));
     // Step 8: positioned `auto` members and `auto`/`0` stacking
-    // contexts interleaved in tree order.
-    let mut step8: Vec<usize> = pos_auto;
+    // contexts interleaved in tree order. A positioned member
+    // emits its grouped descendants with it (in-flow first,
+    // then nested positioned, recursively); nested positioned
+    // members are not separate step-8 entries.
+    fn emit_positioned(
+        m: usize,
+        ctx_members: &[usize],
+        owner: &dyn Fn(usize) -> Option<usize>,
+        boxes: &[LayoutBox],
+        out: &mut Vec<usize>,
+    ) {
+        out.push(m);
+        for &d in ctx_members {
+            if owner(d) == Some(m) && !boxes[d].is_stacking_context && boxes[d].style.position == PositionKind::Static {
+                out.push(d);
+            }
+        }
+        for &d in ctx_members {
+            if owner(d) == Some(m) && !boxes[d].is_stacking_context && boxes[d].style.position != PositionKind::Static {
+                emit_positioned(d, ctx_members, owner, boxes, out);
+            }
+        }
+    }
+    let mut step8: Vec<usize> = pos_auto
+        .iter()
+        .copied()
+        .filter(|&m| owner(m).is_none())
+        .collect();
     step8.extend(sc_auto0);
     step8.sort_unstable();
     for m in step8 {
         if boxes[m].is_stacking_context {
             paint_context(m, members, boxes, out);
         } else {
-            out.push(m);
+            emit_positioned(m, ctx_members, &owner, boxes, out);
         }
     }
     for m in pos {
@@ -24622,10 +24679,11 @@ mod tests {
             ".btn { display: flex; align-items: center; height: 36px; padding: 0 16px; }",
             ".btn { display: block; text-align: center; line-height: 36px; padding: 0 16px; }",
             ".btn { line-height: 28px; padding: 9px 16px; }",
+            ".btn { color:#fff; color:var(--gm3-sys-color-on-primary,#fff); background:#0b57d0; background:var(--gm3-sys-color-primary,#0b57d0); display:inline-block; box-sizing:border-box; min-width:85px; min-height:40px; padding:10px 12px; line-height:18px; font-size:14px; text-align:center; } .btn span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; max-height:40px; max-width:100%; overflow:hidden; overflow-wrap:break-word; word-break:break-word; }",
         ];
         for btn_css in variants {
             let dom = parse_html(
-                r#"<header class="h"><div class="sp"></div><div class="tools"><a class="btn" href="/signin">Sign in</a></div></header>"#,
+                r#"<header class="h"><div class="sp"></div><div class="tools"><a class="btn" href="/signin"><span>Sign in</span></a></div></header>"#,
             );
             let css = format!(
                 "body {{ margin: 0; }} .h {{ display: flex; align-items: center; justify-content: flex-end; width: 100%; height: 48px; padding: 6px; box-sizing: border-box; }} \
@@ -24658,6 +24716,26 @@ mod tests {
                 "{btn_css}: text wrapped to a second line: {glyphs:?}"
             );
         }
+    }
+
+    /// Google "Sign in" root cause (2026-12-23, Erin): the pill
+    /// is `position: relative; z-index: auto`, so Appendix E
+    /// step 8 painted it AFTER its in-flow span/text — blue
+    /// background over white glyphs. Layout was always right;
+    /// paint order must emit the element before its descendants.
+    #[test]
+    fn positioned_auto_background_paints_before_own_text() {
+        let dom = parse_html(r##"<a class="btn" href="#"><span>Sign in</span></a>"##);
+        let sheet = Stylesheet::parse(
+            ".btn { position: relative; display: inline-block; padding: 10px 12px; background: #0b57d0; color: #fff; } \
+             .btn span { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }",
+        );
+        let tree = LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).unwrap();
+        let order = tree.paint_order();
+        assert_eq!(order.len(), tree.boxes.len(), "permutation");
+        let btn_pos = order.iter().position(|&i| tree.boxes[i].dom.is_some_and(|id| dom.attr(id, "class") == Some("btn"))).unwrap();
+        let glyph_pos = order.iter().position(|&i| !tree.boxes[i].glyphs.is_empty()).unwrap();
+        assert!(btn_pos < glyph_pos, "button bg must paint before glyphs: btn {btn_pos} glyph {glyph_pos}");
     }
 
     /// Rec 2: the `inset` shorthand (parsed in Phase 1) positions
@@ -32371,15 +32449,12 @@ mod tests {
 
     #[test]
     fn record109_audit_z_index_negative_before_inflow() {
-        // Appendix E, and the subtlety it carries: within a
-        // stacking context, a negative `z-index` child paints
-        // in step 2, in-flow content in step 3, and a positioned
-        // `z-index: auto` parent in step 8 — so the positioned
-        // parent's own box paints AFTER its in-flow child, not
-        // before it. (The first version of this probe asserted
-        // root < neg < flow; that is the wrong order — the
-        // parent's background really does paint over its
-        // in-flow child's, in every browser.)
+        // Appendix E: a positioned `z-index: auto` element
+        // paints as a unit in step 8 — its background first,
+        // then its in-flow descendants (never background over
+        // its own text; google.com Sign in, 2026-12-23). The
+        // negative z-index child participates in the parent
+        // context step 2, before that unit.
         let dom = parse_html(
             r#"<div class="root"><div class="neg">N</div><div class="flow">F</div></div>"#,
         );
@@ -32398,8 +32473,8 @@ mod tests {
         let order = tree.paint_order();
         let pos = |class: &str| order.iter().position(|&i| i == idx(class)).unwrap();
         assert!(
-            pos("neg") < pos("flow") && pos("flow") < pos("root"),
-            "paint order neg < flow < root: {:?}",
+            pos("neg") < pos("root") && pos("root") < pos("flow"),
+            "paint order neg < root < flow: {:?}",
             order
         );
     }
