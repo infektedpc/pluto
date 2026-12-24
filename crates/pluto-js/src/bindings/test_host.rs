@@ -25,7 +25,7 @@ use pluto_html::{Dom, NodeId, NodeKind, SeedKey, parse, parse_fragment};
 use crate::host::{
     AnimateSpec, AnimationInfo, BoxMetrics, CanvasCall, CanvasGradientKindSpec, CanvasImageData,
     CanvasOutcome, CanvasPaintSpec, DomHost, DomHostError, DomKey, Geometry, QueryCache,
-    ShadowInit, WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
+    FrameWindowInfo, ShadowInit, WaapiOp, WebGlArg, WebGlRet, WindowOpenRequest,
 };
 
 /// `ShadowInit` (host seam) -> `pluto_html` options.
@@ -232,6 +232,9 @@ pub struct TestHost {
     /// Pending name change for `take_pending_window_name`
     /// (record 107).
     pub pending_window_name: Option<String>,
+    /// Live frame state by iframe element (Stage 4):
+    /// tests insert here to exercise contentWindow realm.
+    pub frame_windows: std::collections::HashMap<DomKey, FrameWindowInfo>,
 }
 
 impl TestHost {
@@ -283,6 +286,7 @@ impl TestHost {
             tab_id: None,
             window_name: String::new(),
             pending_window_name: None,
+            frame_windows: std::collections::HashMap::new(),
         }
     }
 
@@ -1043,6 +1047,12 @@ impl TestHost {
 }
 
 impl DomHost for TestHost {
+    fn frame_window_info(&self, key: DomKey) -> Option<FrameWindowInfo> {
+        self.frame_windows.get(&key).cloned()
+    }
+    fn set_frame_window_info(&mut self, key: DomKey, info: Option<FrameWindowInfo>) {
+        match info { Some(i) => { self.frame_windows.insert(key, i); } None => { self.frame_windows.remove(&key); } }
+    }
     fn validate(&self, key: DomKey) -> bool {
         self.dom.get(key).is_some()
     }

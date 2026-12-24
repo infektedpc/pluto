@@ -435,7 +435,7 @@ fn stage1a_iframe_surface_reflection() {
         )],
         "srcdoc:[]|allow:[]|rp:[]|\
          sandbox:1:allow-scripts:true:allow-scripts:null|\
-         cw:undefined|cd:undefined|in:true:true|\
+         cw:null|cd:null|in:true:true|\
          srcdoc:<p>hi</p>|attr:<p>hi</p>|allow:camera; microphone|\
          rp:strict-origin|rp:[]:bogus|rp:no-referrer|\
          identity:true|\
@@ -446,4 +446,66 @@ fn stage1a_iframe_surface_reflection() {
          sandbox:allow-modals allow-downloads|\
          badToken:SyntaxError|emptyToken:SyntaxError",
     );
+}
+
+#[test]
+fn iframe_realm_same_origin_intrinsics() {
+    let (_guard, mut realm) = realm();
+    let mut host = TestHost::from_html(DOC);
+    let fr = host.dom.get_element_by_id("fr").expect("iframe");
+    host.frame_windows.insert(fr, pluto_js::host::FrameWindowInfo {
+        origin: "https://example.com".into(),
+        url: "https://example.com/frame.html".into(),
+        loaded: true, same_origin: true, name: String::new(),
+    });
+    realm.set_dom_host(Box::new(host));
+    realm.set_visible(true);
+    let script = r#"(function(){
+      var out = [];
+      var fr = document.getElementById('fr');
+      var cw = fr.contentWindow;
+      out.push('cw:' + typeof cw);
+      out.push('distinct:' + (cw.Array !== Array) + ':' +
+        (cw.Object !== Object) + ':' +
+        (cw.Function !== Function));
+      var a = new cw.Array(1, 2, 3);
+      out.push('arr:' + Array.isArray(a) + ':' +
+        (a instanceof cw.Array) + ':' +
+        (a instanceof Array) + ':' + a.join('-') + ':' +
+        (Object.getPrototypeOf(a) === cw.Array.prototype));
+      out.push('obj:' + (cw.Object.keys({x:1}).join()) + ':' +
+        (Object.getPrototypeOf(new cw.Object()) ===
+          cw.Object.prototype));
+      out.push('fn:' + (cw.Function('return Array')() ===
+          cw.Array) + ':' +
+        (cw.Function('return this')() === cw));
+      out.push('eval:' + (cw.eval('Array') === cw.Array));
+      out.push('reflect:' + (cw.Reflect !== Reflect) + ':' +
+        cw.Reflect.get({y:7}, 'y'));
+      out.push('promise:' + (cw.Promise !== Promise) + ':' +
+        (new cw.Promise(function(){}) instanceof cw.Promise));
+      var e = new cw.TypeError('boom');
+      out.push('err:' + (e instanceof cw.Error) + ':' +
+        (e instanceof Error) + ':' + e.name + ':' +
+        (typeof e.stack));
+      out.push('doc:' + typeof cw.document + ':' +
+        (fr.contentDocument === cw.document) + ':' +
+        (cw.document.defaultView === cw) + ':' +
+        typeof cw.document.createElement);
+      out.push('nav:' + typeof cw.navigator + ':' +
+        (typeof cw.navigator.userAgent));
+      out.push('identity:' + (fr.contentWindow === cw) +
+        ':' + (cw.Array === cw.Array));
+      return out.join('|');
+    })()"#;
+    let out = realm.eval_expr(script)
+        .map(value_string)
+        .unwrap_or_else(|e| format!("host-error:{e}"));
+    realm.clear_dom_host();
+    assert!(out.contains("cw:object"), "{out}");
+    assert!(out.contains("distinct:true:true:true"), "{out}");
+    assert!(out.contains("arr:true:true:false:1-2-3:true"), "{out}");
+    assert!(out.contains("fn:true:true"), "{out}");
+    assert!(out.contains("doc:object:true:true:function"), "{out}");
+    assert!(out.contains("identity:true:true"), "{out}");
 }

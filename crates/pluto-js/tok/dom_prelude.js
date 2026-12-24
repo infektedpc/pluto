@@ -14897,6 +14897,194 @@ S.b64Decode = b64Decode;
   function frameInfoOf(handle) {
     return windowHost("frameInfo", { handle: String(handle) });
   }
+  // --- iframe realm (Erin 2026-12-23): same-origin
+  // contentWindow exposes a clean realm: distinct
+  // intrinsics (cw.Array !== Array, instances are not
+  // instanceof parent Array but Array.isArray holds),
+  // realm document, navigator. Cross-origin access to
+  // these throws SecurityError like a real WindowProxy.
+  // Intrinsics are cloned wrappers over the native
+  // constructors (Reflect.construct with the realm
+  // constructor as newTarget), prototypes are fresh
+  // objects carrying copies of the native prototype
+  // descriptors, so hooks installed on the parent
+  // realm's prototypes do not leak in.
+  function realmCopyProps(dst, src, skip) {
+    Object.getOwnPropertyNames(src).forEach(function (k) {
+      if (skip && skip.indexOf(k) >= 0) return;
+      try {
+        Object.defineProperty(dst, k,
+          Object.getOwnPropertyDescriptor(src, k));
+      } catch (e) {}
+    });
+    if (Object.getOwnPropertySymbols) {
+      Object.getOwnPropertySymbols(src).forEach(function (k) {
+        try {
+          Object.defineProperty(dst, k,
+            Object.getOwnPropertyDescriptor(src, k));
+        } catch (e) {}
+      });
+    }
+  }
+  function makeRealm(proxy, target) {
+    var realm = {};
+    var objProto = Object.create(null);
+    realmCopyProps(objProto, Object.prototype, null);
+    function makeCtor(name, C) {
+      if (typeof C !== "function") return null;
+      var RealmC = function () {
+        var args = Array.prototype.slice.call(arguments);
+        if (this instanceof RealmC) {
+          return Reflect.construct(C, args, RealmC);
+        }
+        return C.apply(this, args);
+      };
+      Object.defineProperty(RealmC, "name",
+        { value: name, configurable: true });
+      try {
+        Object.defineProperty(RealmC, "length",
+          { value: C.length, configurable: true });
+      } catch (e) {}
+      var proto = name === "Object" ? objProto
+        : Object.create(objProto);
+      if (C.prototype) {
+        realmCopyProps(proto, C.prototype, ["constructor"]);
+      }
+      Object.defineProperty(proto, "constructor",
+        { value: RealmC, writable: true,
+          configurable: true });
+      RealmC.prototype = proto;
+      realmCopyProps(RealmC, C,
+        ["prototype", "length", "name", "arguments",
+         "caller"]);
+      realm[name] = RealmC;
+      return RealmC;
+    }
+    ["Object", "Array", "Number", "String", "Boolean",
+     "Symbol", "BigInt", "Promise", "Error", "TypeError",
+     "RangeError", "ReferenceError", "SyntaxError",
+     "EvalError", "URIError", "AggregateError", "Map",
+     "Set", "WeakMap", "WeakSet", "WeakRef",
+     "FinalizationRegistry", "Date", "RegExp",
+     "ArrayBuffer", "SharedArrayBuffer", "DataView",
+     "Int8Array", "Uint8Array", "Uint8ClampedArray",
+     "Int16Array", "Uint16Array", "Int32Array",
+     "Uint32Array", "Float32Array", "Float64Array",
+     "BigInt64Array", "BigUint64Array", "Proxy"]
+      .forEach(function (name) {
+        if (name in globalThis) makeCtor(name, globalThis[name]);
+      });
+    // Error subclass prototypes chain to realm Error.
+    ["TypeError", "RangeError", "ReferenceError",
+     "SyntaxError", "EvalError", "URIError",
+     "AggregateError"].forEach(function (name) {
+      if (realm[name] && realm.Error) {
+        Object.setPrototypeOf(realm[name].prototype,
+          realm.Error.prototype);
+      }
+    });
+    // Realm Function: created functions resolve globals
+    // through the realm window (with-scope), so
+    // cw.Function("return Array")() is the realm Array
+    // and cw.Function("return this")() is the realm
+    // window, not the parent's.
+    function realmVarPrelude() {
+      var names = Object.keys(realm).filter(function (k) {
+        return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) &&
+          k !== "eval";
+      });
+      // document/navigator/eval added below; include now.
+      ["document", "navigator"].forEach(function (k) {
+        if (names.indexOf(k) < 0) names.push(k);
+      });
+      return "var " + names.map(function (k) {
+        return k + "=__realm." + k;
+      }).join(",") + ";";
+    }
+    var RealmFunction = function () {
+      var args = Array.prototype.slice.call(arguments);
+      var body = args.length ? String(args.pop()) : "";
+      var params = args.map(String).join(",");
+      var factory = new Function("__realm", "__parent",
+        realmVarPrelude() +
+        "return function (" + params + ") {" +
+        "return (function (" + params + ") {\n" + body +
+        "\n}).apply(this === __parent ? __realm : this," +
+        " arguments); };");
+      var fn = factory(proxy, globalThis);
+      Object.setPrototypeOf(fn, RealmFunction.prototype);
+      return fn;
+    };
+    realm.Function = RealmFunction;
+    ["JSON", "Math", "Reflect", "Atomics"]
+      .forEach(function (name) {
+        if (!(name in globalThis)) return;
+        var o = Object.create(objProto);
+        realmCopyProps(o, globalThis[name], null);
+        Object.defineProperty(o, Symbol.toStringTag,
+          { value: name, configurable: true });
+        realm[name] = o;
+      });
+    ["parseInt", "parseFloat", "isNaN", "isFinite",
+     "encodeURI", "encodeURIComponent", "decodeURI",
+     "decodeURIComponent", "escape", "unescape",
+     "setTimeout", "setInterval", "clearTimeout",
+     "clearInterval", "queueMicrotask", "atob", "btoa",
+     "structuredClone", "fetch", "crypto", "console",
+     "performance", "Event", "CustomEvent",
+     "MessageEvent", "EventTarget", "Node", "Element",
+     "HTMLElement", "Document", "HTMLDocument",
+     "Navigator", "Location", "History", "Window",
+     "Blob", "File", "URL", "URLSearchParams",
+     "TextEncoder", "TextDecoder", "MutationObserver",
+     "IntersectionObserver", "ResizeObserver",
+     "requestAnimationFrame", "cancelAnimationFrame",
+     "getComputedStyle", "matchMedia", "Image",
+     "XMLHttpRequest", "WebSocket", "Worker",
+     "DOMParser", "XMLSerializer", "FormData",
+     "Headers", "Request", "Response", "AbortController",
+     "AbortSignal", "CustomElementRegistry",
+     "customElements", "localStorage", "sessionStorage",
+     "indexedDB", "caches", "screen", "history",
+     "navigator", "devicePixelRatio", "innerWidth",
+     "innerHeight", "outerWidth", "outerHeight",
+     "scrollX", "scrollY", "pageXOffset", "pageYOffset"]
+      .forEach(function (name) {
+        if (name in globalThis && !(name in realm)) {
+          try { realm[name] = globalThis[name]; } catch (e) {}
+        }
+      });
+    realm.eval = function (code) {
+      var factory = new Function("__realm", "__code",
+        realmVarPrelude() + "return eval(__code);");
+      return factory(proxy, code);
+    };
+    realm.globalThis = proxy;
+    realm.window = proxy;
+    realm.self = proxy;
+    realm.frames = proxy;
+    realm.Infinity = Infinity;
+    realm.NaN = NaN;
+    realm.undefined = undefined;
+    // Realm document: a real detached Document whose
+    // defaultView is the realm window. Same-origin
+    // contentDocument returns this; scripts that only
+    // need createElement/body/documentElement (the
+    // BotGuard shape) get working DOM.
+    var doc = null;
+    try {
+      doc = globalThis.document.implementation
+        .createHTMLDocument("");
+    } catch (e) { doc = null; }
+    if (doc) {
+      try {
+        Object.defineProperty(doc, "defaultView",
+          { value: proxy, configurable: true });
+      } catch (e) {}
+      realm.document = doc;
+    }
+    return realm;
+  }
   function makeWindowProxy(target) {
     var proxy = {};
     if (target.kind === "frame" ||
@@ -14943,6 +15131,9 @@ S.b64Decode = b64Decode;
                       "Blocked a frame from accessing a cross-origin frame.");
                   }
                   var info = frameInfoOf(target.handle);
+                  if (!info && target.synthetic) {
+                    return "about:blank";
+                  }
                   if (!info || !info.sameOrigin) {
                     throw domError("SecurityError",
                       "Blocked a frame with origin \"" +
@@ -15016,6 +15207,79 @@ S.b64Decode = b64Decode;
           });
         }
       };
+      // Realm intrinsics/document: same-origin only.
+      var realmCache = null;
+      function realmOf() {
+        if (!realmCache) realmCache = makeRealm(proxy, target);
+        return realmCache;
+      }
+      function realmAccess(name) {
+        if (target.kind === "frame") {
+          var info = frameInfoOf(target.handle);
+          if (!info && target.synthetic) {
+            return realmOf()[name];
+          }
+          if (!info || !info.sameOrigin) {
+            throw domError("SecurityError",
+              "Blocked a frame with origin \"" +
+              documentOriginText() +
+              "\" from accessing a cross-origin frame.");
+          }
+          return realmOf()[name];
+        }
+        var tree = windowHost("frameTree", {});
+        var origin = tree ? (target.kind === "top"
+          ? tree.topOrigin : tree.parentOrigin) : null;
+        if (!origin || origin !== documentOriginText()) {
+          throw domError("SecurityError",
+            "Blocked a frame from accessing a " +
+            "cross-origin frame.");
+        }
+        return globalThis[name];
+      }
+      Object.defineProperty(proxy, "__plutoRealm",
+        { value: realmOf });
+      ["Object", "Function", "Array", "Number", "String",
+       "Boolean", "Symbol", "BigInt", "Promise", "Error",
+       "TypeError", "RangeError", "ReferenceError",
+       "SyntaxError", "EvalError", "URIError",
+       "AggregateError", "Map", "Set", "WeakMap",
+       "WeakSet", "WeakRef", "FinalizationRegistry",
+       "Date", "RegExp", "ArrayBuffer",
+       "SharedArrayBuffer", "DataView", "Int8Array",
+       "Uint8Array", "Uint8ClampedArray", "Int16Array",
+       "Uint16Array", "Int32Array", "Uint32Array",
+       "Float32Array", "Float64Array", "BigInt64Array",
+       "BigUint64Array", "Proxy", "JSON", "Math",
+       "Reflect", "Atomics", "document", "navigator",
+       "eval", "parseInt", "parseFloat", "isNaN",
+       "isFinite", "encodeURI", "encodeURIComponent",
+       "decodeURI", "decodeURIComponent", "setTimeout",
+       "setInterval", "clearTimeout", "clearInterval",
+       "queueMicrotask", "atob", "btoa",
+       "structuredClone", "fetch", "crypto", "console",
+       "performance", "Event", "CustomEvent",
+       "MessageEvent", "EventTarget", "Node", "Element",
+       "HTMLElement", "Document", "HTMLDocument",
+       "Navigator", "Location", "History", "Window",
+       "Blob", "File", "URL", "URLSearchParams",
+       "TextEncoder", "TextDecoder", "MutationObserver",
+       "requestAnimationFrame", "cancelAnimationFrame",
+       "getComputedStyle", "matchMedia", "Image",
+       "XMLHttpRequest", "WebSocket", "DOMParser",
+       "FormData", "Headers", "Request", "Response",
+       "AbortController", "customElements", "screen",
+       "history", "devicePixelRatio", "innerWidth",
+       "innerHeight", "outerWidth", "outerHeight",
+       "scrollX", "scrollY", "Infinity", "NaN",
+       "globalThis"]
+        .forEach(function (name) {
+          if (name in proxy) return;
+          Object.defineProperty(proxy, name, {
+            enumerable: true, configurable: true,
+            get: function () { return realmAccess(name); }
+          });
+        });
       return proxy;
     }
     Object.defineProperty(proxy, "closed", {
@@ -15297,13 +15561,21 @@ S.b64Decode = b64Decode;
   Object.defineProperty(globalThis,
     "__pluto_frame_window", {
       writable: true, configurable: true,
-      value: function (handle) {
+      value: function (handle, syntheticBlank) {
         var key = String(handle);
-        if (!frameInfoOf(key)) return null;
+        // Appended about:blank/srcdoc iframe: browsing
+        // context exists synchronously in a browser,
+        // but our child frame spawns async. Synthetic
+        // same-origin realm until frameInfo arrives;
+        // same proxy object is kept afterwards.
+        if (!frameInfoOf(key) && !syntheticBlank) {
+          return null;
+        }
         var proxy = frameProxiesByHandle[key];
         if (!proxy) {
           proxy = makeWindowProxy(
-            { kind: "frame", handle: key });
+            { kind: "frame", handle: key,
+              synthetic: !!syntheticBlank });
           frameProxiesByHandle[key] = proxy;
         }
         return proxy;
@@ -15789,12 +16061,22 @@ S.b64Decode = b64Decode;
     defGetter(iframeProto, "contentWindow",
       function () {
         var h = softHandle(this);
-        if (!h) return null;
+        if (!h || !this.isConnected) return null;
+        var src = attrOf(h, "src") || "";
+        var synthetic = src === "" ||
+          src === "about:blank" ||
+          attrOf(h, "srcdoc") !== null;
         return globalThis.__pluto_frame_window
-          ? globalThis.__pluto_frame_window(h) : null;
+          ? globalThis.__pluto_frame_window(h, synthetic)
+          : null;
       });
     defGetter(iframeProto, "contentDocument",
-      function () { return null; });
+      function () {
+        var cw = this.contentWindow;
+        if (!cw) return null;
+        try { return cw.document || null; }
+        catch (e) { return null; }
+      });
   }
 
   // --- document collections (dom.rs images + api178.js
