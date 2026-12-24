@@ -760,3 +760,133 @@ fn ua_switcher_without_identity_permission_cannot_instantiate() {
         "instantiation should fail on the missing identity import: {err}"
     );
 }
+
+/// Reader Focus: a fake capture carrying a small article with
+/// nav/script noise, so extraction is proven end to end.
+struct ArticleArchive;
+
+impl ArchiveProvider for ArticleArchive {
+    fn capture_active_tab(&self) -> Result<PageSnapshot, String> {
+        Ok(PageSnapshot {
+            url: "https://example.com/story".to_string(),
+            title: "The Story".to_string(),
+            serialized_html: "<html><body><nav><p>Menu link text that is long enough to pass a naive length filter easily</p></nav>\
+                <article><h1>The Story</h1>\
+                <p>First paragraph of the story, with enough words to be real article text &amp; more.</p>\
+                <script>track()</script>\
+                <p>Second paragraph follows here, also long enough to count as readable body text.</p>\
+                </article><footer><p>Footer boilerplate that should never reach the reader view at all</p></footer></body></html>"
+                .to_string(),
+            assets: Vec::new(),
+            captured_at_unix_ms: 1_700_000_000_000,
+        })
+    }
+
+    fn post_json(
+        &self,
+        _url: &str,
+        _bearer_token: &str,
+        _json_body: &str,
+    ) -> Result<String, String> {
+        Err("reader focus never posts".to_string())
+    }
+}
+
+#[test]
+fn reader_focus_extracts_article_text() {
+    let dir = copy_named_fixture_to_temp("reader-focus");
+    let mut host = ExtensionHost::new().expect("host");
+    let tabs = Arc::new(MemoryTabs::new("https://example.com/story", "The Story"));
+    let id = host
+        .load_with_archive(dir.path(), tabs, Arc::new(ArticleArchive))
+        .expect("load reader focus");
+    assert_eq!(id, "reader-focus");
+    let popup = host.popup(&id).expect("popup").expect("popup maps");
+    let summary = popup.summarize();
+    assert!(summary.contains("Reader Focus"), "{summary}");
+    assert!(summary.contains("First paragraph of the story"), "{summary}");
+    assert!(summary.contains("Second paragraph follows"), "{summary}");
+    assert!(!summary.contains("Menu link text"), "nav stripped: {summary}");
+    assert!(!summary.contains("Footer boilerplate"), "footer stripped: {summary}");
+    assert!(!summary.contains("track()"), "script stripped: {summary}");
+    assert!(summary.contains("words"), "word count shown: {summary}");
+
+    // Headings-only narrows to the h1.
+    let after = host
+        .dispatch_ui_event(&id, "headings-only", "change", "true")
+        .expect("dispatch headings-only")
+        .expect("re-rendered");
+    let summary = after.summarize();
+    assert!(summary.contains("The Story"), "{summary}");
+    assert!(
+        !summary.contains("First paragraph"),
+        "paragraphs hidden in headings-only: {summary}"
+    );
+}
+
+#[test]
+fn reader_focus_capture_error_is_shown_not_silent() {
+    // DenyArchive (the default `load`): capture must surface
+    // as an honest error line, never a blank popup.
+    let dir = copy_named_fixture_to_temp("reader-focus");
+    let mut host = ExtensionHost::new().expect("host");
+    let tabs = Arc::new(MemoryTabs::new("https://example.com", "Example Domain"));
+    let id = host.load(dir.path(), tabs).expect("load reader focus");
+    let popup = host.popup(&id).expect("popup").expect("popup maps");
+    let summary = popup.summarize();
+    assert!(summary.contains("Error:"), "{summary}");
+    assert!(summary.contains("Capture page"), "{summary}");
+}
+
+#[test]
+fn tab_saver_saves_and_restores_session() {
+    let dir = copy_named_fixture_to_temp("tab-saver");
+    let mut host = ExtensionHost::new().expect("host");
+    let tabs = Arc::new(MemoryTabs::new("https://example.com", "Example Domain"));
+    let id = host
+        .load(dir.path(), tabs.clone())
+        .expect("load tab saver");
+    assert_eq!(id, "tab-saver");
+    let popup = host.popup(&id).expect("popup").expect("popup maps");
+    let summary = popup.summarize();
+    assert!(summary.contains("Tab Saver"), "{summary}");
+    assert!(summary.contains("1 tab(s) open now"), "{summary}");
+    assert!(summary.contains("No saved sessions yet"), "{summary}");
+
+    let after = host
+        .dispatch_ui_event(&id, "save", "click", "")
+        .expect("dispatch save")
+        .expect("re-rendered");
+    let summary = after.summarize();
+    assert!(summary.contains("Saved Session 1 (1 tab(s))"), "{summary}");
+    assert!(summary.contains("Restore Session 1"), "{summary}");
+
+    // Restore with skip-already-open on: nothing new opens.
+    let after = host
+        .dispatch_ui_event(&id, "restore:0", "click", "")
+        .expect("dispatch restore")
+        .expect("re-rendered");
+    let summary = after.summarize();
+    assert!(summary.contains("opened 0 tab(s), skipped 1"), "{summary}");
+    assert_eq!(tabs.list_tabs().len(), 1);
+
+    // Skip off: restore reopens the saved URL as a real tab
+    // through the provider.
+    host.dispatch_ui_event(&id, "skip-open", "change", "false")
+        .expect("dispatch skip off");
+    let after = host
+        .dispatch_ui_event(&id, "restore:0", "click", "")
+        .expect("dispatch restore again")
+        .expect("re-rendered");
+    let summary = after.summarize();
+    assert!(summary.contains("opened 1 tab(s)"), "{summary}");
+    assert_eq!(tabs.list_tabs().len(), 2);
+    assert_eq!(tabs.list_tabs()[1].url, "https://example.com");
+
+    // Delete removes the session.
+    let after = host
+        .dispatch_ui_event(&id, "delete:0", "click", "")
+        .expect("dispatch delete")
+        .expect("re-rendered");
+    assert!(after.summarize().contains("Deleted Session 1"));
+}

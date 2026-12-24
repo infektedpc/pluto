@@ -524,6 +524,17 @@ struct Tab {
     /// exactly once — the new tab's first fetch, never a later
     /// reload or traversal.
     pending_no_referrer: bool,
+    /// Tab context menu (Erin, 2026-12-24): pinned tabs sort
+    /// to the strip's front and wear a pin in the chip.
+    pinned: bool,
+    /// Muted state from the tab menu. No audio pipeline
+    /// reaches the shell yet, so this is the durable tab
+    /// state + chip marker the audio path will read.
+    muted: bool,
+    /// Tab group id (`Add Tab to New Group`), if grouped.
+    group: Option<u64>,
+    /// Multi-selected via `Select All Tabs` (chip check).
+    selected: bool,
 }
 
 impl Tab {
@@ -605,6 +616,10 @@ impl Tab {
             script_opened: false,
             pending_opener: None,
             pending_no_referrer: false,
+            pinned: false,
+            muted: false,
+            group: None,
+            selected: false,
         }
     }
 
@@ -1189,6 +1204,9 @@ impl DevToolsPanel {
 /// Which bookmarks-bar context menu is open, if any
 /// (bookmarks round, 2026-11-28): the generic bar menu, or the
 /// menu for one bookmark chip / folder chip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabMenuSub { Move, Share, Send, CloseMultiple }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BarContextMenu {
     /// Right-click on empty bar space (or the pencil).
@@ -1321,6 +1339,13 @@ pub struct PlutoBrowser {
     /// it, and leaves the chip menu standing. A background
     /// right-click finds it clear and opens the generic menu.
     bar_context_chip: bool,
+    /// Open tab right-click menu: strip index + open submenu.
+    tab_context_menu: Option<(usize, Option<TabMenuSub>)>,
+    /// Closed-tab stack for `Reopen Closed Tab`: (url, title).
+    closed_tabs: Vec<(String, String)>,
+    next_group_id: u64,
+    /// Split view's right pane tab id, if split is on.
+    split_tab_id: Option<u64>,
     /// The open folder dropdown, if any (bookmarks round,
     /// 2026-11-28): the id of the folder whose bookmarks are
     /// listed under the bar.
@@ -1483,6 +1508,15 @@ pub struct PlutoBrowser {
     /// `RequestResource` messages over IPC. The renderers hold
     /// no sockets and write no profile state of their own.
     broker: Arc<crate::broker::NetworkBroker>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabMenuAction {
+    NewTabRight, AddToNewGroup, ToggleSplit, Reload, ToggleMute,
+    TogglePin, ToggleUnload, Duplicate, Bookmark, MoveLeft,
+    MoveRight, MoveStart, MoveEnd, CopyLink, CopyTitle,
+    ShareEmail, SelectAll, Close, CloseDuplicates,
+    CloseLeft, CloseRight, CloseOthers, ReopenClosed,
 }
 
 #[derive(Debug, Clone)]
@@ -1915,6 +1949,16 @@ pub enum Message {
     /// Toolbar UA Switcher icon: open/close the bundled
     /// extension's dropdown.
     ToggleUaSwitcher,
+    /// Toolbar bundled-extension button (Reader Focus /
+    /// Tab Saver): load on first click, toggle popup.
+    ToggleExtension(String),
+    /// Right-click on a tab chip: open its context menu.
+    TabContextMenu(usize),
+    /// One tab-menu action (see `TabMenuAction`).
+    TabMenu(usize, TabMenuAction),
+    /// Expand/collapse a tab-menu submenu row.
+    TabMenuSubmenu(TabMenuSub),
+    CloseTabContextMenu,
     /// A user event on a widget in the open extension popup
     /// (Record 148): the extension id, widget id, event type
     /// ("click" / "change"), and new value. The shell dispatches
@@ -2235,6 +2279,14 @@ impl PlutoBrowser {
             return;
         }
         self.address_suggest.dismiss();
+        self.closed_tabs.push((
+            self.tabs[index].active_url.clone(),
+            self.tabs[index].title.clone(),
+        ));
+        if self.closed_tabs.len() > 25 { self.closed_tabs.remove(0); }
+        if self.split_tab_id == Some(self.tabs[index].id) {
+            self.split_tab_id = None;
+        }
         let mut tab = self.tabs.remove(index);
         let closed_id = tab.id;
         // Record 110: a frozen tab's disk state dies with it —
@@ -2277,6 +2329,189 @@ impl PlutoBrowser {
     /// 110): a frozen tab whose fill has not finished rising, or
     /// an unfrozen tab whose fill has not finished fading. The
     /// freeze ticker runs only while this is true.
+
+    fn restore_active_by_id(&mut self, active_id: u64) {
+        if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active_tab = i;
+        }
+        self.sync_window_title();
+    }
+
+    fn insert_tab_at(&mut self, pos: usize, url: String) {
+        self.address_suggest.dismiss();
+        if !self.tabs.is_empty() {
+            let old_id = self.tabs[self.active_tab].id;
+            self.set_tab_visible(old_id, false);
+        }
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let mut tab = Tab::new(id, url);
+        tab.javascript = self.javascript;
+        let pos = pos.min(self.tabs.len());
+        self.tabs.insert(pos, tab);
+        self.active_tab = pos;
+        self.sync_window_title();
+    }
+
+    fn duplicate_count(&self, index: usize) -> usize {
+        let url = &self.tabs[index].active_url;
+        self.tabs.iter().filter(|t| &t.active_url == url).count().saturating_sub(1)
+    }
+
+    fn close_tab_ids(&mut self, ids: Vec<u64>) {
+        for id in ids {
+            if self.tabs.len() <= 1 { break; }
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.close_tab(i);
+            }
+        }
+        self.tab_preview = None;
+    }
+
+    /// Tab right-click menu actions (Erin, 2026-12-24,
+    /// Firefox-shaped menu from her screenshot).
+    fn tab_menu_action(&mut self, index: usize, action: TabMenuAction) -> Task<Message> {
+        self.tab_context_menu = None;
+        self.tab_preview = None;
+        if index >= self.tabs.len() && action != TabMenuAction::ReopenClosed {
+            return Task::none();
+        }
+        use TabMenuAction as A;
+        match action {
+            A::NewTabRight => {
+                self.insert_tab_at(index + 1, NEW_TAB_URL.to_string());
+                return Self::focus_widget(address_input_id());
+            }
+            A::AddToNewGroup => {
+                let g = self.next_group_id;
+                self.next_group_id += 1;
+                self.tabs[index].group = Some(g);
+                self.tabs[index].status = format!("Added to new group {g}");
+            }
+            A::ToggleSplit => {
+                let id = self.tabs[index].id;
+                self.split_tab_id = if self.split_tab_id == Some(id) { None } else { Some(id) };
+            }
+            A::Reload => {
+                if self.tabs[index].frozen {
+                    self.unfreeze_tab(index);
+                } else {
+                    self.tabs[index].dead = false;
+                    self.tabs[index].crashed = false;
+                    let url = self.tabs[index].active_url.clone();
+                    self.commit_tab(index, url);
+                }
+            }
+            A::ToggleMute => {
+                self.tabs[index].muted = !self.tabs[index].muted;
+                self.tabs[index].status = if self.tabs[index].muted {
+                    "Tab muted".into()
+                } else { "Tab unmuted".into() };
+            }
+            A::TogglePin => {
+                let active_id = self.tabs[self.active_tab].id;
+                self.tabs[index].pinned = !self.tabs[index].pinned;
+                let tab = self.tabs.remove(index);
+                let pos = if tab.pinned {
+                    self.tabs.iter().take_while(|t| t.pinned).count()
+                } else {
+                    self.tabs.iter().take_while(|t| t.pinned).count()
+                };
+                self.tabs.insert(pos, tab);
+                self.restore_active_by_id(active_id);
+            }
+            A::ToggleUnload => {
+                if self.tabs[index].frozen {
+                    self.unfreeze_tab(index);
+                } else {
+                    self.freeze_tab(index);
+                }
+            }
+            A::Duplicate => {
+                let url = self.tabs[index].active_url.clone();
+                self.insert_tab_at(index + 1, url);
+            }
+            A::Bookmark => {
+                let url = self.tabs[index].active_url.clone();
+                if !url.is_empty() {
+                    let title = self.tabs[index].title.clone();
+                    let existing = self.bookmarks.bookmark(&url);
+                    self.bookmark_dialog = Some(BookmarkDialog::new(&url, &title, existing));
+                    self.menu_open = false;
+                    self.panel = None;
+                    self.close_bar_popups();
+                    return cosmic::iced::widget::operation::focus::<
+                        cosmic::Action<Message>,
+                    >("bookmark-dialog-name")
+                    .chain(cosmic::iced::widget::operation::select_all(
+                        "bookmark-dialog-name",
+                    ));
+                }
+            }
+            A::MoveLeft | A::MoveRight | A::MoveStart | A::MoveEnd => {
+                let active_id = self.tabs[self.active_tab].id;
+                let tab = self.tabs.remove(index);
+                let pos = match action {
+                    A::MoveLeft => index.saturating_sub(1),
+                    A::MoveRight => (index + 1).min(self.tabs.len()),
+                    A::MoveStart => 0,
+                    _ => self.tabs.len(),
+                };
+                self.tabs.insert(pos, tab);
+                self.restore_active_by_id(active_id);
+            }
+            A::CopyLink => {
+                let url = self.tabs[index].active_url.clone();
+                self.tabs[index].status = "Link copied".into();
+                return cosmic::iced::clipboard::write(url);
+            }
+            A::CopyTitle => {
+                let title = self.tabs[index].title.clone();
+                return cosmic::iced::clipboard::write(title);
+            }
+            A::ShareEmail => {
+                let url = self.tabs[index].active_url.clone();
+                let title = self.tabs[index].title.clone();
+                let subject = title.replace(' ', "%20");
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(format!("mailto:?subject={subject}&body={url}"))
+                    .spawn();
+            }
+            A::SelectAll => {
+                for tab in &mut self.tabs { tab.selected = true; }
+            }
+            A::Close => self.close_tab(index),
+            A::CloseDuplicates => {
+                let url = self.tabs[index].active_url.clone();
+                let keep = self.tabs[index].id;
+                let ids: Vec<u64> = self.tabs.iter()
+                    .filter(|t| t.active_url == url && t.id != keep)
+                    .map(|t| t.id).collect();
+                self.close_tab_ids(ids);
+            }
+            A::CloseLeft => {
+                let ids: Vec<u64> = self.tabs[..index].iter().map(|t| t.id).collect();
+                self.close_tab_ids(ids);
+            }
+            A::CloseRight => {
+                let ids: Vec<u64> = self.tabs[index + 1..].iter().map(|t| t.id).collect();
+                self.close_tab_ids(ids);
+            }
+            A::CloseOthers => {
+                let keep = self.tabs[index].id;
+                let ids: Vec<u64> = self.tabs.iter()
+                    .filter(|t| t.id != keep).map(|t| t.id).collect();
+                self.close_tab_ids(ids);
+            }
+            A::ReopenClosed => {
+                if let Some((url, _title)) = self.closed_tabs.pop() {
+                    self.new_tab(url);
+                }
+            }
+        }
+        Task::none()
+    }
+
     fn freeze_animating(&self) -> bool {
         self.tabs
             .iter()
@@ -2991,54 +3226,68 @@ impl PlutoBrowser {
     /// (embedded signed component, materialised to the
     /// profile dir) on first click, then toggle its dropdown.
     fn toggle_ua_switcher(&mut self) {
-        if matches!(&self.open_extension_popup, Some((id, _)) if id == "ua-switcher") {
+        self.toggle_extension("ua-switcher");
+    }
+
+    /// Toolbar bundled extension: load embedded signed
+    /// component on first click, toggle its dropdown.
+    /// Reader Focus captures the active tab on open, so
+    /// request a fresh capture before its popup renders.
+    fn toggle_extension(&mut self, ext_id: &str) {
+        if matches!(&self.open_extension_popup, Some((id, _)) if id == ext_id) {
             self.open_extension_popup = None;
             return;
         }
         let loaded = self
             .ext_host
             .as_ref()
-            .is_some_and(|host| host.loaded_ids().iter().any(|id| id == "ua-switcher"));
+            .is_some_and(|host| host.loaded_ids().iter().any(|id| id == ext_id));
         if !loaded {
-            match self.load_bundled_ua_switcher() {
-                Ok(()) => {}
-                Err(e) => {
-                    eprintln!("[pluto] UA Switcher failed to load: {e}");
-                    return;
-                }
+            if let Err(e) = self.load_bundled_extension(ext_id) {
+                eprintln!("[pluto] {ext_id} failed to load: {e}");
+                return;
             }
         }
-        let _ = self.dispatch_ext_event("ua-switcher", "refresh", "click", "");
+        self.request_ext_capture();
+        let _ = self.dispatch_ext_event(ext_id, "refresh", "click", "");
         match self.ext_host_or_create() {
-            Ok(host) => match host.popup("ua-switcher") {
+            Ok(host) => match host.popup(ext_id) {
                 Some(Ok(tree)) => {
-                    self.open_extension_popup = Some(("ua-switcher".to_string(), tree));
+                    self.open_extension_popup = Some((ext_id.to_string(), tree));
                 }
-                Some(Err(e)) => eprintln!("[pluto] UA Switcher popup malformed: {e}"),
-                None => eprintln!("[pluto] UA Switcher rendered no popup"),
+                Some(Err(e)) => eprintln!("[pluto] {ext_id} popup malformed: {e}"),
+                None => eprintln!("[pluto] {ext_id} rendered no popup"),
             },
             Err(e) => eprintln!("[pluto] extension host: {e}"),
         }
     }
 
-    fn load_bundled_ua_switcher(&mut self) -> Result<(), String> {
+    fn load_bundled_extension(&mut self, ext_id: &str) -> Result<(), String> {
         use base64::Engine as _;
+        let (manifest, encoded) = match ext_id {
+            "ua-switcher" => (
+                include_str!("../../../extensions/ua-switcher/manifest.toml"),
+                include_str!("../../../extensions/ua-switcher/extension.wasm.b64"),
+            ),
+            "reader-focus" => (
+                include_str!("../../../extensions/reader-focus/manifest.toml"),
+                include_str!("../../../extensions/reader-focus/extension.wasm.b64"),
+            ),
+            "tab-saver" => (
+                include_str!("../../../extensions/tab-saver/manifest.toml"),
+                include_str!("../../../extensions/tab-saver/extension.wasm.b64"),
+            ),
+            other => return Err(format!("unknown bundled extension {other}")),
+        };
         let dir = profile_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("extensions")
-            .join("ua-switcher");
+            .join(ext_id);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(
-            dir.join("manifest.toml"),
-            include_str!("../../../extensions/ua-switcher/manifest.toml"),
-        )
-        .map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("manifest.toml"), manifest)
+            .map_err(|e| e.to_string())?;
         let wasm = base64::engine::general_purpose::STANDARD
-            .decode(
-                include_str!("../../../extensions/ua-switcher/extension.wasm.b64")
-                    .split_whitespace()
-                    .collect::<String>(),
-            )
+            .decode(encoded.split_whitespace().collect::<String>())
             .map_err(|e| e.to_string())?;
         std::fs::write(dir.join("extension.wasm"), wasm).map_err(|e| e.to_string())?;
         self.refresh_identity_snapshot();
@@ -4068,6 +4317,171 @@ impl PlutoBrowser {
     /// `viewport::ThumbnailSlot`); a tab that never painted
     /// (opened in background, crashed, still loading) keeps the
     /// honestly labelled placeholder, never a faked screenshot.
+
+    fn tab_menu_item(
+        &self,
+        label: String,
+        message: Option<Message>,
+    ) -> Element<'_, Message> {
+        let mut button = widget::button::text(label)
+            .class(small_button_style(SmallButtonBase::Text, false))
+            .width(Length::Fill);
+        if let Some(message) = message {
+            button = button.on_press(message);
+        }
+        button.into()
+    }
+
+    /// Tab right-click menu (Erin, 2026-12-24): the
+    /// Firefox-shaped item list from her screenshot, in
+    /// Bright & Cool panel styling. Submenu rows expand
+    /// inline (Move / Share / Send to Mobile / Close
+    /// Multiple); unavailable actions render disabled,
+    /// never silently missing.
+    fn tab_context_menu_overlay(&self) -> Option<Element<'_, Message>> {
+        let (index, sub) = self.tab_context_menu?;
+        let tab = self.tabs.get(index)?;
+        use TabMenuAction as A;
+        let item = |label: &str, action: A| {
+            self.tab_menu_item(label.to_string(), Some(Message::TabMenu(index, action)))
+        };
+        let sep = || -> Element<'_, Message> {
+            widget::divider::horizontal::default().into()
+        };
+        let mut items: Vec<Element<'_, Message>> = vec![
+            item("New Tab to Right", A::NewTabRight),
+            item("Add Tab to New Group", A::AddToNewGroup),
+            item(
+                if self.split_tab_id == Some(tab.id) {
+                    "Remove Split View"
+                } else {
+                    "Add Split View"
+                },
+                A::ToggleSplit,
+            ),
+            sep(),
+            item("Reload Tab", A::Reload),
+            item(if tab.muted { "Unmute Tab" } else { "Mute Tab" }, A::ToggleMute),
+            item(if tab.pinned { "Unpin Tab" } else { "Pin Tab" }, A::TogglePin),
+            item(
+                if tab.frozen { "Load Tab" } else { "Unload Tab" },
+                A::ToggleUnload,
+            ),
+            item("Duplicate Tab", A::Duplicate),
+            sep(),
+            item("Bookmark Tab…", A::Bookmark),
+            self.tab_menu_item(
+                "Move Tab  ›".into(),
+                Some(Message::TabMenuSubmenu(TabMenuSub::Move)),
+            ),
+        ];
+        if sub == Some(TabMenuSub::Move) {
+            items.push(item("    Move Left", A::MoveLeft));
+            items.push(item("    Move Right", A::MoveRight));
+            items.push(item("    Move to Start", A::MoveStart));
+            items.push(item("    Move to End", A::MoveEnd));
+        }
+        items.push(self.tab_menu_item(
+            "Share  ›".into(),
+            Some(Message::TabMenuSubmenu(TabMenuSub::Share)),
+        ));
+        if sub == Some(TabMenuSub::Share) {
+            items.push(item("    Copy Link", A::CopyLink));
+            items.push(item("    Copy Title", A::CopyTitle));
+            items.push(item("    Share via Email", A::ShareEmail));
+        }
+        items.push(item("Select All Tabs", A::SelectAll));
+        items.push(self.tab_menu_item(
+            "Send to Mobile  ›".into(),
+            Some(Message::TabMenuSubmenu(TabMenuSub::Send)),
+        ));
+        if sub == Some(TabMenuSub::Send) {
+            items.push(self.tab_menu_item("    No paired device".into(), None));
+        }
+        items.push(sep());
+        items.push(self.tab_menu_item(
+            "Close Tab".into(),
+            (self.tabs.len() > 1).then_some(Message::TabMenu(index, A::Close)),
+        ));
+        let dupes = self.duplicate_count(index);
+        items.push(self.tab_menu_item(
+            format!("Close Duplicate Tabs ({dupes})"),
+            (dupes > 0).then_some(Message::TabMenu(index, A::CloseDuplicates)),
+        ));
+        items.push(self.tab_menu_item(
+            "Close Multiple Tabs  ›".into(),
+            Some(Message::TabMenuSubmenu(TabMenuSub::CloseMultiple)),
+        ));
+        if sub == Some(TabMenuSub::CloseMultiple) {
+            items.push(item("    Close Tabs to Left", A::CloseLeft));
+            items.push(item("    Close Tabs to Right", A::CloseRight));
+            items.push(item("    Close Other Tabs", A::CloseOthers));
+        }
+        items.push(self.tab_menu_item(
+            "Reopen Closed Tab".into(),
+            (!self.closed_tabs.is_empty())
+                .then_some(Message::TabMenu(index, A::ReopenClosed)),
+        ));
+        let width = tab_width_for(self.tabs.len(), tab_strip_width(self.window_size.0));
+        let left = (index as f32 * (width + TAB_GAP) - self.tab_scroll_offset)
+            .clamp(8.0, (self.window_size.0 - 276.0).max(8.0));
+        let panel = widget::column(items).spacing(2).padding(8);
+        let boxed = widget::container(panel)
+            .width(Length::Fixed(260.0))
+            .style(panel_container_style);
+        Some(
+            widget::column([
+                cosmic::iced::widget::space()
+                    .height(Length::Fixed(TAB_BAR_BUTTON + 4.0))
+                    .into(),
+                widget::row([
+                    cosmic::iced::widget::space()
+                        .width(Length::Fixed(left))
+                        .into(),
+                    boxed.into(),
+                    cosmic::iced::widget::space().width(Length::Fill).into(),
+                ])
+                .into(),
+            ])
+            .into(),
+        )
+    }
+
+    /// Split view's right pane: the split tab's last-good
+    /// display list (visual split; input stays with the
+    /// active/left tab). Internal pages show title + URL.
+    fn split_pane<'a>(&'a self, tab: &'a Tab) -> Element<'a, Message> {
+        if tab.kind != TabKind::Web {
+            return widget::container(
+                widget::column([
+                    widget::text(tab.title.clone()).size(16).into(),
+                    widget::text(tab.active_url.clone()).size(12).into(),
+                ])
+                .spacing(8)
+                .padding(16),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(panel_container_style)
+            .into();
+        }
+        cosmic::iced::widget::Shader::new(WebViewport {
+            clear_color: [1.0, 1.0, 1.0, 1.0],
+            display: tab.compositor.display(),
+            resources: Arc::clone(&tab.resources),
+            scroll: {
+                let (sx, sy) = tab.compositor.scroll();
+                (sx * tab.zoom, sy * tab.zoom)
+            },
+            video_dirty: Arc::clone(&tab.video_dirty),
+            thumbnail: Arc::clone(&tab.thumbnail),
+            cursor: cosmic::iced::mouse::Interaction::None,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
     fn tab_preview_overlay(&self) -> Option<Element<'_, Message>> {
         let index = self.tab_preview?;
         let tab = self.tabs.get(index)?;
@@ -4607,11 +5021,13 @@ impl PlutoBrowser {
     ) -> Element<'a, Message> {
         let active = index == self.active_tab;
         let mut row_children: Vec<Element<'_, Message>> = vec![self.favicon_element(tab)];
-        let title = if tab.frozen {
-            format!("❄ {}", tab_label(tab))
-        } else {
-            tab_label(tab)
-        };
+        let mut markers = String::new();
+        if tab.pinned { markers.push_str("📌 "); }
+        if tab.muted { markers.push_str("🔇 "); }
+        if tab.selected { markers.push_str("✓ "); }
+        if let Some(g) = tab.group { markers.push_str(&format!("●{g} ")); }
+        if tab.frozen { markers.push_str("❄ "); }
+        let title = format!("{markers}{}", tab_label(tab));
         // Record 134: the title is scheme white, not the
         // inherited theme text colour — the chip sits on the dark
         // header bar, so the site name must read white. (Same
@@ -4769,7 +5185,8 @@ impl PlutoBrowser {
         cosmic::widget::id_container(
             cosmic::iced::widget::mouse_area(element)
                 .on_enter(Message::TabPreviewHover(index))
-                .on_exit(Message::TabPreviewLeave),
+                .on_exit(Message::TabPreviewLeave)
+                .on_right_press(Message::TabContextMenu(index)),
             cosmic::iced::core::widget::Id::from(format!("pluto-tab-{}", tab.id)),
         )
         .into()
@@ -10205,6 +10622,10 @@ impl Application for PlutoBrowser {
             user_agent_override_domain: prefs.user_agent_override_domain,
             bookmarks_edit_mode: false,
             bar_context_menu: None,
+            tab_context_menu: None,
+            closed_tabs: Vec::new(),
+            next_group_id: 1,
+            split_tab_id: None,
             bar_context_chip: false,
             open_folder: None,
             folder_dialog: None,
@@ -10664,6 +11085,7 @@ impl Application for PlutoBrowser {
                 }
             }
             Message::CloseTab(index) => {
+                self.tab_context_menu = None;
                 // Record 142: closing a tab shifts every later
                 // index, so the hover preview (if any) is stale.
                 self.tab_preview = None;
@@ -10700,6 +11122,7 @@ impl Application for PlutoBrowser {
                 }
             }
             Message::SelectTab(index) => {
+                self.tab_context_menu = None;
                 // Record 142: selecting a tab moves the hover
                 // target under the cursor — clear the preview
                 // and let the next enter event re-show it.
@@ -10766,6 +11189,26 @@ impl Application for PlutoBrowser {
             }
             Message::ToggleUaSwitcher => {
                 self.toggle_ua_switcher();
+            }
+            Message::ToggleExtension(ext_id) => {
+                self.toggle_extension(&ext_id);
+            }
+            Message::TabContextMenu(index) => {
+                if index < self.tabs.len() {
+                    self.tab_preview = None;
+                    self.tab_context_menu = Some((index, None));
+                }
+            }
+            Message::TabMenuSubmenu(sub) => {
+                if let Some((_, open)) = &mut self.tab_context_menu {
+                    *open = if *open == Some(sub) { None } else { Some(sub) };
+                }
+            }
+            Message::CloseTabContextMenu => {
+                self.tab_context_menu = None;
+            }
+            Message::TabMenu(index, action) => {
+                return self.tab_menu_action(index, action);
             }
             Message::ExtUiEvent {
                 ext_id,
@@ -14197,6 +14640,16 @@ impl Application for PlutoBrowser {
             .class(icon_button_style())
             .on_press(Message::ToggleUaSwitcher)
             .into(),
+            // Reader Focus + Tab Saver bundled extensions
+            // (Erin, 2026-12-24): same popup path as UA.
+            widget::button::text("Reader")
+                .class(icon_button_style())
+                .on_press(Message::ToggleExtension("reader-focus".to_string()))
+                .into(),
+            widget::button::text("Tabs")
+                .class(icon_button_style())
+                .on_press(Message::ToggleExtension("tab-saver".to_string()))
+                .into(),
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/open-menu-symbolic.svg"
             )))
@@ -14283,6 +14736,21 @@ impl Application for PlutoBrowser {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+        };
+
+        let content: Element<'_, Message> = match self
+            .split_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+        {
+            Some(split) if !self.canvas_open => widget::row([
+                content,
+                widget::divider::vertical::default().into(),
+                self.split_pane(split),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            _ => content,
         };
 
         // Firefox-style status overlay (Erin, 2026-12-18): no
@@ -14433,6 +14901,20 @@ impl Application for PlutoBrowser {
         // Record 142: the tab preview popup rides on top of
         // everything — it is transient hover UI, above the
         // folder popup and the dialogs.
+        if self.tab_context_menu.is_some() {
+            layers.push(
+                cosmic::iced::widget::mouse_area(
+                    widget::container(widget::text(""))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+                .on_press(Message::CloseTabContextMenu)
+                .into(),
+            );
+            if let Some(menu) = self.tab_context_menu_overlay() {
+                layers.push(menu);
+            }
+        }
         if let Some(preview) = self.tab_preview_overlay() {
             layers.push(preview);
         }
@@ -19991,6 +20473,69 @@ mod tests {
         let _ = app.update(Message::BarHideBookmarksBar);
         assert!(!app.show_bookmarks_bar);
         assert!(app.bar_context_menu.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+
+    #[test]
+    fn tab_context_menu_actions_work() {
+        let (dir, home, mut app) = test_shell("tab-menu");
+        let _ = app.update(Message::NewTab);
+        let _ = app.update(Message::NewTab);
+        assert_eq!(app.tabs.len(), 3);
+        // Menu opens + overlay builds, submenu expands.
+        let _ = app.update(Message::TabContextMenu(0));
+        assert!(app.tab_context_menu_overlay().is_some());
+        let _ = app.update(Message::TabMenuSubmenu(TabMenuSub::Move));
+        assert!(app.tab_context_menu_overlay().is_some());
+        // New tab to right inserts at index 1 and selects it.
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::NewTabRight));
+        assert_eq!(app.tabs.len(), 4);
+        assert_eq!(app.active_tab, 1);
+        assert!(app.tabs[1].is_new_tab());
+        // Group, mute, split, select-all state.
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::AddToNewGroup));
+        assert_eq!(app.tabs[0].group, Some(1));
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::ToggleMute));
+        assert!(app.tabs[0].muted);
+        let first_id = app.tabs[0].id;
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::ToggleSplit));
+        assert_eq!(app.split_tab_id, Some(first_id));
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::SelectAll));
+        assert!(app.tabs.iter().all(|t| t.selected));
+        // Pin moves tab to front; duplicate inserts a copy.
+        let _ = app.update(Message::TabMenu(2, TabMenuAction::TogglePin));
+        assert!(app.tabs[0].pinned);
+        let before = app.tabs.len();
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::Duplicate));
+        assert_eq!(app.tabs.len(), before + 1);
+        assert_eq!(app.tabs[0].active_url, app.tabs[1].active_url);
+        // Close duplicates keeps one, reopen restores one.
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::CloseDuplicates));
+        assert_eq!(app.duplicate_count(0), 0);
+        let closed = app.tabs.len();
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::ReopenClosed));
+        assert_eq!(app.tabs.len(), closed + 1);
+        // Move end + close others leaves one tab.
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::MoveEnd));
+        let _ = app.update(Message::TabMenu(0, TabMenuAction::CloseOthers));
+        assert_eq!(app.tabs.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        restore_test_home(home);
+    }
+
+    #[test]
+    fn toolbar_extensions_toggle_popups() {
+        let (dir, home, mut app) = test_shell("toolbar-ext");
+        for id in ["reader-focus", "tab-saver"] {
+            let _ = app.update(Message::ToggleExtension(id.to_string()));
+            let (open, _) = app.open_extension_popup.as_ref()
+                .unwrap_or_else(|| panic!("{id} popup opens"));
+            assert_eq!(open, id);
+            let _ = app.update(Message::ToggleExtension(id.to_string()));
+            assert!(app.open_extension_popup.is_none(), "{id} toggles closed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
         restore_test_home(home);
     }
