@@ -28,7 +28,7 @@ use pluto_css::{
 use pluto_html::Dom;
 use pluto_layout::{
     BackgroundPosition, BackgroundRepeat, BackgroundSize, ColumnRuleGeometry, Dim, LayoutBox,
-    LayoutTree, ObjectFit, SvgCanvasKind, Visibility,
+    LayoutTree, ObjectFit, PositionKind, SvgCanvasKind, Visibility,
 };
 
 use crate::canvas::canvas_blob_id;
@@ -1491,13 +1491,21 @@ impl DisplayList {
     ) -> (Self, Vec<(ResourceId, Resource)>) {
         let mut list = Self::new();
         let mut new_blobs: Vec<(ResourceId, Resource)> = Vec::new();
+        // Canvas background, alpha preserved: item 0 is
+        // always the canvas fill (renderer scroll-glue and
+        // max-scroll derivation rely on it), but a
+        // transparent canvas now carries alpha 0 instead of
+        // opaque white — alpha blending paints nothing, so
+        // an iframe composites over the embedder page
+        // (Google ogs popover card) and a top-level page
+        // shows the renderer's white clear.
         let bg = layout.canvas_background;
         list.0.push(DisplayItem::FillRect {
             x: 0.0,
             y: 0.0,
             width: layout.viewport.0,
             height: layout.viewport.1,
-            color: rgba(bg),
+            color: bg,
         });
         let boxes = layout.boxes();
         let order = layout.paint_order();
@@ -1618,9 +1626,59 @@ impl DisplayList {
             |bi: usize| -> Vec<([f32; 4], Option<ResolvedCorners>, Option<ResolvedClipShape>)> {
                 let mut chain: Vec<([f32; 4], Option<ResolvedCorners>, Option<ResolvedClipShape>)> =
                     Vec::new();
+                // Containing-block clip escape: an absolutely
+                // positioned box is clipped only by ancestors
+                // at or above its containing block, and a
+                // viewport-fixed box by no ancestor at all.
+                // Walking every ancestor here re-added the
+                // overflow:hidden header clip layout had
+                // already restarted away from, so Google's
+                // fixed/absolute popovers painted clipped to
+                // the header strip. `seeking` is the kind of
+                // containing block still being looked for
+                // above the last absolute/fixed box passed:
+                // ancestors below it contribute no clip.
+                #[derive(Clone, Copy, PartialEq)]
+                enum Seek { None, Absolute, Fixed }
+                let mut seeking = Seek::None;
                 let mut cur = Some(bi);
                 while let Some(i) = cur {
                     let bx = &boxes[i];
+                    // Text leaves clone the parent style: their
+                    // position is the parent element's, and the
+                    // parent box itself is next in the walk, so
+                    // only real element boxes move the state.
+                    if bx.dom.is_some() {
+                        match seeking {
+                            Seek::Absolute => {
+                                // Containing block for absolute:
+                                // nearest positioned or transformed
+                                // ancestor. Below it: no clip.
+                                let is_cb = bx.style.position
+                                    != PositionKind::Static
+                                    || bx.style.is_transform_containing_block();
+                                if !is_cb {
+                                    cur = bx.parent
+                                        .and_then(|p| by_dom.get(&p).copied());
+                                    continue;
+                                }
+                                seeking = Seek::None;
+                            }
+                            Seek::Fixed => {
+                                // Containing block for fixed: a
+                                // transformed ancestor only;
+                                // otherwise the viewport, and no
+                                // ancestor clip applies.
+                                if !bx.style.is_transform_containing_block() {
+                                    cur = bx.parent
+                                        .and_then(|p| by_dom.get(&p).copied());
+                                    continue;
+                                }
+                                seeking = Seek::None;
+                            }
+                            Seek::None => {}
+                        }
+                    }
                     if empty_clip[i] {
                         // A degenerate `path()` clips to nothing: the
                         // entry is an empty rect, which the renderer
@@ -1646,6 +1704,25 @@ impl DisplayList {
                         let entry = (c, bx.clip_radii, None);
                         if chain.last() != Some(&entry) {
                             chain.push(entry);
+                        }
+                    }
+                    if bx.dom.is_some() {
+                        // Passing an absolute/fixed box: above
+                        // it, only its containing block's clip
+                        // chain applies (see `seeking` above).
+                        // A viewport-fixed box's containing
+                        // block is the viewport even though
+                        // ancestors above may be positioned.
+                        if bx.is_viewport_fixed {
+                            seeking = Seek::Fixed;
+                        } else if bx.style.position
+                            == PositionKind::Absolute
+                        {
+                            seeking = Seek::Absolute;
+                        } else if bx.style.position
+                            == PositionKind::Fixed
+                        {
+                            seeking = Seek::Fixed;
                         }
                     }
                     cur = bx.parent.and_then(|p| by_dom.get(&p).copied());
@@ -2742,10 +2819,13 @@ impl DisplayList {
     /// the safe invalidation.
     pub fn apply_compositing_update(&mut self, updates: &[CompositedUpdate]) -> usize {
         let mut patched = 0;
+        let mut max_delta = (0.0f32, 0.0f32);
         for update in updates {
             for item in self.0.iter_mut() {
                 match item {
                     DisplayItem::PushTransform { id, matrix } if *id == update.id => {
+                        max_delta.0 = max_delta.0.max((update.matrix.e - matrix.e).abs());
+                        max_delta.1 = max_delta.1.max((update.matrix.f - matrix.f).abs());
                         *matrix = update.matrix;
                         patched += 1;
                     }
@@ -2759,25 +2839,36 @@ impl DisplayList {
         }
         if patched > 0 {
             self.bump_generation();
-            // The old damage no longer bounds the moved content —
-            // its old position is not recoverable from the patched
-            // list — so invalidate the whole canvas: old damage
-            // union item 0 (the canvas fill, i.e. the viewport).
-            // A built list's damage already covers the canvas, so
-            // this is a no-op there; it matters when the list's
-            // damage was ever narrowed.
-            let canvas = self.0.first().and_then(|i| i.bounds());
-            self.1 = Some(match (self.1, canvas) {
-                (Some(old), Some(c)) => old.union_rect(c),
-                (Some(old), None) => old,
-                (None, Some(c)) => DamageRect {
-                    x: c[0],
-                    y: c[1],
-                    width: c[2],
-                    height: c[3],
-                },
-                (None, None) => return patched,
-            });
+            // The old damage no longer bounds the moved content.
+            // A built list's damage already covers the viewport,
+            // so this is a no-op there; when damage was narrowed,
+            // expand to every item's bounds inflated by the
+            // transform delta (old and new positions). Item 0 is
+            // no longer assumed to be an opaque canvas fill — a
+            // transparent-canvas document emits none.
+            let mut damage = self.1;
+            for item in &self.0 {
+                if let Some(b) = item.bounds() {
+                    let inflated = [
+                        b[0] - max_delta.0,
+                        b[1] - max_delta.1,
+                        b[2] + 2.0 * max_delta.0,
+                        b[3] + 2.0 * max_delta.1,
+                    ];
+                    damage = Some(match damage {
+                        Some(old) => old.union_rect(inflated),
+                        None => DamageRect {
+                            x: inflated[0],
+                            y: inflated[1],
+                            width: inflated[2],
+                            height: inflated[3],
+                        },
+                    });
+                }
+            }
+            if damage.is_some() {
+                self.1 = damage;
+            }
         }
         patched
     }
@@ -3970,23 +4061,21 @@ mod tests {
     }
 
     #[test]
-    fn empty_document_is_white_canvas() {
-        // An empty page still paints its canvas: a browser's default
-        // canvas is white, not transparent.
+    fn empty_document_is_transparent_canvas() {
+        // An empty page emits no canvas fill: the canvas is
+        // transparent (iframe compositing), and top-level the
+        // renderer's white clear shows through.
         let dom = parse_html("<html><head></head><body></body></html>");
         let sheet = Stylesheet::parse("");
         let tree =
             LayoutTree::build(&dom, &sheet, 800.0, 600.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
+        assert_eq!(tree.canvas_background[3], 0.0);
         assert_eq!(list.0.len(), 1);
         assert!(matches!(
             list.0[0],
-            DisplayItem::FillRect {
-                width: 800.0,
-                height: 600.0,
-                color: [1.0, 1.0, 1.0, 1.0],
-                ..
-            }
+            DisplayItem::FillRect { width: 800.0, height: 600.0, color, .. }
+            if color[3] == 0.0
         ));
     }
 
@@ -4390,17 +4479,18 @@ mod tests {
         let tree =
             LayoutTree::build(&dom, &sheet, 1024.0, 768.0, Theme::Light).expect("layout builds");
         let list = DisplayList::build(&tree);
-        // White canvas first, then the paragraph glyphs. The script
-        // tag contributes nothing: it is an element, not text.
+        // Transparent canvas fill first, then the paragraph
+        // glyphs. The script tag contributes nothing: it is an
+        // element, not text.
         assert_eq!(list.0.len(), 2);
         assert!(matches!(
             list.0[0],
             DisplayItem::FillRect {
                 width: 1024.0,
                 height: 768.0,
-                color: [1.0, 1.0, 1.0, 1.0],
+                color,
                 ..
-            }
+            } if color[3] == 0.0
         ));
         let glyph_total: usize = list.0.iter().fold(0, |acc, item| match item {
             DisplayItem::Glyphs { glyphs, .. } => acc + glyphs.len(),
@@ -4502,19 +4592,19 @@ mod tests {
                 })
                 .collect()
         };
-        // Transparent overlay: only the white canvas rect.
+        // Transparent overlay: only the transparent canvas.
         let (_, _, list) = build_list(
             r#"<div class="overlay"></div>"#,
             ".overlay { width: 800px; height: 600px; background-color: rgba(0, 0, 0, 0); }",
         );
-        assert_eq!(rects(&list), vec![[1.0, 1.0, 1.0, 1.0]]);
+        assert_eq!(rects(&list), vec![[0.0, 0.0, 0.0, 0.0]]);
         // Translucent backdrop: alpha survives to the item.
         let (_, _, list) = build_list(
             r#"<div class="overlay"></div>"#,
             ".overlay { width: 800px; height: 600px; background-color: rgba(0, 0, 0, 0.4); }",
         );
         let r = rects(&list);
-        assert_eq!(r.len(), 2, "canvas + backdrop: {r:?}");
+        assert_eq!(r.len(), 2, "transparent canvas + backdrop: {r:?}");
         assert_eq!(r[1], [0.0, 0.0, 0.0, 0.4]);
         // Composited pixel over white is grey, never black.
         let pixel = r[1][0] * r[1][3] + 1.0 * (1.0 - r[1][3]);
@@ -4524,7 +4614,7 @@ mod tests {
             r#"<div class="overlay"></div>"#,
             ".overlay { width: 800px; height: 600px; background: transparent; }",
         );
-        assert_eq!(rects(&list), vec![[1.0, 1.0, 1.0, 1.0]]);
+        assert_eq!(rects(&list), vec![[0.0, 0.0, 0.0, 0.0]]);
         // Opaque still opaque.
         let (_, _, list) = build_list(
             r#"<div class="overlay"></div>"#,
@@ -5087,12 +5177,12 @@ mod tests {
         assert_eq!(
             list.1,
             Some(DamageRect {
-                x: 0.0,
+                x: -20.0,
                 y: 0.0,
-                width: 800.0,
+                width: 840.0,
                 height: 600.0,
             }),
-            "damage expands to the canvas"
+            "damage expands to item bounds inflated by the transform delta"
         );
         // An unknown id patches nothing and leaves the list alone.
         let before = list.clone();
@@ -5182,6 +5272,90 @@ mod tests {
         assert_eq!(back, list, "round-trip must be lossless");
         back.validate(&ResourceTable::new())
             .expect("decoded list validates");
+    }
+
+    #[test]
+    fn transparent_canvas_fill_is_alpha_zero() {
+        // Google ogs popover shape: iframe document with a
+        // transparent body and a floating card. The display
+        // list must contain no opaque viewport fill, or the
+        // splice paints a white slab over the embedder.
+        let (_dom, tree, list) = build_list(
+            r#"<div class="card"></div>"#,
+            "body { background: transparent; } \
+             .card { width: 200px; height: 100px; background-color: #ffffff; }",
+        );
+        assert_eq!(tree.canvas_background[3], 0.0, "canvas transparent");
+        assert!(
+            !list.0.iter().any(|i| matches!(
+                i,
+                DisplayItem::FillRect { width, height, color, .. }
+                if *width == 800.0 && *height == 600.0 && color[3] > 0.0
+            )),
+            "no opaque viewport fill: {:?}",
+            list.0
+        );
+        // Body background still propagates to the canvas
+        // when html is transparent, with alpha kept.
+        let (_dom, tree, list) = build_list(
+            r#"<div></div>"#,
+            "html { background: transparent; } \
+             body { background-color: rgba(255, 0, 0, 0.5); }",
+        );
+        assert_eq!(tree.canvas_background, [1.0, 0.0, 0.0, 0.5]);
+        assert!(matches!(
+            list.0.first(),
+            Some(DisplayItem::FillRect { color, .. }) if *color == [1.0, 0.0, 0.0, 0.5]
+        ));
+    }
+
+    #[test]
+    fn fixed_and_absolute_popovers_escape_header_clip() {
+        // Google header shape: overflow:hidden strip, popover
+        // fixed/absolute extending below it. Neither may be
+        // clipped to the 60px strip: fixed's containing block
+        // is the viewport, absolute's is the positioned body
+        // ancestor above the strip.
+        for position in ["fixed", "absolute"] {
+            let css = format!(
+                "body {{ position: relative; margin: 0; }} \
+                 .strip {{ height: 60px; overflow: hidden; }} \
+                 .pop {{ position: {position}; top: 60px; right: 16px; \
+                         width: 200px; height: 300px; z-index: 991; \
+                         background-color: #ff0000; }}"
+            );
+            let (_dom, _tree, list) = build_list(
+                r#"<div class="strip"><div class="pop"></div></div>"#,
+                &css,
+            );
+            let red = list
+                .0
+                .iter()
+                .position(|i| {
+                    matches!(i, DisplayItem::FillRect { color, .. }
+                        if *color == [1.0, 0.0, 0.0, 1.0])
+                })
+                .expect("popover background rect");
+            // No clip active at the popover rect may be the
+            // 60px strip (height 60) — that clip would cut
+            // the popover off at the header's bottom edge.
+            let mut clip_stack: Vec<f32> = Vec::new();
+            for item in &list.0[..=red] {
+                match item {
+                    DisplayItem::PushClip { height, .. } => {
+                        clip_stack.push(*height)
+                    }
+                    DisplayItem::PopClip => {
+                        clip_stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                !clip_stack.iter().any(|h| *h <= 60.0),
+                "{position} popover clipped to header strip: {clip_stack:?}"
+            );
+        }
     }
 
     #[test]

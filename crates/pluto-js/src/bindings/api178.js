@@ -16,6 +16,33 @@
   'use strict';
   const G = globalThis;
   const realm = G.__pluto_realm || 'page';
+  // Google's Wiz/One Google Bar swallows errors into
+  // window._DumpException; wrap the assignment so each
+  // dumped error also reaches the console drain, then
+  // call through unchanged (tok-js prelude mirrors).
+  if (realm === 'page') {
+    let dumpHandler = undefined;
+    try {
+      Object.defineProperty(G, '_DumpException', {
+        enumerable: true, configurable: true,
+        get: () => dumpHandler,
+        set: (fn) => {
+          if (typeof fn !== 'function') { dumpHandler = fn; return; }
+          const original = fn;
+          dumpHandler = function (error) {
+            try {
+              const msg = error && error.message
+                ? String(error.message) : String(error);
+              const stack = error && error.stack
+                ? ' ' + String(error.stack) : '';
+              console.error('[pluto] _DumpException: ' + msg + stack);
+            } catch (e) { /* logging never breaks the handler */ }
+            return original.apply(this, arguments);
+          };
+        },
+      });
+    } catch (e) { /* frozen global: leave absent */ }
+  }
   const def = (obj, name, value) => {
     if (obj && !(name in obj)) {
       try {
@@ -3822,6 +3849,12 @@
       defGet(Iframe.prototype, 'contentWindow', function () {
         let proxy = frameWindows.get(this);
         if (proxy) return proxy;
+        // Connected iframe: browsing context exists
+        // synchronously (initial about:blank), even
+        // before the child frame spawns — Google's
+        // ogs popover reaches for contentWindow
+        // immediately on append.
+        if (!this.isConnected) return null;
         if (!G.__pluto_frame_window_for) return null;
         proxy = G.__pluto_frame_window_for(this);
         if (!proxy) return null;
@@ -3833,8 +3866,25 @@
         frameWindows.set(this, proxy);
         return proxy;
       });
-      defGet(Iframe.prototype, 'contentDocument',
-        function () { return null; });
+      const frameDocuments = new WeakMap();
+      defGet(Iframe.prototype, 'contentDocument', function () {
+        // Initial about:blank document, synchronously
+        // available same-origin (mirrors tok-js realm
+        // document); cross-origin live frames stay null
+        // in this engine.
+        if (!this.isConnected) return null;
+        if (G.__pluto_frame_same_origin &&
+            !G.__pluto_frame_same_origin(this)) return null;
+        let doc = frameDocuments.get(this);
+        if (!doc) {
+          const cw = this.contentWindow;
+          doc = { defaultView: cw };
+          Object.defineProperty(doc, Symbol.toStringTag,
+            { value: 'HTMLDocument' });
+          frameDocuments.set(this, doc);
+        }
+        return doc;
+      });
     }
     const Canvas = G.HTMLCanvasElement;
     if (Canvas && Canvas.prototype) {

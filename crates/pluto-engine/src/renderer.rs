@@ -3084,6 +3084,13 @@ struct TabState {
     hover_frame: Option<NodeId>,
     staged_parent_messages: Vec<(String,String,String,bool)>,
     staged_top_navigations: Vec<String>,
+    /// postMessage / location writes addressed to an iframe
+    /// whose child frame has not spawned yet (contentWindow
+    /// exists synchronously on append; spawn is async on
+    /// sync_frames). Queued per node, flushed in spawn_frame
+    /// behind the initial context/navigation commands.
+    queued_frame_messages: Vec<(NodeId,String,String,String)>,
+    queued_frame_navigations: Vec<(NodeId,String)>,
     parent_nav_epoch: Arc<std::sync::atomic::AtomicU64>,
     frame_download_routes: HashMap<u64, NodeId>,
     frame_websocket_routes: HashMap<u64, NodeId>,
@@ -3424,6 +3431,7 @@ impl TabState {
             next_frame_id: 1, next_frame_resource_id: 0x8000_0000,
             focused_frame: None, hover_frame: None,
             staged_parent_messages: Vec::new(), staged_top_navigations: Vec::new(),
+            queued_frame_messages: Vec::new(), queued_frame_navigations: Vec::new(),
             parent_nav_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             frame_download_routes: HashMap::new(), frame_websocket_routes: HashMap::new(), frame_open_routes: HashMap::new(),
             pending_srcdoc: None, frame_allow: String::new(), frame_name: String::new(),
@@ -11431,15 +11439,25 @@ fn drain_frame_host_requests(state: &mut TabState) {
         let mut host=state.host.lock().unwrap();
         (host.take_pending_frame_messages(),host.take_pending_parent_messages(),host.take_pending_frame_navigations(),host.take_pending_top_navigations())
     };
-    for (node,data_json,target_origin,source_origin) in messages {
+    for (node,data_json,target_origin,_claimed_source_origin) in messages {
+        // Stamp the authoritative sender origin: the JS-side
+        // claim can be stale across a redirect, and the
+        // receiver's origin check (Google's ogs handshake)
+        // compares e.origin exactly.
+        let source_origin=state.document_origin.clone();
         if let Some(frame)=state.frames.get(&node) { let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::FramePostMessage{data_json,target_origin,source_origin,source_is_parent:true})); }
+        else { state.queued_frame_messages.push((node,data_json,target_origin,source_origin)); }
     }
-    for (node,url) in navigations { navigate_frame(state,node,url,true); }
+    for (node,url) in navigations {
+        if state.frames.contains_key(&node) { navigate_frame(state,node,url,true); }
+        else { state.queued_frame_navigations.push((node,url)); }
+    }
     state.staged_parent_messages.extend(parent_messages);
     state.staged_top_navigations.extend(top_navigations);
 }
 async fn drain_staged_frame_requests(state: &mut TabState, events: &tokio::sync::mpsc::Sender<RendererToBrowser>) {
-    for (data_json,target_origin,source_origin,to_top) in std::mem::take(&mut state.staged_parent_messages) {
+    for (data_json,target_origin,_claimed_source_origin,to_top) in std::mem::take(&mut state.staged_parent_messages) {
+        let source_origin=state.document_origin.clone();
         if state.frame_context.is_some() {
             let _=emit_tab(events,RendererToBrowser::FramePostMessage{data_json,target_origin,source_origin,to_top}).await;
         } else { eprintln!("[pluto] parent postMessage at top level dropped"); }
@@ -11652,6 +11670,16 @@ fn spawn_frame(state: &mut TabState, spec: crate::frames::FrameSpec, rect: Optio
         let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::SetTheme{dark:state.theme==Theme::Dark}));
     }
     navigate_frame_source(state,spec.node,&spec);
+    // Flush anything addressed to this frame's
+    // contentWindow before it spawned (posted to the
+    // initial about:blank browsing context): messages
+    // first, then location writes, each in posted order.
+    let queued_messages:Vec<_>=state.queued_frame_messages.extract_if(..,|(node,..)|*node==spec.node).collect();
+    for (_,data_json,target_origin,source_origin) in queued_messages {
+        if let Some(frame)=state.frames.get(&spec.node) { let _=frame.cmd_tx.send(FrameCmd::Browser(BrowserToRenderer::FramePostMessage{data_json,target_origin,source_origin,source_is_parent:true})); }
+    }
+    let queued_navigations:Vec<_>=state.queued_frame_navigations.extract_if(..,|(node,_)|*node==spec.node).collect();
+    for (_,url) in queued_navigations { navigate_frame(state,spec.node,url,true); }
 }
 #[allow(dead_code)]
 struct FrameDriverConfig{
@@ -11811,7 +11839,15 @@ async fn handle_frame_event(state:&mut TabState, events:&tokio::sync::mpsc::Send
             if let Some(frame)=state.frames.get_mut(&node){frame.pending_resources.push((remapped,resource));}
             if let Some(display)=state.last_display.clone(){submit_if_changed(state,events,display).await;}
         }
-        RendererToBrowser::FramePostMessage{data_json,target_origin,source_origin,to_top}=>{
+        RendererToBrowser::FramePostMessage{data_json,target_origin,source_origin:_claimed_source_origin,to_top}=>{
+            // Authoritative e.origin: the frame's committed
+            // document origin as tracked here, not the
+            // child JS claim (stale across redirects).
+            // A to_top relay keeps the claimed origin: the
+            // intermediate parent already stamped it from
+            // its own frame record, and the sender may be
+            // a grandchild this level cannot name.
+            let source_origin=if to_top { _claimed_source_origin } else { state.frames.get(&node).map(|f|f.origin.clone()).unwrap_or_else(||"null".to_string()) };
             if to_top && state.frame_context.is_some() {
                 let _=emit_tab(events,RendererToBrowser::FramePostMessage{data_json,target_origin,source_origin,to_top:true}).await;
             } else if crate::frames::target_origin_allows(&target_origin,&state.document_origin) {
@@ -12284,9 +12320,9 @@ mod tests {
                         height,
                         color
                     } if *x == 0.0 && *y == 0.0 && *width == vw && *height == vh
-                        && *color == [1.0, 1.0, 1.0, 1.0]
+                        && color[3] == 0.0
                 ),
-                "blank page background is one full-viewport white fill: {list:?}"
+                "blank page background is one full-viewport transparent canvas fill: {list:?}"
             );
         }
         browser

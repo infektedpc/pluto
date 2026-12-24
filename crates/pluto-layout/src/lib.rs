@@ -2552,6 +2552,23 @@ pub fn is_stacking_context(style: &ComputedStyle, is_flex_or_grid_item: bool) ->
     if !style.backdrop_filter.is_empty() {
         return true;
     }
+    // position: fixed/sticky always create a stacking
+    // context (CSS Position 3): without this, a negative
+    // z-index child of a fixed popover (Google's ogs
+    // card/shadow layers) escapes behind the page, and
+    // the popover's own z-index:auto grouping is wrong.
+    if matches!(style.position, PositionKind::Fixed | PositionKind::Sticky) {
+        return true;
+    }
+    if style.isolation == Isolation::Isolate {
+        return true;
+    }
+    if style.mix_blend_mode != BlendMode::Normal {
+        return true;
+    }
+    if style.clip_path.is_some() || style.mask_image.is_some() {
+        return true;
+    }
     false
 }
 
@@ -3563,11 +3580,17 @@ pub struct LayoutTree {
     /// change is always a full rebuild — the tab thread passes
     /// `incremental: false` for `SetZoom`).
     pub zoom: f32,
-    /// Canvas background: the html element's background, else the body's
-    /// (CSS canvas rule), else white — a browser's canvas defaults to
-    /// white when neither element sets one. Painted over the whole
-    /// viewport by the display list, not just the element's box.
-    pub canvas_background: [u8; 3],
+    /// Canvas background as straight RGBA: the html element's
+    /// background, else the body's (CSS canvas rule). Alpha is
+    /// preserved — a document with no html/body background has a
+    /// TRANSPARENT canvas (alpha 0), which is what lets an
+    /// iframe's card float over the embedder page
+    /// (allowtransparency / transparent body, Google's ogs
+    /// popovers). Top-level, the renderer's white clear shows
+    /// through, so pages still look white by default. Painted
+    /// over the whole viewport by the display list when
+    /// alpha > 0, not just the element's box.
+    pub canvas_background: [f32; 4],
     /// Per-node style data (computed style + hint/damage/flags).
     pub node_styles: SparseSecondaryMap<DomId, NodeStyle>,
     /// The per-element matched-rule cache (Round 1, record 86):
@@ -3788,7 +3811,7 @@ impl LayoutTree {
             boxes: Vec::new(),
             viewport: (0.0, 0.0),
             zoom: 1.0,
-            canvas_background: [255, 255, 255],
+            canvas_background: [0.0, 0.0, 0.0, 0.0],
             node_styles: SparseSecondaryMap::new(),
             matched_cache: MatchedCache::default(),
             pseudo_styles: HashMap::new(),
@@ -4077,7 +4100,7 @@ impl LayoutTree {
             boxes: Vec::new(),
             viewport: (viewport_width, viewport_height),
             zoom,
-            canvas_background: [255, 255, 255],
+            canvas_background: [0.0, 0.0, 0.0, 0.0],
             node_styles,
             matched_cache,
             pseudo_styles: pseudos,
@@ -4123,7 +4146,7 @@ impl LayoutTree {
             .and_then(|r| find_element(dom, r, "body"))
             .and_then(|body_id| tree.boxes.iter().find(|b| b.dom == Some(body_id)))
             .and_then(|b| b.style.background.map(|bg| (bg, b.style.background_alpha)));
-        tree.canvas_background = canvas_composite(html_bg.or(body_bg));
+        tree.canvas_background = canvas_composite(html_bg, body_bg);
         Ok(tree)
     }
 
@@ -5774,6 +5797,8 @@ impl LayoutTree {
             None,
             None,
             None,
+            (None, None, None),
+            (None, None, None),
             None,
             self.viewport,
             self.root_font_size,
@@ -13666,6 +13691,17 @@ fn collect_boxes(
     parent_clip: Option<[f32; 4]>,
     parent_clip_radii: Option<ResolvedCorners>,
     parent_clip_source: Option<TaffyId>,
+    // Accumulated clip at the nearest containing-block
+    // ancestor for absolutely positioned descendants
+    // (positioned or transform-containing-block), and at
+    // the nearest transform containing block for fixed
+    // descendants. An absolute/fixed box is clipped only
+    // by ancestors at or above its containing block —
+    // overflow:hidden wrappers between it and the
+    // containing block do not clip it (Google popovers
+    // inside the header strip).
+    cb_clip: (Option<[f32; 4]>, Option<ResolvedCorners>, Option<TaffyId>),
+    fixed_cb_clip: (Option<[f32; 4]>, Option<ResolvedCorners>, Option<TaffyId>),
     parent_scroll_ancestor: Option<DomId>,
     viewport: (f32, f32),
     root_font_size: f32,
@@ -13822,6 +13858,10 @@ fn collect_boxes(
     // its descendants — the clip chain restarts here.
     let (parent_clip, parent_clip_radii, parent_clip_source) = if is_viewport_fixed {
         (None, None, None)
+    } else if m.dom.is_some() && m.style.position == PositionKind::Absolute {
+        cb_clip
+    } else if m.dom.is_some() && m.style.position == PositionKind::Fixed {
+        fixed_cb_clip
     } else {
         (parent_clip, parent_clip_radii, parent_clip_source)
     };
@@ -14075,6 +14115,19 @@ fn collect_boxes(
             clip,
             clip_radii,
             clip_source,
+            if m.dom.is_some()
+                && (m.style.position != PositionKind::Static
+                    || m.style.is_transform_containing_block())
+            {
+                (clip, clip_radii, clip_source)
+            } else {
+                cb_clip
+            },
+            if m.dom.is_some() && m.style.is_transform_containing_block() {
+                (clip, clip_radii, clip_source)
+            } else {
+                fixed_cb_clip
+            },
             scroll_ancestor,
             viewport,
             root_font_size,
@@ -16130,20 +16183,32 @@ fn flags_for_selector_into(sel: &Selector, flags: &mut SelectorFlags) {
 /// keep the cloned parent's values). Shared by `resolve_style`
 /// (real elements) and `resolve_pseudo_style` (::before/::after,
 /// which inherit from their originating element).
-/// Canvas colour from an html/body background with alpha:
-/// composite over the default white canvas; fully transparent
-/// (or absent) stays white — never opaque black.
-pub(crate) fn canvas_composite(bg: Option<([u8; 3], f32)>) -> [u8; 3] {
+/// Canvas colour from html/body backgrounds with alpha, as
+/// straight RGBA. Propagation rule: the html element's
+/// background paints the canvas; only when html's is
+/// transparent/absent does the body's propagate. Neither
+/// set (or both transparent) = transparent canvas — an
+/// iframe then composites over the embedder, and top-level
+/// the renderer's white clear shows through. Previously
+/// this composited over white and always emitted an opaque
+/// viewport fill, so every iframe painted a white slab
+/// over the parent page (Google apps/account popovers).
+pub(crate) fn canvas_composite(
+    html_bg: Option<([u8; 3], f32)>,
+    body_bg: Option<([u8; 3], f32)>,
+) -> [f32; 4] {
+    let bg = match html_bg {
+        Some((_, a)) if a > 0.0 => html_bg,
+        _ => body_bg,
+    };
     match bg {
-        Some((c, a)) if a > 0.0 => {
-            let a = a.clamp(0.0, 1.0);
-            [
-                (c[0] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
-                (c[1] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
-                (c[2] as f32 * a + 255.0 * (1.0 - a)).round() as u8,
-            ]
-        }
-        _ => [255, 255, 255],
+        Some((c, a)) if a > 0.0 => [
+            c[0] as f32 / 255.0,
+            c[1] as f32 / 255.0,
+            c[2] as f32 / 255.0,
+            a.clamp(0.0, 1.0),
+        ],
+        _ => [0.0, 0.0, 0.0, 0.0],
     }
 }
 

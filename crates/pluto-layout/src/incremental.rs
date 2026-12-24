@@ -2624,7 +2624,7 @@ impl LayoutTree {
     }
 
     /// Canvas background: the html element's background, else the
-    /// body's, else white — the same rule `build` uses, re-run after
+    /// body's, else transparent — the same rule `build` uses, re-run after
     /// a re-collect so a paint-only change to either is honoured.
     fn refresh_canvas_background(&mut self, dom: &Dom) {
         let html_bg = self
@@ -2636,7 +2636,7 @@ impl LayoutTree {
             .and_then(|r| find_element(dom, r, "body"))
             .and_then(|body_id| self.boxes.iter().find(|b| b.dom == Some(body_id)))
             .and_then(|b| b.style.background.map(|bg| (bg, b.style.background_alpha)));
-        self.canvas_background = super::canvas_composite(html_bg.or(body_bg));
+        self.canvas_background = super::canvas_composite(html_bg, body_bg);
     }
 
     /// Recompute clips for `subtree` boxes from the (already

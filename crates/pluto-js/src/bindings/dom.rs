@@ -9905,10 +9905,12 @@ pub fn install_window<'js>(
         ctx.clone(),
         move |ctx: Ctx<'js>, el: Object<'js>| -> rquickjs::Result<Value<'js>> {
             let key = dom_key_of_this(&ctx, &b, &el)?;
-            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
-            if host.borrow().frame_window_info(key).is_none() {
-                return Ok(js_null(&ctx));
-            }
+            // No frame_window_info gate: a connected
+            // iframe's contentWindow exists synchronously
+            // (initial about:blank) before the child frame
+            // spawns; messages posted pre-spawn queue in
+            // the renderer. The api178 getter checks
+            // isConnected before calling here.
             Ok(Value::from(make_window_proxy(
                 &ctx,
                 &b,
@@ -9920,6 +9922,24 @@ pub fn install_window<'js>(
     globals
         .set("__pluto_frame_window_for", frame_window_for)
         .map_err(|e| format!("install __pluto_frame_window_for: {e}"))?;
+    let b = Rc::clone(bindings);
+    let frame_same_origin = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, el: Object<'js>| -> rquickjs::Result<Value<'js>> {
+            let key = dom_key_of_this(&ctx, &b, &el)?;
+            let host = host_of(&b).map_err(|e| throw_type_error(&ctx, &e))?;
+            Ok(match host.borrow().frame_window_info(key) {
+                // No live frame yet: initial about:blank,
+                // same-origin by definition.
+                None => Value::new_bool(ctx, true),
+                Some(info) => Value::new_bool(ctx, info.same_origin),
+            })
+        },
+    )
+    .map_err(|e| format!("install __pluto_frame_same_origin: {e}"))?;
+    globals
+        .set("__pluto_frame_same_origin", frame_same_origin)
+        .map_err(|e| format!("install __pluto_frame_same_origin: {e}"))?;
     let b = Rc::clone(bindings);
     let frame_proxy_fn = Function::new(
         ctx.clone(),

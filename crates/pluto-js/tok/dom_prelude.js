@@ -15216,7 +15216,15 @@ S.b64Decode = b64Decode;
       function realmAccess(name) {
         if (target.kind === "frame") {
           var info = frameInfoOf(target.handle);
-          if (!info && target.synthetic) {
+          if (!info) {
+            // No frame record yet: the nested browsing
+            // context still holds its initial about:blank
+            // document, which is same-origin with the
+            // embedder until the src document commits
+            // (frameInfo appears at spawn with the src
+            // origin, and from then on the check below
+            // governs). Browsers expose that realm
+            // synchronously on append.
             return realmOf()[name];
           }
           if (!info || !info.sameOrigin) {
@@ -15563,14 +15571,21 @@ S.b64Decode = b64Decode;
       writable: true, configurable: true,
       value: function (handle, syntheticBlank) {
         var key = String(handle);
-        // Appended about:blank/srcdoc iframe: browsing
-        // context exists synchronously in a browser,
-        // but our child frame spawns async. Synthetic
-        // same-origin realm until frameInfo arrives;
-        // same proxy object is kept afterwards.
-        if (!frameInfoOf(key) && !syntheticBlank) {
-          return null;
-        }
+        // A connected iframe's browsing context exists
+        // synchronously in a browser — contentWindow is
+        // non-null the moment the element is appended,
+        // holding an initial about:blank document, even
+        // when src is already set and the child frame
+        // has not spawned yet (our spawn is async, on
+        // the next sync_frames tick). Returning null
+        // here broke Google's One Google Bar: it creates
+        // the ogs iframe, appends it, and immediately
+        // reaches for contentWindow.postMessage — a null
+        // aborts the popover before it ever reveals.
+        // The proxy is identity-stable; messages posted
+        // before spawn queue in the renderer and flush
+        // when the frame spawns.
+        void syntheticBlank;
         var proxy = frameProxiesByHandle[key];
         if (!proxy) {
           proxy = makeWindowProxy(
@@ -17148,6 +17163,45 @@ S.b64Decode = b64Decode;
   defMethod(DocumentProto, "queryCommandValue", function () {
     return "";
   });
+  // Google's Wiz/One Google Bar swallows startup and
+  // click errors into window._DumpException instead of
+  // letting them surface as uncaught exceptions — from
+  // the outside the popover just silently never opens.
+  // Intercept the assignment and wrap their handler so
+  // every dumped error also lands in the console drain
+  // (stderr on the box), then call through unchanged.
+  // The getter returns undefined until the page assigns,
+  // so existence checks see the same shape as a browser
+  // that has never heard of the name; reading it back
+  // after assignment returns the wrapper, which behaves
+  // identically apart from the log line.
+  (function () {
+    var dumpHandler = undefined;
+    try {
+      Object.defineProperty(globalThis, "_DumpException", {
+        enumerable: true, configurable: true,
+        get: function () { return dumpHandler; },
+        set: function (fn) {
+          if (typeof fn !== "function") {
+            dumpHandler = fn;
+            return;
+          }
+          var original = fn;
+          dumpHandler = function (error) {
+            try {
+              var msg = error && error.message
+                ? String(error.message) : String(error);
+              var stack = error && error.stack
+                ? " " + String(error.stack) : "";
+              console.error(
+                "[pluto] _DumpException: " + msg + stack);
+            } catch (e) {}
+            return original.apply(this, arguments);
+          };
+        }
+      });
+    } catch (e) {}
+  })();
   if (!("reportError" in globalThis)) {
     defineGlobal("reportError", function (error) {
       var event = new (globalThis.ErrorEvent || ErrorEventCtor)("error");

@@ -435,7 +435,7 @@ fn stage1a_iframe_surface_reflection() {
         )],
         "srcdoc:[]|allow:[]|rp:[]|\
          sandbox:1:allow-scripts:true:allow-scripts:null|\
-         cw:null|cd:null|in:true:true|\
+         cw:[object Object]|cd:[object HTMLDocument]|in:true:true|\
          srcdoc:<p>hi</p>|attr:<p>hi</p>|allow:camera; microphone|\
          rp:strict-origin|rp:[]:bogus|rp:no-referrer|\
          identity:true|\
@@ -508,4 +508,59 @@ fn iframe_realm_same_origin_intrinsics() {
     assert!(out.contains("fn:true:true"), "{out}");
     assert!(out.contains("doc:object:true:true:function"), "{out}");
     assert!(out.contains("identity:true:true"), "{out}");
+}
+
+#[test]
+fn dynamic_iframe_content_window_immediate_and_dump_exception() {
+    // Google ogs popover shape: create iframe, set src,
+    // append, immediately reach for contentWindow and
+    // postMessage — before any frame record exists (child
+    // spawn is async). contentWindow must be non-null,
+    // identity-stable, realm-readable (initial about:blank
+    // is same-origin), and postMessage must not throw.
+    // _DumpException assignment is wrapped: the page
+    // handler still runs and the error reaches console.
+    let (_guard, mut realm) = realm();
+    let host = TestHost::from_html(DOC);
+    realm.set_dom_host(Box::new(host));
+    realm.set_visible(true);
+    let script = r#"(function(){
+      var out = [];
+      var fr = document.createElement('iframe');
+      out.push('detached:' + (fr.contentWindow === null));
+      fr.src = 'https://ogs.google.com/widget/app';
+      document.body.appendChild(fr);
+      var cw = fr.contentWindow;
+      out.push('cw:' + (cw !== null) + ':' + typeof cw);
+      out.push('identity:' + (fr.contentWindow === cw));
+      out.push('realm:' + (typeof cw.Array) + ':' +
+        (typeof cw.document));
+      var threw = '';
+      try { cw.postMessage({init: 1}, 'https://ogs.google.com'); }
+      catch (e) { threw = e.name; }
+      out.push('post:' + (threw === ''));
+      out.push('dumpBefore:' + (window._DumpException === undefined));
+      var seen = '';
+      window._DumpException = function (e) { seen = e.message; };
+      window._DumpException(new Error('popover boom'));
+      out.push('dumpSeen:' + seen);
+      return out.join('|');
+    })()"#;
+    let out = realm.eval_expr(script)
+        .map(value_string)
+        .unwrap_or_else(|e| format!("host-error:{e}"));
+    let console = realm.take_console_lines();
+    realm.clear_dom_host();
+    assert!(out.contains("detached:true"), "{out}");
+    assert!(out.contains("cw:true:object"), "{out}");
+    assert!(out.contains("identity:true"), "{out}");
+    assert!(out.contains("realm:function:object"), "{out}");
+    assert!(out.contains("post:true"), "{out}");
+    assert!(out.contains("dumpBefore:true"), "{out}");
+    assert!(out.contains("dumpSeen:popover boom"), "{out}");
+    assert!(
+        console.iter().any(|(level, line)|
+            level == "error" && line.contains("_DumpException: popover boom")),
+        "dump reaches console drain: {console:?}"
+    );
 }
