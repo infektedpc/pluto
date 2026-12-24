@@ -28,6 +28,14 @@ async fn serve(child_origin: String) -> String {
 <script>
 window.__log=[];
 window.addEventListener('message',function(e){{window.__log.push('msg:'+e.data+':'+e.origin+':'+(e.source===document.getElementById('f').contentWindow)+':'+Array.isArray(e.data));}});
+// Google ogs shape: create + append + immediately postMessage
+// before the child frame spawns/commits. The init message must
+// be queued and delivered to the committed child document,
+// not dispatched into the initial about:blank realm and lost.
+var dyn=document.createElement('iframe');
+dyn.src='{child_origin}/child';
+document.body.appendChild(dyn);
+dyn.contentWindow.postMessage('init-early','{child_origin}');
 document.getElementById('f').addEventListener('load',()=>{{
  window.__log.push('load:'+(document.getElementById('f').contentWindow!==null)+':'+(document.getElementById('f').contentDocument===null));
  document.getElementById('f').contentWindow.postMessage(['ping',1],'{child_origin}');
@@ -77,13 +85,14 @@ async fn iframe_child_process_postmessage_and_srcdoc() {
     let mut log: String;
     loop {
         log = tab.eval("window.__log ? window.__log.join('|') : ''", Duration::from_secs(5)).await.unwrap_or_default();
-        if log.contains("msg:hello") && log.contains("load:true:true") && log.contains("child:") && log.contains("srcdoc:") { break; }
+        if log.contains("msg:hello") && log.contains("load:true:true") && log.contains("init-early") && log.contains("srcdoc:") { break; }
         assert!(std::time::Instant::now() < deadline, "frame log incomplete: {log}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     println!("frame log={log}");
     assert!(log.contains(&format!("msg:hello:{child}:true")), "source identity/origin: {log}");
     assert!(log.contains("child:[\"ping\",1]"), "parent->frame: {log}");
+    assert!(log.contains("child:\"init-early\""), "pre-spawn init delivered: {log}");
     assert!(!log.contains("wrong"), "targetOrigin enforced: {log}");
     assert!(log.contains(&format!("srcdoc:{parent}")), "srcdoc creator origin: {log}");
     tab.shutdown().await;

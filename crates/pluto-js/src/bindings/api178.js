@@ -22,6 +22,7 @@
   // call through unchanged (tok-js prelude mirrors).
   if (realm === 'page') {
     let dumpHandler = undefined;
+    const hostConsoleError = console.error;
     try {
       Object.defineProperty(G, '_DumpException', {
         enumerable: true, configurable: true,
@@ -35,7 +36,7 @@
                 ? String(error.message) : String(error);
               const stack = error && error.stack
                 ? ' ' + String(error.stack) : '';
-              console.error('[pluto] _DumpException: ' + msg + stack);
+              hostConsoleError.call(console, '[pluto] _DumpException: ' + msg + stack);
             } catch (e) { /* logging never breaks the handler */ }
             return original.apply(this, arguments);
           };

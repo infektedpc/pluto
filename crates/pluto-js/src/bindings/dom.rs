@@ -10682,6 +10682,11 @@ pub fn install_console<'js>(
 fn push_console_line(state: &Rc<RefCell<BindingState>>, level: &str, message: &str) {
     let indent = "  ".repeat(state.borrow().console_group_depth);
     let line = format!("{indent}{message}");
+    // See tok_host::pluto_console: no tracing subscriber
+    // exists, so warn/error goes to stderr directly.
+    if matches!(level, "warn" | "error") {
+        eprintln!("[pluto console:{level}] {line}");
+    }
     match level {
         "warn" => tracing::warn!(target: "pluto-js:console", "{line}"),
         "error" => tracing::error!(target: "pluto-js:console", "{line}"),

@@ -184,6 +184,13 @@ pub extern "C" fn pluto_console(level: i64, msg: *const u8, len: i64) {
         let bytes = unsafe { core::slice::from_raw_parts(msg, len as usize) };
         String::from_utf8_lossy(bytes).into_owned()
     };
+    // No tracing subscriber is installed in any binary, so the
+    // tracing mirrors below are no-ops on the box: warn/error
+    // lines (incl. _DumpException dumps) must reach stderr
+    // directly or on-box diagnosis is blind (2026-12-24).
+    if matches!(level, "warn" | "error") {
+        eprintln!("[pluto console:{level}] {message}");
+    }
     match level {
         "warn" => tracing::warn!(target: "pluto-js:console", "{message}"),
         "error" => tracing::error!(target: "pluto-js:console", "{message}"),

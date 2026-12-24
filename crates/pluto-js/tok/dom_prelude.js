@@ -17177,6 +17177,10 @@ S.b64Decode = b64Decode;
   // identically apart from the log line.
   (function () {
     var dumpHandler = undefined;
+    // Capture the host console.error now: page code that
+    // replaces console/console.error later must not be able
+    // to swallow the dump line.
+    var hostConsoleError = console.error;
     try {
       Object.defineProperty(globalThis, "_DumpException", {
         enumerable: true, configurable: true,
@@ -17193,7 +17197,7 @@ S.b64Decode = b64Decode;
                 ? String(error.message) : String(error);
               var stack = error && error.stack
                 ? " " + String(error.stack) : "";
-              console.error(
+              hostConsoleError.call(console,
                 "[pluto] _DumpException: " + msg + stack);
             } catch (e) {}
             return original.apply(this, arguments);
