@@ -387,6 +387,12 @@ pub struct AtomicItem {
     /// (`<a><picture><img>`). `None` = indefinite, percentage
     /// heights behave as auto/none.
     pub cb_height: Option<f32>,
+    /// Containing-block width basis for percentage
+    /// width/min/max-width, mirroring `cb_height`: without it
+    /// an inline svg's `width:100%` resolved against the
+    /// line-box (sidebar panel) width instead of its icon
+    /// span, laying out ~240px giant (2026-12-24).
+    pub cb_width: Option<f32>,
     /// Intrinsic size before CSS sizing (decoded image / video
     /// size or 300×150, attributes applied; 0×0 for a broken
     /// image with no CSS size, and for audio).
@@ -9119,6 +9125,17 @@ impl<'a, 't> Builder<'a, 't> {
         if style.width.is_none() && style.height.is_none() {
             taffy_style.size.width = Dimension::length(w);
             taffy_style.size.height = Dimension::length(h);
+        } else if ratio.is_none() {
+            // One axis set (CSS or width/height presentation
+            // attribute) and no ratio to derive the other:
+            // the auto axis is the intrinsic default, not 0
+            // (svg width="200" alone is 200x150).
+            if style.width.is_none() {
+                taffy_style.size.width = Dimension::length(w);
+            }
+            if style.height.is_none() {
+                taffy_style.size.height = Dimension::length(h);
+            }
         }
         // Stage 15 (M7 Phase 3, Rec 10): `<foreignObject>` children
         // get real boxes (see `build_foreign_object_children`); the
@@ -9331,6 +9348,7 @@ impl<'a, 't> Builder<'a, 't> {
             min_height: style.min_height,
             max_height: style.max_height,
             cb_height: self.cb_height_for(id),
+            cb_width: self.cb_width_for(id),
             intrinsic: self.replaced_intrinsic_size(id, kind, style),
             kind,
             vertical_align: style.vertical_align,
@@ -9374,6 +9392,39 @@ impl<'a, 't> Builder<'a, 't> {
             } else if basis.is_some() && style.display != DisplayKind::Inline {
                 // A block ancestor with auto height breaks the
                 // definite chain for deeper percentages.
+                basis = None;
+            }
+        }
+        basis
+    }
+
+    /// Containing-block width basis for an atomic's percentage
+    /// width/min/max-width. Mirrors `cb_height_for`.
+    fn cb_width_for(&self, id: DomId) -> Option<f32> {
+        let mut ancestors: Vec<DomId> = Vec::new();
+        let mut cur = self.dom.composed_parent(id);
+        while let Some(a) = cur {
+            ancestors.push(a);
+            cur = self.dom.composed_parent(a);
+        }
+        let mut basis: Option<f32> = None;
+        for &a in ancestors.iter().rev() {
+            let Some(style) = self.styles.get(&a) else {
+                continue;
+            };
+            let cap = match style.max_width {
+                Some(Dim::Px(v)) => Some(v),
+                Some(Dim::Pct(f)) => basis.map(|b| f * b),
+                _ => None,
+            };
+            let definite = match style.width {
+                Some(Dim::Px(v)) => Some(v),
+                Some(Dim::Pct(f)) => basis.map(|b| f * b).or(cap),
+                _ => None,
+            };
+            if let Some(w) = definite {
+                basis = Some(cap.map_or(w, |c| w.min(c)));
+            } else if basis.is_some() && style.display != DisplayKind::Inline {
                 basis = None;
             }
         }
@@ -9829,7 +9880,11 @@ impl<'a, 't> Builder<'a, 't> {
             // noted in the report).
             return self.build_node(id, style);
         }
-        if spans.is_empty() {
+        // An inline-block whose only content is a replaced
+        // atomic (icon span > inline svg, no text) must keep
+        // the atomic leaf — checking spans alone dropped the
+        // icon entirely (2026-12-24 sidebar probe variant C).
+        if spans.is_empty() && atomics.is_empty() {
             let node = self
                 .taffy
                 .new_leaf_with_context(to_taffy_style(style, self.viewport), None)
@@ -12097,7 +12152,10 @@ fn resolve_dim(dim: Dim, basis: f32, viewport: (f32, f32)) -> f32 {
 /// is the intrinsic size.
 fn atomic_resolved_size(a: &AtomicItem, content_w: f32, viewport: (f32, f32)) -> (f32, f32) {
     let (iw, ih) = a.intrinsic;
-    let w = a.width.map(|d| resolve_dim(d, content_w, viewport));
+    // Percentage width resolves against the containing-block
+    // width basis (icon span), not the line-box width.
+    let width_basis = a.cb_width.unwrap_or(content_w);
+    let w = a.width.map(|d| resolve_dim(d, width_basis, viewport));
     // Percentage height resolves against the containing-block
     // height, not the width; indefinite basis = auto.
     let h = a.height.and_then(|d| match d {
@@ -12125,8 +12183,8 @@ fn atomic_resolved_size(a: &AtomicItem, content_w: f32, viewport: (f32, f32)) ->
             other => Some(resolve_dim(other, content_w, viewport)),
         })
     };
-    let max_w = constraint(a.max_width, Some(content_w));
-    let min_w = constraint(a.min_width, Some(content_w));
+    let max_w = constraint(a.max_width, Some(width_basis));
+    let min_w = constraint(a.min_width, Some(width_basis));
     let max_h = constraint(a.max_height, a.cb_height);
     let min_h = constraint(a.min_height, a.cb_height);
     let both_explicit = a.width.is_some() && a.height.is_some();
@@ -16482,6 +16540,12 @@ fn match_rules_bundle(dom: &Dom, id: DomId, ctx: &StyleCtx) -> MatchedBundle {
             "font-weight",
             "font-style",
             "letter-spacing",
+            // SVG2 geometry properties: width/height attributes
+            // (incl. %) are presentation attributes; without
+            // this, width="100%" fell through to the 960x960
+            // viewBox intrinsic size (2026-12-24 sidebar).
+            "width",
+            "height",
         ] {
             if let Some(attr) = dom.attr(id, property)
                 && !attr.trim().is_empty()
@@ -16504,6 +16568,9 @@ fn match_rules_bundle(dom: &Dom, id: DomId, ctx: &StyleCtx) -> MatchedBundle {
                         "clip-path" => pluto_css::parse_clip_path_value(attr)
                             .unwrap_or_else(|| parse_value(attr)),
                         "font-size" | "letter-spacing" if attr.trim().parse::<f32>().is_ok() => {
+                            parse_value(&format!("{}px", attr.trim()))
+                        }
+                        "width" | "height" if attr.trim().parse::<f32>().is_ok() => {
                             parse_value(&format!("{}px", attr.trim()))
                         }
                         _ => parse_value(attr),
@@ -18002,12 +18069,12 @@ fn set_property_from(style: &mut ComputedStyle, source: &ComputedStyle, property
             style.display = source.display;
             style.table_role = source.table_role;
         }
-        "width" => copy_dim_slot(style, source, DIM_WIDTH),
-        "height" => copy_dim_slot(style, source, DIM_HEIGHT),
-        "min-width" => copy_dim_slot(style, source, DIM_MIN_WIDTH),
-        "max-width" => copy_dim_slot(style, source, DIM_MAX_WIDTH),
-        "min-height" => copy_dim_slot(style, source, DIM_MIN_HEIGHT),
-        "max-height" => copy_dim_slot(style, source, DIM_MAX_HEIGHT),
+        "width" | "inline-size" => copy_dim_slot(style, source, DIM_WIDTH),
+        "height" | "block-size" => copy_dim_slot(style, source, DIM_HEIGHT),
+        "min-width" | "min-inline-size" => copy_dim_slot(style, source, DIM_MIN_WIDTH),
+        "max-width" | "max-inline-size" => copy_dim_slot(style, source, DIM_MAX_WIDTH),
+        "min-height" | "min-block-size" => copy_dim_slot(style, source, DIM_MIN_HEIGHT),
+        "max-height" | "max-block-size" => copy_dim_slot(style, source, DIM_MAX_HEIGHT),
         "top" => style.inset[0] = source.inset[0],
         "right" => style.inset[1] = source.inset[1],
         "bottom" => style.inset[2] = source.inset[2],
@@ -18574,12 +18641,16 @@ fn apply_decl(
                 };
             }
         }
-        "width" => set_dim_slot(style, DIM_WIDTH, value, root_font_size, viewport),
-        "height" => set_dim_slot(style, DIM_HEIGHT, value, root_font_size, viewport),
-        "min-width" => set_dim_slot(style, DIM_MIN_WIDTH, value, root_font_size, viewport),
-        "max-width" => set_dim_slot(style, DIM_MAX_WIDTH, value, root_font_size, viewport),
-        "min-height" => set_dim_slot(style, DIM_MIN_HEIGHT, value, root_font_size, viewport),
-        "max-height" => set_dim_slot(style, DIM_MAX_HEIGHT, value, root_font_size, viewport),
+        // Logical sizing aliases (horizontal-tb, pervasive
+        // assumption): Google's sidebar icon containers sized
+        // via inline-size/block-size collapsed to 0 when these
+        // were dropped, leaving svg % indefinite (2026-12-24).
+        "width" | "inline-size" => set_dim_slot(style, DIM_WIDTH, value, root_font_size, viewport),
+        "height" | "block-size" => set_dim_slot(style, DIM_HEIGHT, value, root_font_size, viewport),
+        "min-width" | "min-inline-size" => set_dim_slot(style, DIM_MIN_WIDTH, value, root_font_size, viewport),
+        "max-width" | "max-inline-size" => set_dim_slot(style, DIM_MAX_WIDTH, value, root_font_size, viewport),
+        "min-height" | "min-block-size" => set_dim_slot(style, DIM_MIN_HEIGHT, value, root_font_size, viewport),
+        "max-height" | "max-block-size" => set_dim_slot(style, DIM_MAX_HEIGHT, value, root_font_size, viewport),
         // Stage 2 table properties.
         "table-layout" => {
             if let Value::Keyword(k) = value {
@@ -28582,6 +28653,55 @@ mod tests {
             .expect("path has a resolved style");
         assert_eq!(path_style.computed.fill, Paint::Color([0x44, 0x47, 0x46]));
         assert_eq!(path_style.computed.color, [0x44, 0x47, 0x46]);
+    }
+
+    #[test]
+    fn google_sidebar_icon_svg_percent_of_icon_span_not_sidebar() {
+        // google.com sidebar (2026-12-24, Erin on-box photo):
+        // Material Symbols icons are
+        // `<span class="z1asCe" style="width:20px;height:20px">
+        // <svg viewBox="0 -960 960 960">` with
+        // `.z1asCe{display:inline-block;width:24px;height:24px}`
+        // `.z1asCe svg{display:block;width:100%;height:100%}`.
+        // The inline atomic's percentage width resolved against
+        // the line-box (sidebar) width instead of the icon span,
+        // so icons laid out ~240px giant, overlapping.
+        let (dom, tree) = svg_tree(
+            r#"<div class="bar"><span class="ic" style="width:20px;height:20px"><svg viewBox="0 -960 960 960"><path d="M0-960h960v960H0z"/></svg></span></div>"#,
+            ".bar{width:240px} .ic{display:inline-block;width:24px;height:24px} \
+             .ic svg{display:block;width:100%;height:100%}",
+        );
+        let svg = box_for(&tree, &dom, "svg");
+        assert_eq!((svg.width, svg.height), (20.0, 20.0));
+    }
+
+    #[test]
+    fn google_sidebar_icon_variants_stay_icon_sized() {
+        // Variants that laid out 240x240 giant in the
+        // 2026-12-24 sidebar probe (240 panel, 20px icon span,
+        // Material viewBox 960):
+        // (a) span+svg inline, width:100% only — atomic %
+        //     width must use the span basis, not the panel.
+        let (dom, tree) = svg_tree(
+            r#"<div class="bar"><span class="ic"><svg viewBox="0 -960 960 960"><path d="M0-960h960v960H0z"/></svg></span></div>"#,
+            ".bar{width:240px} .ic{display:inline-block;width:20px;height:20px} .ic svg{display:inline;width:100%}",
+        );
+        let svg = box_for(&tree, &dom, "svg");
+        assert_eq!((svg.width, svg.height), (20.0, 20.0), "inline atomic % width");
+        // (b) icon span sized via logical properties only.
+        let (dom, tree) = svg_tree(
+            r#"<div class="bar"><span class="ic"><svg viewBox="0 -960 960 960"><path d="M0-960h960v960H0z"/></svg></span></div>"#,
+            ".bar{width:240px} .ic{display:inline-block;inline-size:20px;block-size:20px}              .ic svg{display:block;width:100%;height:100%}",
+        );
+        let svg = box_for(&tree, &dom, "svg");
+        assert_eq!((svg.width, svg.height), (20.0, 20.0), "logical-size span");
+        // (c) svg width/height % attributes, no CSS size.
+        let (dom, tree) = svg_tree(
+            r#"<div class="bar"><span class="ic"><svg width="100%" height="100%" viewBox="0 -960 960 960"><path d="M0-960h960v960H0z"/></svg></span></div>"#,
+            ".bar{width:240px} .ic{display:inline-block;width:20px;height:20px}",
+        );
+        let svg = box_for(&tree, &dom, "svg");
+        assert_eq!((svg.width, svg.height), (20.0, 20.0), "% attrs");
     }
 
     #[test]
