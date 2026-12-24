@@ -314,26 +314,25 @@ impl TabRealm {
     /// Drain exactly one pending QuickJS promise job into the host
     /// microtask queue, in order.
     ///
-    /// This is the job-draining API the Stage 7 report could not verify
-    /// by name: **`Ctx::execute_pending_job(&self) -> bool`**
-    /// (rquickjs 0.14.0, `rquickjs-core/src/context/ctx.rs`), which wraps
-    /// QuickJS's `JS_ExecutePendingJob`. It runs one job — one promise
-    /// reaction, one `queueMicrotask` callback, one `await` continuation —
-    /// and returns true if a job ran (even if it threw; the wrapper
-    /// catches a thrown job's exception so it cannot be mistaken for a
-    /// later error), false when the job queue is empty. The async twin,
-    /// `AsyncRuntime::execute_pending_job(&self)` (`runtime/async.rs`),
-    /// does the same behind the runtime lock and additionally surfaces
-    /// a thrown job as `AsyncJobException`; the loop uses the sync `Ctx`
-    /// form here because the exception is already reported through the
-    /// rejection tracker (see [`TabRealm::new`]), and the sync form
-    /// cannot deadlock against the `with` lock.
+    /// rquickjs 0.14 exposed this as `Ctx::execute_pending_job(&self)
+    /// -> bool`; 0.15 removed the single-step form (only
+    /// `Ctx::drain_jobs`, which runs the queue to empty, remains), so
+    /// [`execute_one_pending_job`] wraps QuickJS's
+    /// `JS_ExecutePendingJob` directly — one job at a time is
+    /// load-bearing for the host checkpoint, which interleaves
+    /// slotchange / MutationObserver delivery and host microtasks
+    /// between JS jobs. It runs one job — one promise reaction, one
+    /// `queueMicrotask` callback, one `await` continuation — and
+    /// returns true if a job ran (even if it threw; the thrown
+    /// exception is cleared so it cannot be mistaken for a later
+    /// error, and reporting goes through the rejection tracker, see
+    /// [`TabRealm::new`]), false when the job queue is empty.
     ///
     /// Never awaited ad-hoc on the tokio runtime: jobs are drained only
     /// here, from the host microtask checkpoint, in order.
     pub(crate) fn drain_one_job(&self) -> bool {
         self.assert_owner();
-        self.with_ctx(|ctx| ctx.execute_pending_job())
+        self.with_ctx(|ctx| execute_one_pending_job(&ctx))
     }
 
     /// True if the engine has a pending promise job (or a spawned Rust
@@ -565,7 +564,7 @@ impl TabRealm {
     /// module evaluation) and drive it to settlement synchronously.
     ///
     /// The promise is driven with the job-draining API
-    /// (`Ctx::execute_pending_job`, one job at a time) until
+    /// (`execute_one_pending_job`, one job at a time) until
     /// `Promise::result` reports it settled. This is deliberately NOT
     /// `Promise::into_future().await`: awaiting the promise as a Rust
     /// future parks the worker thread, and nothing runs the engine's
@@ -611,7 +610,7 @@ impl TabRealm {
                         Err(caught) => Err(caught.to_string()),
                     };
                 }
-                if !ctx.execute_pending_job() {
+                if !execute_one_pending_job(&ctx) {
                     return Err(WOULD_BLOCK.to_string());
                 }
                 jobs += 1;
@@ -952,6 +951,54 @@ impl JsEngine for TabRealm {
         let usage = block_on_sync(self.runtime.memory_usage());
         usage.memory_used_size as u64
     }
+}
+
+/// Run exactly one pending QuickJS job; true if a job ran.
+///
+/// rquickjs 0.15 removed the single-step `Ctx::execute_pending_job`
+/// (0.14) in favour of `Ctx::drain_jobs` (run to empty, first throw
+/// surfaces as `JobError`). The host microtask checkpoint needs the
+/// single step — it interleaves slotchange / MutationObserver
+/// delivery and host microtasks between JS jobs — so this wraps
+/// `JS_ExecutePendingJob` directly, with the 0.14 wrapper's
+/// semantics: a thrown job's exception is cleared from the context
+/// it ran in (which need not be `ctx` in a multi-context runtime)
+/// so it cannot be mistaken for a later error; reporting goes
+/// through the rejection tracker.
+///
+/// One 0.15 behaviour cannot be reproduced from outside the crate:
+/// a Rust panic inside a job is stashed in the runtime opaque and
+/// `drain_jobs` resumes the original payload. Here the
+/// `JS_TAG_EXCEPTION` sentinel a panicking host callback throws is
+/// detected and turned into a fresh panic at the checkpoint —
+/// the original payload stays stashed inside rquickjs, so the
+/// realm must be dropped after this panic rather than reused.
+fn execute_one_pending_job(ctx: &Ctx<'_>) -> bool {
+    let mut job_ctx = std::mem::MaybeUninit::<*mut qjs::JSContext>::uninit();
+    // SAFETY: `ctx` is live and the runtime lock is held by the
+    // enclosing `AsyncContext::with` (see `TabRealm::with_ctx`);
+    // `JS_ExecutePendingJob` only runs jobs already queued on this
+    // runtime, on this (owner) thread.
+    let rt = unsafe { qjs::JS_GetRuntime(ctx.as_raw().as_ptr()) };
+    let res = unsafe { qjs::JS_ExecutePendingJob(rt, job_ctx.as_mut_ptr()) };
+    if res < 0 {
+        // SAFETY: on the error path QuickJS reports the context the
+        // job ran in; guard against null before touching it.
+        let job_ctx = unsafe { job_ctx.assume_init() };
+        if !job_ctx.is_null() {
+            let exception = unsafe { qjs::JS_GetException(job_ctx) };
+            let is_panic_sentinel =
+                unsafe { qjs::JS_VALUE_GET_NORM_TAG(exception) } == qjs::JS_TAG_EXCEPTION as i32;
+            unsafe { qjs::JS_FreeValue(job_ctx, exception) };
+            if is_panic_sentinel {
+                panic!(
+                    "Rust panic inside a QuickJS job (rquickjs 0.15 stashes the \
+                     original payload; drop this realm)"
+                );
+            }
+        }
+    }
+    res != 0
 }
 
 /// Drive a future to completion synchronously, on the owner

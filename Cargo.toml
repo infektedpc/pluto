@@ -87,7 +87,7 @@ wgpu = "28"
 # time, but this VM's llvm18 sysroot ships libclang without the C headers
 # (bindgen dies on `stdbool.h: file not found`). rquickjs-sys falls back
 # to its pre-generated bindings, same API -- M4 needs nothing from bindgen.
-rquickjs = { version = "0.14", features = ["futures", "macro", "loader"] }
+rquickjs = { version = "0.15", features = ["futures", "macro", "loader"] }
 # NOTE: same trap as hyper-rustls below -- rustls 0.23's OWN default
 # features include `aws_lc_rs`, so a bare `"0.23"` plus `ring` enables
 # two providers and rustls panics at first TLS use. Defaults off, ring

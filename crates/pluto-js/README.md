@@ -14,6 +14,13 @@ below). No QuickJS type appears in this crate's public API.
 
 ## Engine pin
 
+- **rquickjs 0.15.0** (2026-12-24, RUSTSEC-2026-0709: rquickjs-sys
+  before 0.15.0 vendors a quickjs-ng snapshot with six known
+  use-after-free / out-of-bounds bugs). 0.15 removed the
+  single-step `Ctx::execute_pending_job`; `realm.rs`
+  `execute_one_pending_job` wraps `JS_ExecutePendingJob` directly
+  to keep the checkpoint's one-job-at-a-time interleaving. The
+  0.14.0 pin history below is kept as the Stage 7 record.
 - **rquickjs 0.14.0** (workspace `Cargo.toml`: `rquickjs = { version =
   "0.14", features = ["futures", "macro"] }`; `Cargo.lock` pins
   rquickjs / rquickjs-core / rquickjs-macro / rquickjs-sys all to

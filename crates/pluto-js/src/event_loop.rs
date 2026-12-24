@@ -214,7 +214,7 @@ impl Task {
 /// One microtask. JS-originated microtasks (promise reactions,
 /// `queueMicrotask` callbacks, `await` continuations) are NOT stored
 /// here: they live in the engine's own pending-job queue and are drained
-/// one at a time through `Ctx::execute_pending_job`, which keeps their
+/// one at a time through `execute_one_pending_job` (realm.rs), which keeps their
 /// relative order exactly as the engine enqueued them (a separate Rust
 /// queue could not observe that order). This queue holds only Rust-side
 /// microtasks enqueued between turns (wave 2: fetch resolutions, and —
