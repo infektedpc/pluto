@@ -2637,6 +2637,22 @@
 
     // ---- window extras
     defGet(G, 'frames', () => G);
+    // window.chrome: present only under a Chrome/Edge UA claim
+    // (Google gets Chrome, record 95) so environment checks
+    // agree with the wire; absent under Pluto/Firefox/Safari.
+    defGet(G, 'chrome', () => {
+      const ua = String((G.navigator && G.navigator.userAgent) || '');
+      if (!/Chrome\/\d|CriOS\/\d|Edg\/\d/.test(ua)) return undefined;
+      if (!G.__pluto_chrome) {
+        G.__pluto_chrome = {
+          runtime: {},
+          loadTimes: () => ({}),
+          csi: () => ({}),
+          app: { isInstalled: false },
+        };
+      }
+      return G.__pluto_chrome;
+    });
     defGet(G, 'length', () => {
       try { return doc.querySelectorAll('iframe,frame').length; }
       catch (e) { return 0; }

@@ -2309,7 +2309,7 @@ async fn serve_redirect(
 /// live site (round95). Joel's call: use a Chrome UA on Google's
 /// own search pages only; every other host keeps `Pluto/0.10.46`.
 /// Host-scoped, never global. (The probe's Chrome 131 string has
-/// since been bumped with the catalog to Chrome 158, same shape.)
+/// since been bumped with the catalog to Chrome 159, same shape.)
 /// (Record 101 closed the JS side too:
 /// `navigator.userAgent` now reports the same per-origin string
 /// through `user_agent_for_url`, so wire and script agree.)
@@ -2383,7 +2383,7 @@ impl UserAgentMode {
 /// client hints, and the script-visible identity
 /// (`navigator.userAgent` / `platform` / `vendor`), so the three
 /// can never claim different browsers. Versions follow Erin's
-/// reference menu: Chrome 158, Firefox 161 (153 ESR), Safari 26,
+/// reference menu: Chrome 159, Firefox 161 (153 ESR), Safari 26,
 /// Edge 145.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UaProfile {
@@ -2517,20 +2517,20 @@ impl UaProfile {
             UaProfile::FirefoxFreeBsd => "FreeBSD / Firefox 161",
             UaProfile::SafariMacOs => "Mac OS X / Safari 26",
             UaProfile::EdgeWindows => "Windows / Edge 145",
-            UaProfile::ChromeWindows => "Windows / Chrome 158",
+            UaProfile::ChromeWindows => "Windows / Chrome 159",
             UaProfile::FirefoxEsrWindows => "Windows / Firefox 153 ESR",
-            UaProfile::ChromeMacOs => "Mac OS X / Chrome 158",
-            UaProfile::ChromeLinux => "Linux / Chrome 158",
+            UaProfile::ChromeMacOs => "Mac OS X / Chrome 159",
+            UaProfile::ChromeLinux => "Linux / Chrome 159",
             UaProfile::FirefoxMacOs => "Mac OS X / Firefox 161",
             UaProfile::WebKitLinux => "Linux / WebKit",
             UaProfile::WebKitWindows => "Windows / WebKit (legacy Safari)",
             UaProfile::FirefoxAndroidPhone => "Android Phone / Firefox 161",
-            UaProfile::ChromeAndroidPhone => "Android Phone / Chrome 158",
+            UaProfile::ChromeAndroidPhone => "Android Phone / Chrome 159",
             UaProfile::FirefoxAndroidTablet => "Android Tablet / Firefox 161",
-            UaProfile::ChromeAndroidTablet => "Android Tablet / Chrome 158",
+            UaProfile::ChromeAndroidTablet => "Android Tablet / Chrome 159",
             UaProfile::SafariIPhone => "iPhone / Safari 26",
             UaProfile::SafariIPad => "iPad / Safari 26",
-            UaProfile::ChromeIPhone => "iPhone / Chrome 158",
+            UaProfile::ChromeIPhone => "iPhone / Chrome 159",
             UaProfile::FirefoxIPhone => "iPhone / Firefox 161",
         }
     }
@@ -2628,16 +2628,16 @@ impl UaProfile {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 Edg/145.0.0.0"
             }
             UaProfile::ChromeWindows => {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
             }
             UaProfile::FirefoxEsrWindows => {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0"
             }
             UaProfile::ChromeMacOs => {
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
             }
             UaProfile::ChromeLinux => {
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
             }
             UaProfile::FirefoxMacOs => {
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0"
@@ -2653,13 +2653,13 @@ impl UaProfile {
                 "Mozilla/5.0 (Android 16; Mobile; rv:161.0) Gecko/161.0 Firefox/161.0"
             }
             UaProfile::ChromeAndroidPhone => {
-                "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"
+                "Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
             }
             UaProfile::FirefoxAndroidTablet => {
                 "Mozilla/5.0 (Android 16; Tablet; rv:161.0) Gecko/161.0 Firefox/161.0"
             }
             UaProfile::ChromeAndroidTablet => {
-                "Mozilla/5.0 (Linux; Android 16; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+                "Mozilla/5.0 (Linux; Android 16; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
             }
             UaProfile::SafariIPhone => {
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/605.1.15"
@@ -2668,7 +2668,7 @@ impl UaProfile {
                 "Mozilla/5.0 (iPad; CPU OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/605.1.15"
             }
             UaProfile::ChromeIPhone => {
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0.0.0 Mobile/15E148 Safari/605.1.15"
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/159.0.0.0 Mobile/15E148 Safari/605.1.15"
             }
             UaProfile::FirefoxIPhone => {
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/161.0 Mobile/15E148 Safari/605.1.15"
@@ -2743,7 +2743,7 @@ impl UaProfile {
     /// (CriOS is WebKit underneath and sends none).
     pub fn client_hints(self) -> Option<ClientHints> {
         const CHROME_BRANDS: &str =
-            "\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not-A.Brand\";v=\"99\"";
+            "\"Chromium\";v=\"159\", \"Google Chrome\";v=\"159\", \"Not-A.Brand\";v=\"99\"";
         const EDGE_BRANDS: &str =
             "\"Chromium\";v=\"145\", \"Microsoft Edge\";v=\"145\", \"Not-A.Brand\";v=\"99\"";
         Some(match self {
@@ -2906,7 +2906,7 @@ pub fn user_agent_overrides() -> HashMap<String, UaProfile> {
 /// The UA decision, pure: per-host override (exact host or a
 /// parent domain of it) wins, then the global profile; the
 /// `Pluto` profile keeps the record-95 Google exception
-/// (claiming Linux Chrome there). Returns the EFFECTIVE
+/// (claiming Windows Chrome there). Returns the EFFECTIVE
 /// profile actually claimed for this URL, so every identity
 /// surface — wire UA, client hints, `navigator.*` — derives
 /// from the same decision and cannot disagree.
@@ -2935,12 +2935,21 @@ pub fn user_agent_profile_for_url_with(
             return *override_profile;
         }
     }
+    // Erin 2026-12-23: Google + sister domains claim Windows
+    // Chrome latest (159.0.8154.113 stable, reduced UA
+    // Chrome/159.0.0.0) so wire, hints and navigator.* agree.
+    const GOOGLE_FAMILY: [&str; 5] = [
+        "google.com", "gstatic.com", "googleapis.com",
+        "googleusercontent.com", "recaptcha.net",
+    ];
     if profile == UaProfile::Pluto
-        && host
-            .as_deref()
-            .is_some_and(|h| h == "google.com" || h.ends_with(".google.com"))
+        && host.as_deref().is_some_and(|h| {
+            GOOGLE_FAMILY
+                .iter()
+                .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+        })
     {
-        UaProfile::ChromeLinux
+        UaProfile::ChromeWindows
     } else {
         profile
     }
@@ -3444,7 +3453,7 @@ mod tests {
     /// else — including lookalike hosts — keeps `Pluto/0.10.46`.
     #[test]
     fn record95_user_agent_scoped_to_google_com() {
-        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
         let google = "https://www.google.com/".parse::<Uri>().unwrap();
         assert_eq!(user_agent_for(&google), chrome);
         let bare = "https://google.com/search?q=x".parse::<Uri>().unwrap();
@@ -3456,7 +3465,6 @@ mod tests {
             "https://www.wikipedia.org/",
             "https://google.com.evil.com/",
             "https://notgoogle.com/",
-            "https://www.gstatic.com/",
         ] {
             let uri = other.parse::<Uri>().unwrap();
             assert_eq!(
@@ -3472,7 +3480,7 @@ mod tests {
     /// is not Google.
     #[test]
     fn record101_user_agent_for_url_matches_wire() {
-        let chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
         assert_eq!(user_agent_for_url("https://www.google.com/"), chrome);
         assert_eq!(user_agent_for_url("https://google.com/search?q=x"), chrome);
         assert_eq!(user_agent_for_url("https://maps.google.com/"), chrome);
@@ -3571,20 +3579,20 @@ mod tests {
             ("freebsd-firefox", "FreeBSD / Firefox 161", "desktop"),
             ("macos-safari", "Mac OS X / Safari 26", "desktop"),
             ("windows-edge", "Windows / Edge 145", "desktop"),
-            ("windows-chrome", "Windows / Chrome 158", "desktop"),
+            ("windows-chrome", "Windows / Chrome 159", "desktop"),
             ("windows-firefox-esr", "Windows / Firefox 153 ESR", "desktop"),
-            ("macos-chrome", "Mac OS X / Chrome 158", "desktop"),
-            ("linux-chrome", "Linux / Chrome 158", "desktop"),
+            ("macos-chrome", "Mac OS X / Chrome 159", "desktop"),
+            ("linux-chrome", "Linux / Chrome 159", "desktop"),
             ("macos-firefox", "Mac OS X / Firefox 161", "desktop"),
             ("linux-webkit", "Linux / WebKit", "desktop"),
             ("windows-webkit", "Windows / WebKit (legacy Safari)", "desktop"),
             ("android-phone-firefox", "Android Phone / Firefox 161", "mobile"),
-            ("android-phone-chrome", "Android Phone / Chrome 158", "mobile"),
+            ("android-phone-chrome", "Android Phone / Chrome 159", "mobile"),
             ("android-tablet-firefox", "Android Tablet / Firefox 161", "mobile"),
-            ("android-tablet-chrome", "Android Tablet / Chrome 158", "mobile"),
+            ("android-tablet-chrome", "Android Tablet / Chrome 159", "mobile"),
             ("iphone-safari", "iPhone / Safari 26", "mobile"),
             ("ipad-safari", "iPad / Safari 26", "mobile"),
-            ("iphone-chrome", "iPhone / Chrome 158", "mobile"),
+            ("iphone-chrome", "iPhone / Chrome 159", "mobile"),
             ("iphone-firefox", "iPhone / Firefox 161", "mobile"),
         ];
         assert_eq!(UaProfile::ALL.len(), expected.len());
@@ -3627,8 +3635,8 @@ mod tests {
             let ua = profile.ua_string();
             let token = match (profile.family(), profile.os()) {
                 ("pluto", _) => "Pluto/",
-                ("chrome", "ios") => "CriOS/158.0.0.0",
-                ("chrome", _) => "Chrome/158.0.0.0",
+                ("chrome", "ios") => "CriOS/159.0.0.0",
+                ("chrome", _) => "Chrome/159.0.0.0",
                 ("firefox", "ios") => "FxiOS/161.0",
                 ("firefox", _) if *profile == UaProfile::FirefoxEsrWindows => {
                     "Firefox/153.0"
@@ -3675,7 +3683,7 @@ mod tests {
         assert!(!win.mobile);
         assert_eq!(
             win.brands,
-            "\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not-A.Brand\";v=\"99\""
+            "\"Chromium\";v=\"159\", \"Google Chrome\";v=\"159\", \"Not-A.Brand\";v=\"99\""
         );
         assert_eq!(UaProfile::ChromeMacOs.client_hints().unwrap().platform, "macOS");
         assert_eq!(UaProfile::ChromeLinux.client_hints().unwrap().platform, "Linux");
@@ -3713,19 +3721,32 @@ mod tests {
     fn ua_override_and_google_exception_drive_hints() {
         let none = HashMap::new();
         // Google exception only in the Pluto profile, claiming
-        // Linux Chrome with matching hints.
+        // Windows Chrome with matching hints.
         assert_eq!(
             user_agent_profile_for_url_with(
                 "https://www.google.com/",
                 UaProfile::Pluto,
                 &none
             ),
-            UaProfile::ChromeLinux
+            UaProfile::ChromeWindows
         );
+        for sister in [
+            "https://www.gstatic.com/x.js",
+            "https://fonts.googleapis.com/css",
+            "https://lh3.googleusercontent.com/x",
+            "https://www.recaptcha.net/recaptcha/api.js",
+            "https://api.google.com/x",
+        ] {
+            assert_eq!(
+                user_agent_profile_for_url_with(sister, UaProfile::Pluto, &none),
+                UaProfile::ChromeWindows,
+                "{sister}"
+            );
+        }
         let google_hints =
             client_hints_for_url_with("https://www.google.com/", UaProfile::Pluto, &none)
                 .unwrap();
-        assert_eq!(google_hints.platform, "Linux");
+        assert_eq!(google_hints.platform, "Windows");
         assert!(!google_hints.mobile);
         assert_eq!(
             client_hints_for_url_with("https://example.com/", UaProfile::Pluto, &none),
