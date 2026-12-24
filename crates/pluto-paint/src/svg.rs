@@ -375,6 +375,8 @@ pub struct SvgImage {
     pub height: f32,
     pub href: String,
     pub clips: Vec<SvgClip>,
+    /// Document-order index across shapes+texts+images.
+    pub order: usize,
 }
 
 /// Parse one SVG number-or-percentage attribute: `50%` is a
@@ -2082,6 +2084,7 @@ impl WalkCtx<'_> {
             let (tx, ty) = transform.apply(x, y);
             let mut own = clips.to_vec();
             own.extend(self.element_clips(id, transform, Some([x, y, w, h])));
+            let order = self.next_order();
             self.images.push(SvgImage {
                 dom: id,
                 x: tx,
@@ -2090,6 +2093,7 @@ impl WalkCtx<'_> {
                 height: h * transform.d.abs(),
                 href,
                 clips: own,
+                order,
             });
             return;
         }
@@ -2894,16 +2898,36 @@ pub fn rasterize_svg_content(
     }
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
     let inv_view = affine_inverse(view)?;
-    // Shapes and text merged in document order (record 182).
-    let mut items: Vec<(usize, Option<&SvgShape>, Option<&SvgTextRun>)> = Vec::new();
+    // Shapes, text, and images merged in document order
+    // (record 182). Images were silently dropped here: the
+    // Google G logo SVG is a clipPath + a data-URI PNG
+    // `<image>`, so `<img src=*.svg>` decoded fully
+    // transparent (2026-12-23).
+    enum Item<'a> {
+        Shape(&'a SvgShape),
+        Text(&'a SvgTextRun),
+        Image(&'a SvgImage),
+    }
+    let mut items: Vec<(usize, Item)> = Vec::new();
     for shape in &content.shapes {
-        items.push((shape.order, Some(shape), None));
+        items.push((shape.order, Item::Shape(shape)));
     }
     for run in &content.texts {
-        items.push((run.order, None, Some(run)));
+        items.push((run.order, Item::Text(run)));
     }
-    items.sort_by_key(|(order, _, _)| *order);
-    for (_, shape, run) in items {
+    for image in &content.images {
+        items.push((image.order, Item::Image(image)));
+    }
+    items.sort_by_key(|(order, _)| *order);
+    for (_, item) in items {
+        let (shape, run) = match item {
+            Item::Shape(s) => (Some(s), None),
+            Item::Text(t) => (None, Some(t)),
+            Item::Image(image) => {
+                rasterize_svg_image(&mut rgba, image, view, inv_view, width, height);
+                (None, None)
+            }
+        };
         if let Some(shape) = shape {
             // Clipped shapes paint into a temp bitmap, then
             // composite through the clip mask (record 182) —
@@ -2928,6 +2952,115 @@ pub fn rasterize_svg_content(
         height,
         rgba,
     })
+}
+
+/// Composite one `<svg><image>` into the bitmap. Only
+/// `data:` hrefs resolve here (a standalone SVG image has no
+/// base URL / fetch layer — external hrefs in an inline svg
+/// go through the display-list resource route instead).
+/// The image rect is in user units; the view transform maps
+/// it to bitmap pixels. Clips apply as a per-pixel mask.
+fn rasterize_svg_image(
+    rgba: &mut [u8],
+    image: &SvgImage,
+    view: Affine,
+    inv_view: Affine,
+    width: u32,
+    height: u32,
+) {
+    let Some(bytes) = decode_data_uri(&image.href) else {
+        return;
+    };
+    let Ok(decoded) = crate::image::decode_image(&bytes) else {
+        return;
+    };
+    if decoded.width == 0 || decoded.height == 0 {
+        return;
+    }
+    let mask = if image.clips.is_empty() {
+        None
+    } else {
+        Some(clip_mask(&image.clips, inv_view, width, height))
+    };
+    for py in 0..height {
+        for px in 0..width {
+            if let Some(mask) = &mask
+                && mask[(py as usize) * (width as usize) + px as usize] == 0
+            {
+                continue;
+            }
+            let (ux, uy) = inv_view.apply(px as f32 + 0.5, py as f32 + 0.5);
+            let fx = (ux - image.x) / image.width;
+            let fy = (uy - image.y) / image.height;
+            if !(0.0..1.0).contains(&fx) || !(0.0..1.0).contains(&fy) {
+                continue;
+            }
+            let sx = ((fx * decoded.width as f32) as u32).min(decoded.width - 1);
+            let sy = ((fy * decoded.height as f32) as u32).min(decoded.height - 1);
+            let src = ((sy as usize) * (decoded.width as usize) + sx as usize) * 4;
+            let dst = ((py as usize) * (width as usize) + px as usize) * 4;
+            let sa = decoded.rgba[src + 3] as f32 / 255.0;
+            if sa <= 0.0 {
+                continue;
+            }
+            for c in 0..3 {
+                let s = decoded.rgba[src + c] as f32;
+                let d = rgba[dst + c] as f32;
+                rgba[dst + c] = (s * sa + d * (1.0 - sa)).round() as u8;
+            }
+            let da = rgba[dst + 3] as f32 / 255.0;
+            rgba[dst + 3] = ((sa + da * (1.0 - sa)) * 255.0).round() as u8;
+        }
+    }
+    let _ = view;
+}
+
+/// Decode a `data:` URI (base64 or percent-encoded) to bytes.
+fn decode_data_uri(href: &str) -> Option<Vec<u8>> {
+    let rest = href.trim().strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    if meta.to_ascii_lowercase().contains(";base64") {
+        let mut out = Vec::new();
+        let (mut acc, mut nbits) = (0u32, 0u32);
+        for c in data.chars() {
+            if c.is_whitespace() {
+                continue;
+            }
+            let v = match c {
+                'A'..='Z' => c as u32 - 'A' as u32,
+                'a'..='z' => c as u32 - 'a' as u32 + 26,
+                '0'..='9' => c as u32 - '0' as u32 + 52,
+                '+' => 62,
+                '/' => 63,
+                '=' => break,
+                _ => return None,
+            };
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push((acc >> nbits) as u8);
+            }
+        }
+        Some(out)
+    } else {
+        let bytes = data.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(v) = u8::from_str_radix(&data[i + 1..i + 3], 16)
+            {
+                out.push(v);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Rasterise one shape (fill then stroke) into the bitmap.
@@ -3784,6 +3917,19 @@ mod tests {
         assert_eq!(content.shapes.len(), 1);
         let bbox = content.shapes[0].path.bounds().unwrap();
         assert_eq!((bbox[0], bbox[1]), (10.0, 10.0));
+    }
+
+    #[test]
+    fn decode_svg_image_composites_data_uri_image_with_clip() {
+        // Google G logo shape (2026-12-23): clipPath + a
+        // data-URI PNG <image> clipped to it. The rasteriser
+        // dropped <image> entirely, decoding fully transparent.
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="48" height="48" viewBox="0 0 48 48"><defs><clipPath id="a"><path d="M0 0h24v48H0z"/></clipPath></defs><g clip-path="url(#a)"><image width="48" height="48" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGP4z8DwH4QZYAwAR8oH+WdZbrcAAAAASUVORK5CYII="/></g></svg>"##;
+        let img = decode_svg_image(svg).expect("SVG decodes");
+        assert_eq!((img.width, img.height), (48, 48));
+        let px = |x: usize, y: usize| &img.rgba[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4];
+        assert_eq!(px(12, 24), [255, 0, 0, 255], "inside clip paints red");
+        assert_eq!(px(36, 24)[3], 0, "outside clip stays transparent");
     }
 
     #[test]

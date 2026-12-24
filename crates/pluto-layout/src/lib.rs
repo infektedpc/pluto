@@ -371,6 +371,22 @@ pub struct AtomicItem {
     /// one is set).
     pub width: Option<Dim>,
     pub height: Option<Dim>,
+    /// CSS min/max constraints. Inline atomics bypass taffy, so
+    /// `atomic_resolved_size` applies these itself — without
+    /// them the google.com doodle (`max-height:100%` in a
+    /// 230px container) laid out at its full 1000x400
+    /// attribute size (2026-12-23).
+    pub min_width: Option<Dim>,
+    pub max_width: Option<Dim>,
+    pub min_height: Option<Dim>,
+    pub max_height: Option<Dim>,
+    /// Containing-block height basis for percentage
+    /// height/min/max-height: the nearest ancestor with a
+    /// definite height (px, or a % chain capped by a px
+    /// max-height), walking through inline ancestors
+    /// (`<a><picture><img>`). `None` = indefinite, percentage
+    /// heights behave as auto/none.
+    pub cb_height: Option<f32>,
     /// Intrinsic size before CSS sizing (decoded image / video
     /// size or 300×150, attributes applied; 0×0 for a broken
     /// image with no CSS size, and for audio).
@@ -9285,10 +9301,58 @@ impl<'a, 't> Builder<'a, 't> {
             offset,
             width: style.width,
             height: style.height,
+            min_width: style.min_width,
+            max_width: style.max_width,
+            min_height: style.min_height,
+            max_height: style.max_height,
+            cb_height: self.cb_height_for(id),
             intrinsic: self.replaced_intrinsic_size(id, kind, style),
             kind,
             vertical_align: style.vertical_align,
         });
+    }
+
+    /// Containing-block height basis for an atomic's percentage
+    /// height/min/max-height. Walks ancestors (through inline
+    /// `<a>`/`<picture>`) for a definite height: px directly, a
+    /// percentage of the basis above it, either capped by a px
+    /// `max-height`. The google.com doodle container is
+    /// `height:100%;max-height:230px` as a grid item — no px
+    /// basis above, so the max-height cap is the basis the
+    /// img's `max-height:100%` resolves against.
+    fn cb_height_for(&self, id: DomId) -> Option<f32> {
+        let mut ancestors: Vec<DomId> = Vec::new();
+        let mut cur = self.dom.composed_parent(id);
+        while let Some(a) = cur {
+            ancestors.push(a);
+            cur = self.dom.composed_parent(a);
+        }
+        // Resolve from the outermost ancestor inward so a
+        // percentage height can use the basis above it.
+        let mut basis: Option<f32> = None;
+        for &a in ancestors.iter().rev() {
+            let Some(style) = self.styles.get(&a) else {
+                continue;
+            };
+            let cap = match style.max_height {
+                Some(Dim::Px(v)) => Some(v),
+                Some(Dim::Pct(f)) => basis.map(|b| f * b),
+                _ => None,
+            };
+            let definite = match style.height {
+                Some(Dim::Px(v)) => Some(v),
+                Some(Dim::Pct(f)) => basis.map(|b| f * b).or(cap),
+                _ => None,
+            };
+            if let Some(h) = definite {
+                basis = Some(cap.map_or(h, |c| h.min(c)));
+            } else if basis.is_some() && style.display != DisplayKind::Inline {
+                // A block ancestor with auto height breaks the
+                // definite chain for deeper percentages.
+                basis = None;
+            }
+        }
+        basis
     }
 
     /// Intrinsic (w, h) of a replaced element before CSS sizing:
@@ -12009,18 +12073,60 @@ fn resolve_dim(dim: Dim, basis: f32, viewport: (f32, f32)) -> f32 {
 fn atomic_resolved_size(a: &AtomicItem, content_w: f32, viewport: (f32, f32)) -> (f32, f32) {
     let (iw, ih) = a.intrinsic;
     let w = a.width.map(|d| resolve_dim(d, content_w, viewport));
-    let h = a.height.map(|d| resolve_dim(d, content_w, viewport));
+    // Percentage height resolves against the containing-block
+    // height, not the width; indefinite basis = auto.
+    let h = a.height.and_then(|d| match d {
+        Dim::Pct(f) => a.cb_height.map(|b| f * b),
+        other => Some(resolve_dim(other, content_w, viewport)),
+    });
     // Iframe axes are independent: an auto axis is the 300/150
     // default, never aspect-scaled from the set axis.
     if a.kind == AtomicKind::Iframe {
         return (w.unwrap_or(300.0), h.unwrap_or(150.0));
     }
-    match (w, h) {
+    let (mut w, mut h) = match (w, h) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => (w, if iw > 0.0 { ih * (w / iw) } else { 0.0 }),
         (None, Some(h)) => (if ih > 0.0 { iw * (h / ih) } else { 0.0 }, h),
         (None, None) => (iw, ih),
+    };
+    // Min/max constraints (the doodle's max-height:100% /
+    // max-width:100%). Percentage max-height with an indefinite
+    // basis is none; percentage max-width uses the content
+    // width. Ratio is preserved unless both axes were explicit.
+    let constraint = |d: Option<Dim>, basis: Option<f32>| -> Option<f32> {
+        d.and_then(|d| match d {
+            Dim::Pct(f) => basis.map(|b| f * b),
+            other => Some(resolve_dim(other, content_w, viewport)),
+        })
+    };
+    let max_w = constraint(a.max_width, Some(content_w));
+    let min_w = constraint(a.min_width, Some(content_w));
+    let max_h = constraint(a.max_height, a.cb_height);
+    let min_h = constraint(a.min_height, a.cb_height);
+    let both_explicit = a.width.is_some() && a.height.is_some();
+    if both_explicit {
+        if let Some(m) = max_w { w = w.min(m); }
+        if let Some(m) = min_w { w = w.max(m); }
+        if let Some(m) = max_h { h = h.min(m); }
+        if let Some(m) = min_h { h = h.max(m); }
+    } else if w > 0.0 && h > 0.0 {
+        let mut scale = 1.0f32;
+        if let Some(m) = max_w { scale = scale.min(m / w); }
+        if let Some(m) = max_h { scale = scale.min(m / h); }
+        if scale < 1.0 {
+            w *= scale;
+            h *= scale;
+        }
+        let mut scale = 1.0f32;
+        if let Some(m) = min_w { scale = scale.max(m / w); }
+        if let Some(m) = min_h { scale = scale.max(m / h); }
+        if scale > 1.0 {
+            w *= scale;
+            h *= scale;
+        }
     }
+    (w, h)
 }
 
 /// (top distance, bottom distance) of an atomic above / below the
@@ -28411,6 +28517,58 @@ mod tests {
             .expect("path has a resolved style");
         assert_eq!(path_style.computed.fill, Paint::Color([0x44, 0x47, 0x46]));
         assert_eq!(path_style.computed.color, [0x44, 0x47, 0x46]);
+    }
+
+    #[test]
+    fn universal_box_sizing_inherit_makes_signin_two_columns() {
+        // accounts.google.com sign-in (2026-12-23): the card is
+        // flex row wrap, each column flex-basis:50% +
+        // max-width:50% + 24px gutter padding. That only fits
+        // side by side because the sheet sets
+        // `*,:after,:before{box-sizing:inherit}` +
+        // `html{box-sizing:border-box}` — with content-box the
+        // columns are 444px in an 840px card and wrap stacked.
+        let (dom, tree) = svg_tree(
+            r#"<main class="card"><div class="col" id="cola">Sign in</div><div class="col" id="colb">Email</div></main>"#,
+            "*,:after,:before{box-sizing:inherit} html{box-sizing:border-box} \
+             body{margin:0} .card{display:flex;flex-direction:row;flex-wrap:wrap;width:840px} \
+             .col{flex-basis:50%;flex-grow:1;max-width:50%} #cola{padding-right:24px} #colb{padding-left:24px}",
+        );
+        let a_id = dom.all_node_ids().into_iter().find(|&id| dom.attr(id, "id") == Some("cola")).unwrap();
+        let b_id = dom.all_node_ids().into_iter().find(|&id| dom.attr(id, "id") == Some("colb")).unwrap();
+        let a = tree.boxes.iter().find(|b| b.dom == Some(a_id)).unwrap();
+        let b = tree.boxes.iter().find(|b| b.dom == Some(b_id)).unwrap();
+        assert_eq!(a.style.box_sizing, BoxSizingKind::BorderBox, "chain {:?}", tree.boxes.iter().filter_map(|b| b.dom.map(|id| (dom.tag(id).unwrap_or("?").to_string(), b.style.box_sizing))).collect::<Vec<_>>());
+        assert_eq!((a.width, b.width), (420.0, 420.0));
+        assert_eq!(a.y, b.y, "columns side by side, not stacked");
+        assert_eq!(b.x, a.x + 420.0);
+    }
+
+    #[test]
+    fn doodle_max_height_percent_through_inline_ancestors() {
+        // google.com doodle (2026-12-23): container
+        // max-height:230px, img 1000x400 attrs with
+        // max-height:100%;max-width:100%;width:auto inside
+        // inline <a><picture>. The img must cap at the
+        // container height and scale width by ratio, not lay
+        // out at the full 1000x400 attribute size.
+        let (dom, tree) = svg_tree(
+            r##"<div class="logo"><a href="#"><picture><img class="d" width="1000" height="400" alt="doodle"></picture></a></div>"##,
+            "body{margin:0} .logo{height:100%;max-height:230px;position:relative;text-align:center} \
+             .d{max-height:100%;max-width:100%;object-fit:contain;width:auto;vertical-align:bottom}",
+        );
+        let img = box_for(&tree, &dom, "img");
+        assert!(
+            img.height <= 230.0 && img.height > 200.0,
+            "doodle height {} capped near 230",
+            img.height
+        );
+        assert!(
+            (img.width / img.height - 2.5).abs() < 0.05,
+            "doodle ratio kept: {}x{}",
+            img.width,
+            img.height
+        );
     }
 
     #[test]

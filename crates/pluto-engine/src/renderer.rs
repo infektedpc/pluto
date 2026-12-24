@@ -16076,6 +16076,38 @@ mod tests {
         handle.await.expect("worker task ends cleanly");
     }
 
+    /// Google apps grid on-box (2026-12-23): the physical
+    /// click lands on the `<svg><path>` inside the anchor,
+    /// not the anchor itself. The click must bubble from the
+    /// SVG child to the anchor handler and its
+    /// preventDefault must block navigation — a JS
+    /// `path.dispatchEvent(click)` already did, the pointer
+    /// path navigated to /products.
+    #[tokio::test]
+    async fn worker_svg_child_click_bubbles_to_anchor_handler() {
+        let page = "<!doctype html><html><head><style>body{margin:0}            a{display:block;width:40px;height:40px} svg{width:24px;height:24px;margin:8px}</style></head><body>            <a id=\"apps\" href=\"/products\" aria-expanded=\"false\"><svg viewBox=\"0 0 24 24\"><path d=\"M0,0h24v24H0z\"/></svg></a><span id=\"out\">?</span>            <script>document.getElementById('apps').addEventListener('click', (e) => {            e.preventDefault(); const b=document.getElementById('apps');            b.setAttribute('aria-expanded','true');            document.getElementById('out').textContent='Gmail Drive YouTube Maps'; });</script>            </body></html>";
+        let products = "<!doctype html><html><body>ProductsPage</body></html>";
+        let routes = std::sync::Arc::new(vec![
+            ("/".to_string(), "text/html".to_string(), page.to_string()),
+            ("/products".to_string(), "text/html".to_string(), products.to_string()),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_routes(listener, routes));
+        let (_home, handle, cmd_tx, mut event_rx) = spawn_worker();
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        assert_eq!(load_and_count(&cmd_tx, &mut event_rx, url).await, 1);
+        send_click(&cmd_tx, 20.0, 20.0);
+        assert!(
+            wait_for_glyphs(&mut event_rx, 24, Duration::from_secs(5)).await,
+            "svg-child click did not bubble to anchor handler / preventDefault"
+        );
+        cmd_tx
+            .send(BrowserToRenderer::Shutdown)
+            .expect("worker takes Shutdown");
+        handle.await.expect("worker task ends cleanly");
+    }
+
     /// Stage 12 Rec 7: a pointer click dispatches a *typed*
     /// mouse event — the listener reads `clientX` / `clientY` /
     /// `button` off it, not a bare `click`. The button is a

@@ -267,6 +267,31 @@
     platform: { enumerable: true, configurable: true,
       get: function () { return uaIdentity(host(OP_USER_AGENT)).platform; } }
   });
+  // window.chrome: present only under a Chrome/Edge UA claim
+  // (google.com gets Windows Chrome) so environment checks
+  // agree with the wire; absent under Pluto/Firefox/Safari.
+  // The QuickJS api178 path had this; the tok-js prelude did
+  // not, so google.com saw Chrome UA + no window.chrome
+  // (2026-12-23).
+  var chromeObj = null;
+  Object.defineProperty(globalThis, "chrome", {
+    enumerable: true, configurable: true,
+    get: function () {
+      var ua = String(host(OP_USER_AGENT) || "");
+      if (!/Chrome\/[0-9]|CriOS\/[0-9]|Edg\/[0-9]/.test(ua)) {
+        return undefined;
+      }
+      if (!chromeObj) {
+        chromeObj = {
+          runtime: {},
+          loadTimes: function () { return {}; },
+          csi: function () { return {}; },
+          app: { isInstalled: false }
+        };
+      }
+      return chromeObj;
+    }
+  });
 
   // --- DOM stage A: generic host ABI + Node/Element core ---
   // Op codes >= 1000 (must match src/tok_host.rs dispatch).

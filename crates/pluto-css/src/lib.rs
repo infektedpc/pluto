@@ -6404,17 +6404,15 @@ fn parse_complex_selector(text: &str) -> Option<Selector> {
         }
         sel.pseudo_element = Some(pe);
         if last.parts.is_empty() {
-            if pe.is_webkit_special() || pe == PseudoElement::Placeholder {
-                // Bare `::-webkit-scrollbar` / `::placeholder`
-                // is the common spelling and means the universal
-                // selector's pseudo-element.
-                last.parts.push(SimpleSelector::Universal);
-            } else {
-                // `::before` alone is not a selector; keep the
-                // compound only if something else matched. A bare
-                // pseudo-element has no originating element here.
-                return None;
-            }
+            // A bare pseudo-element (`::before`, `:after`,
+            // `::-webkit-scrollbar`, `::placeholder`) means the
+            // universal selector's pseudo-element (`*::before`).
+            // Returning None here poisoned the whole selector
+            // list: Google sign-in's
+            // `*,:after,:before{box-sizing:inherit}` dropped
+            // entirely, so nothing inherited border-box and the
+            // two-column card wrapped stacked (2026-12-23).
+            last.parts.push(SimpleSelector::Universal);
         }
     }
     sel.has_unimplemented = selector_contains_has(&sel);
@@ -14848,9 +14846,19 @@ mod tests {
         assert_eq!(sheet.rules.len(), 0);
         let sheet = Stylesheet::parse("p::before:hover { color: red; }");
         assert_eq!(sheet.rules.len(), 0);
-        // Bare standard pseudo-elements keep the old rejection.
+        // Bare standard pseudo-elements are `*::before` (the
+        // universal originating element) and must not poison a
+        // list: Google sign-in's
+        // `*,:after,:before{box-sizing:inherit}` depends on it.
         let sheet = Stylesheet::parse("::before { color: red; }");
-        assert_eq!(sheet.rules.len(), 0);
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(
+            sheet.rules[0].selectors[0].pseudo_element,
+            Some(PseudoElement::Before)
+        );
+        let sheet = Stylesheet::parse("*,:after,:before { box-sizing: inherit; }");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].selectors.len(), 3);
     }
 
     #[test]

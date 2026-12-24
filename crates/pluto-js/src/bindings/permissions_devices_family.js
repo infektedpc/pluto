@@ -1993,6 +1993,18 @@
       catch (e) { return true; }
     });
     getter("platform", function () {
+      // Live from the claimed UA, like vendor below: the
+      // install-time capture is the default (Linux) profile,
+      // so a per-origin flip (google.com -> Windows Chrome)
+      // reported platform "Linux x86_64" under a Windows UA
+      // (2026-12-23) — exactly the mismatch BotGuard checks.
+      var ua = uaString();
+      if (/Windows NT/.test(ua)) return "Win32";
+      if (/iPhone/.test(ua)) return "iPhone";
+      if (/iPad/.test(ua)) return "iPad";
+      if (/Android/.test(ua)) return "Linux armv8l";
+      if (/Macintosh|Mac OS X/.test(ua)) return "MacIntel";
+      if (/FreeBSD/.test(ua)) return "FreeBSD amd64";
       return platformValue;
     });
     // Stage 1D: vendor derives live from the claimed UA
