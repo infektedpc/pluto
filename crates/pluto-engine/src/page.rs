@@ -1289,6 +1289,17 @@ pub trait ScriptHooks {
     /// would be fed nothing and its `Dom` would stay empty).
     fn parser_created(&mut self, _parser: &std::rc::Rc<std::cell::RefCell<Parser>>) {}
 
+    /// The document's final URL is known (after redirects), before
+    /// the first chunk is fed: the runner must re-point the
+    /// document origin / fetch backend at it. The navigation
+    /// starts with the REQUESTED url's origin, so a redirect that
+    /// crosses origins (`google.com` → `www.google.com`) otherwise
+    /// leaves every same-origin `fetch()` looking cross-origin —
+    /// preflighted, then CORS-blocked (Erin's log 2026-12-24:
+    /// md=2 xjs preflight + client_204 check failed). Default
+    /// no-op: a runner with no execution path has no origin.
+    fn document_url_committed(&mut self, _final_url: &str) {}
+
     /// The document response's CSP policies (Stage 15, M7 Phase 1,
     /// Rec 11): the load calls this with the policies built from
     /// the response's `content-security-policy` headers, before
@@ -1750,6 +1761,7 @@ pub async fn load_page_cancellable_with_hooks(
                         let csp = csp.take().unwrap_or_default();
                         if let Some(h) = hooks.as_mut() {
                             h.set_document_csp(csp.clone());
+                            h.document_url_committed(&final_url);
                             h.parser_created(&parser);
                         }
                         let frame_ctx = sinks.frame.clone();
@@ -1963,7 +1975,7 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
 pub async fn load_html_document(fetch: &crate::broker::FetchSource, html: String, document_url: String, resolution_base: String, cancel: CancellationToken, mut hooks: Option<Box<dyn ScriptHooks + '_>>, mut sinks: LoadSinks, tab_id: u64, epoch: u64, viewport: (f32,f32)) -> Result<PageLoad,String> {
     let parser = std::rc::Rc::new(std::cell::RefCell::new(Parser::with_opts(&resolution_base, sinks.scripting)));
     parser.borrow_mut().set_viewport(viewport.0, 1.0);
-    if let Some(h)=hooks.as_mut() { h.set_document_csp(PolicySet::new()); h.parser_created(&parser); }
+    if let Some(h)=hooks.as_mut() { h.set_document_csp(PolicySet::new()); h.document_url_committed(&document_url); h.parser_created(&parser); }
     let frame_ctx=sinks.frame.clone();
     let mut load=StreamingLoad::new(fetch.clone(), cancel.clone(), document_url.clone(), parser, hooks.take(), std::mem::take(&mut sinks), tab_id, epoch, PolicySet::new());
     load.resolution_base_url=Some(resolution_base);

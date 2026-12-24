@@ -14,7 +14,7 @@ embeddable in other Rust applications (see
 [Embedding](#embedding-pluto-in-another-app)).
 
 > **Status (2026-12-23):** Pluto is under active development
-> (version **0.10.69**, tok-js **0.4.4** as the default page-JS
+> (version **0.10.70**, tok-js **0.4.4** as the default page-JS
 > engine) and is not yet a daily-driver browser. It loads and
 > paints many real sites — in our current headless painting corpus,
 > **14 of 21 sites (67%)** paint recognisably, counted honestly —

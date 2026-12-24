@@ -6653,6 +6653,18 @@ pub struct LoadHooks {
     /// `Dom`, so relayouts, hit-tests, and form editing read the
     /// live document exactly as they do with JS on.
     scripting: bool,
+    /// Fetch backends to re-point at the final URL's origin when
+    /// the document commits (redirects cross origins:
+    /// `google.com` → `www.google.com`). Empty in tests.
+    fetch_backends: Vec<std::sync::Arc<PlutoFetchBackend>>,
+    /// Serialized origin that must NOT follow the final URL:
+    /// a sandboxed frame (`"null"`) or an `about:blank`/`srcdoc`
+    /// frame inheriting its creator's origin. `None` = the
+    /// origin is the final URL's own.
+    fixed_origin: Option<String>,
+    /// Resolution base that must survive the commit (an
+    /// `about:blank` frame resolves against its parent's base).
+    resolution_base: Option<String>,
 }
 
 impl LoadHooks {
@@ -6677,7 +6689,25 @@ impl LoadHooks {
             exec_tx,
             host,
             scripting,
+            fetch_backends: Vec::new(),
+            fixed_origin: None,
+            resolution_base: None,
         }
+    }
+
+    /// Attach the tab's fetch backends + origin policy so
+    /// `document_url_committed` can move them to the final
+    /// URL's origin before the first script runs.
+    pub fn with_fetch_backends(
+        mut self,
+        backends: Vec<std::sync::Arc<PlutoFetchBackend>>,
+        fixed_origin: Option<String>,
+        resolution_base: Option<String>,
+    ) -> Self {
+        self.fetch_backends = backends;
+        self.fixed_origin = fixed_origin;
+        self.resolution_base = resolution_base;
+        self
     }
 
     /// Send one execution request and await its reply. A dropped
@@ -6731,6 +6761,32 @@ impl ScriptHooks for LoadHooks {
             .lock()
             .unwrap()
             .set_parser(Some(Rc::clone(parser)));
+    }
+
+    fn document_url_committed(&mut self, final_url: &str) {
+        // Redirects cross origins (google.com → www.google.com):
+        // the origin navigation started with is the REQUESTED
+        // url's, so same-origin fetch() looked cross-origin and
+        // got preflighted/CORS-blocked. Move host + fetch
+        // backends to the final URL before any script runs.
+        // Sandboxed / inherited-origin frames keep their fixed
+        // origin; only the URL moves.
+        let origin = self
+            .fixed_origin
+            .clone()
+            .unwrap_or_else(|| Origin::for_document(final_url, None, false).serialize());
+        {
+            let mut host = self.host.lock().unwrap();
+            host.set_base_url(final_url);
+            host.set_document_origin_override(Some(origin.clone()));
+        }
+        let effective = self
+            .resolution_base
+            .clone()
+            .unwrap_or_else(|| final_url.to_string());
+        for backend in &self.fetch_backends {
+            backend.set_document_origin_serialized(final_url, &effective, &origin);
+        }
     }
 
     fn set_document_csp(&mut self, policies: pluto_net::csp::PolicySet) {
@@ -8375,6 +8431,46 @@ mod tests {
         assert_eq!(backend.document_origin(), creator);
         // A sandboxed document is opaque even with a creator.
         backend.set_base_url_with_creator("about:blank", Some(&creator), true);
+        assert!(backend.document_origin().is_opaque());
+    }
+
+    #[test]
+    fn document_url_committed_moves_fetch_origin_across_redirect() {
+        // Erin's log 2026-12-24: navigation to google.com
+        // redirects to www.google.com; the fetch backend kept
+        // the requested origin, so same-origin md=2/client_204
+        // fetches preflighted and CORS-blocked. The commit hook
+        // must move backend + host origin to the final URL.
+        let (backend, _rt) = fetch_backend("https://google.com/");
+        let backend = std::sync::Arc::new(backend);
+        let (layout_tx, _layout_rx) = mpsc::channel::<LayoutJob>();
+        let host = Rc::new(std::sync::Mutex::new(BrowserDomHost::new(
+            Arc::new(Mutex::new(pluto_html::parse("<p>x</p>"))),
+            layout_tx,
+            (1024.0, 768.0),
+            ElementState::default(),
+            "https://google.com/",
+            Rc::new(std::sync::Mutex::new(Vec::new())),
+            Rc::new(Cell::new(false)),
+            0,
+        )));
+        let (exec_tx, _exec_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut hooks = LoadHooks::new(1, exec_tx, Rc::clone(&host))
+            .with_fetch_backends(vec![std::sync::Arc::clone(&backend)], None, None);
+        hooks.document_url_committed("https://www.google.com/");
+        assert_eq!(
+            backend.document_origin().serialize(),
+            "https://www.google.com"
+        );
+        assert_eq!(host.lock().unwrap().origin().serialize(), "https://www.google.com");
+        // A fixed (sandboxed/inherited) origin does not follow.
+        let (exec_tx, _exec_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut hooks = LoadHooks::new(1, exec_tx, Rc::clone(&host)).with_fetch_backends(
+            vec![std::sync::Arc::clone(&backend)],
+            Some("null".to_string()),
+            None,
+        );
+        hooks.document_url_committed("https://www.google.com/");
         assert!(backend.document_origin().is_opaque());
     }
 

@@ -705,7 +705,10 @@ pub fn validate_preflight_response(
         return Err(format!("CORS: preflight status {status} is not ok (200-299)"));
     }
     if !cors_check(request_origin, credentials, headers) {
-        return Err("CORS: preflight response fails the CORS check".to_string());
+        return Err(format!(
+            "CORS: preflight response fails the CORS check (request origin {})",
+            request_origin.serialize()
+        ));
     }
     let allowed_methods = header_list_values(headers, header::ACCESS_CONTROL_ALLOW_METHODS.as_str());
     let method_allowed = is_cors_safelisted_method(method)

@@ -1770,7 +1770,8 @@ async fn execute_fetch(
                     && !cors_check(&request_origin, request.credentials, response.headers())
                 {
                     return Err(NetError::CorsBlocked(format!(
-                        "CORS check failed for {current}"
+                        "CORS check failed for {current} (request origin {})",
+                        request_origin.serialize()
                     )));
                 }
                 filter_cors_response_headers(response.headers(), request.credentials)
@@ -2164,7 +2165,8 @@ async fn serve_cached(
                 && !cors_check(&request_origin, request.credentials, &entry.headers)
             {
                 return Err(NetError::CorsBlocked(format!(
-                    "CORS check failed for {url}"
+                    "CORS check failed for {url} (request origin {})",
+                    request_origin.serialize()
                 )));
             }
             filter_cors_response_headers(&entry.headers, request.credentials)

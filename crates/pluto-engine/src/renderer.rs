@@ -6842,8 +6842,30 @@ fn start_navigation_with_body(
         .map(|doc| doc.base_url().to_string())
         .unwrap_or_default();
     let srcdoc = if url == "about:srcdoc" { state.pending_srcdoc.take() } else { None };
+    // Redirect-origin fix: when the final URL lands, the load
+    // re-points host + fetch backends at its origin before any
+    // script runs (google.com → www.google.com otherwise leaves
+    // same-origin fetch() CORS-blocked). Sandboxed frames and
+    // about:blank/srcdoc frames keep their fixed/inherited
+    // origin instead of following the final URL.
+    let hook_backends: Vec<std::sync::Arc<crate::js_host::PlutoFetchBackend>> =
+        [state.fetch_backend.clone(), state.sw_bypass_backend.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+    let hook_fixed_origin = if state.frame_context.is_some()
+        && (!state.frame_sandbox.same_origin_allowed()
+            || url.eq_ignore_ascii_case("about:blank")
+            || url.eq_ignore_ascii_case("about:srcdoc"))
+    {
+        Some(state.document_origin.clone())
+    } else {
+        None
+    };
+    let hook_resolution_base = resolution_base_for_navigation(state, &url);
     let handle = tokio::task::spawn_local(async move {
-        let hooks = crate::js_host::LoadHooks::with_scripting(epoch, exec_tx, host, scripting);
+        let hooks = crate::js_host::LoadHooks::with_scripting(epoch, exec_tx, host, scripting)
+            .with_fetch_backends(hook_backends, hook_fixed_origin, hook_resolution_base);
         let outcome = if let Some((html, base_url)) = srcdoc {
             page::load_html_document(&fetch_source, html, "about:srcdoc".to_string(), base_url, token, Some(Box::new(hooks)), sinks, tab_id, epoch, viewport).await
         } else { page::load_page_cancellable_with_hooks(
@@ -6959,10 +6981,32 @@ async fn handle_nav_outcome(
                 .insert(visited_key(&final_url).to_string());
             state.document = Some((*document).clone());
             state.document_epoch = Some(epoch);
+            // Redirect-origin fix: state + host + backends follow
+            // the FINAL url, not the requested one — child-frame
+            // origin inheritance and same-origin fetch() both read
+            // these. (The load already moved them pre-parse via
+            // `document_url_committed`; this keeps state honest
+            // for every other reader.)
+            state.document_origin = compute_document_origin(state, &final_url);
+            state.document_url = final_url.clone();
+            state
+                .host
+                .lock()
+                .unwrap()
+                .set_document_origin_override(Some(state.document_origin.clone()));
+            for backend in [state.fetch_backend.clone(), state.sw_bypass_backend.clone()]
+                .into_iter()
+                .flatten()
+            {
+                set_fetch_backend_for_navigation(state, &backend, &final_url);
+            }
             // Record 106: the fetch backend resolves `fetch()`
             // URLs against the committed document's effective
             // base (the `<base>` URL) from here on.
             if let Some(backend) = &state.fetch_backend {
+                backend.set_effective_base_url(document.effective_base_url());
+            }
+            if let Some(backend) = &state.sw_bypass_backend {
                 backend.set_effective_base_url(document.effective_base_url());
             }
             // Record 166: redirects landed — the service worker
