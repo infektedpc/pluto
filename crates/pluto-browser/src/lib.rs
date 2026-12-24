@@ -2130,7 +2130,19 @@ impl PlutoBrowser {
         self.menu_open = false;
         self.tab_preview = None;
         self.new_tab(NEW_TAB_URL.to_string());
-        Self::focus_widget(address_input_id())
+        let mut tasks = vec![Self::focus_widget(address_input_id())];
+        tasks.extend(self.missing_tile_favicon_tasks());
+        Task::batch(tasks)
+    }
+
+    /// Favicon fetches for displayed tiles that have none yet
+    /// (most-visited tiles never fetched before — only saved
+    /// tiles did — so they always showed letter discs).
+    fn missing_tile_favicon_tasks(&self) -> Vec<Task<Message>> {
+        self.display_tiles().into_iter()
+            .filter(|(_, url)| !self.tile_favicons.contains_key(url))
+            .map(|(_, url)| self.fetch_tile_favicon(url))
+            .collect()
     }
 
     /// The 5 tiles shown: user tiles first, then most-visited
@@ -4627,7 +4639,11 @@ impl PlutoBrowser {
         // newlined at the title box edge and the fade overlay
         // had nothing to dissolve. Single line, no wrap: the
         // glyphs run under the fade and clip at the box edge.
-        let title_area = cosmic::iced::widget::stack(vec![
+        // Erin 2026-12-23 photo: the always-on fade painted a
+        // visible turquoise slab over the right ~40% of every
+        // tab, even short titles ("yahoo.com", "New Tab").
+        // Fade ONLY when the title actually overflows its area.
+        let mut title_children: Vec<Element<'_, Message>> = vec![
             widget::container(
                 widget::text(single_line_title(&title))
                     .class(cosmic::theme::Text::Color(crate::shell_theme::white(&theme)))
@@ -4641,21 +4657,27 @@ impl PlutoBrowser {
             .align_y(Alignment::Center)
             .clip(true)
             .into(),
-            widget::container(
-                cosmic::iced::widget::canvas(TabTitleFade {
-                    active,
-                    frozen: tab.frozen,
-                })
-                    .width(Length::Fixed(TAB_TITLE_FADE_WIDTH))
-                    .height(Length::Fill),
-            )
+        ];
+        if tab_title_overflows(&title, width) {
+            title_children.push(
+                widget::container(
+                    cosmic::iced::widget::canvas(TabTitleFade {
+                        active,
+                        frozen: tab.frozen,
+                        chip_width: width,
+                    })
+                        .width(Length::Fixed(TAB_TITLE_FADE_WIDTH))
+                        .height(Length::Fill),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .into(),
+            );
+        }
+        let title_area = cosmic::iced::widget::stack(title_children)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .into(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill);
+            .height(Length::Fill);
         row_children.push(title_area.into());
         row_children.push(
             widget::button::text("×")
@@ -5239,12 +5261,27 @@ impl PlutoBrowser {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
-                background: Some(cosmic::iced::core::Background::Color(
-                    shell_theme::depth(),
-                )),
+                background: Some(internal_page_background()),
                 ..Default::default()
             })
             .into()
+    }
+
+    /// New-tab/welcome hero: the Pluto planet-with-heart
+    /// image (Erin, 2026-12-23). Original art drawn for
+    /// Pluto (Erin picked the fresh image over the GPL
+    /// wallpaper crop), MIT OR Apache-2.0 like the code.
+    /// Falls back to the letter disc if decode ever fails.
+    fn planet_hero(&self, size: f32) -> Element<'_, Message> {
+        match bundled_pluto_heart() {
+            Some(img) => {
+                let handle = cosmic::iced::widget::image::Handle::from_rgba(
+                    img.width, img.height, img.rgba.clone());
+                cosmic::iced::widget::image(handle)
+                    .width(Length::Fixed(size)).height(Length::Fixed(size)).into()
+            }
+            None => self.planet_disc(size, "P"),
+        }
     }
 
     fn planet_disc(&self, size: f32, letter: &str) -> Element<'_, Message> {
@@ -5293,14 +5330,19 @@ impl PlutoBrowser {
             .width(Length::Fixed(118.0)).height(Length::Fixed(78.0))
             .on_press(Message::NavigateTo(url.to_string()))
             .into(),
+            // Edit/Remove share the tile's 118px exactly —
+            // default button padding overflowed it and clipped
+            // "Remove" to "Remov" (Erin, 2026-12-23).
             widget::row([
                 widget::button::text("Edit")
                     .class(small_button_style(SmallButtonBase::Text, false))
+                    .padding([4, 2]).width(Length::FillPortion(1))
                     .on_press(Message::TileEdit(url.to_string())).into(),
                 widget::button::text("Remove")
                     .class(small_button_style(SmallButtonBase::Text, false))
+                    .padding([4, 2]).width(Length::FillPortion(1))
                     .on_press(Message::TileRemove(url.to_string())).into(),
-            ]).spacing(2).into(),
+            ]).spacing(2).width(Length::Fixed(118.0)).into(),
         ]).width(Length::Fixed(118.0)).height(Length::Fixed(104.0)).into()
     }
 
@@ -5393,7 +5435,7 @@ impl PlutoBrowser {
         .width(Length::Fixed(580.0))
         .align_y(Alignment::Center);
         self.internal_page(vec![
-            self.planet_disc(118.0, "P"),
+            self.planet_hero(150.0),
             widget::text("Pluto")
                 .size(56)
                 .class(cosmic::theme::Text::Color(shell_theme::violet()))
@@ -5451,7 +5493,7 @@ impl PlutoBrowser {
     /// The mockup welcome page, first launch after install.
     fn welcome_page(&self) -> Element<'_, Message> {
         self.internal_page(vec![
-            self.planet_disc(104.0, "P"),
+            self.planet_hero(140.0),
             widget::text("PLUTO BROWSER")
                 .size(13)
                 .class(cosmic::theme::Text::Color(shell_theme::turquoise()))
@@ -6938,12 +6980,12 @@ pub const TAB_STRIP_LEFT: f32 = 16.0;
 pub const TAB_STRIP_SCROLL_ID: &str = "pluto-tab-strip";
 
 /// How wide the title-fade overlay is (record 142): the
-/// rightmost 36 px of a tab's title area fade from transparent
+/// rightmost 24 px of a tab's title area fade from transparent
 /// to the chip background, so a clipped title dissolves
 /// instead of ending in a hard edge. (Widened from 24 px
 /// 2026-12-23 — Erin: text still didn't fade; 24 px at 12 px
 /// type is ~3 glyphs, too abrupt to read as a fade.)
-pub const TAB_TITLE_FADE_WIDTH: f32 = 36.0;
+pub const TAB_TITLE_FADE_WIDTH: f32 = 24.0;
 
 /// The tab preview popup's top edge (record 142): the header
 /// is 48 px tall (32 px bar + padding, floating or maximised),
@@ -7128,6 +7170,55 @@ pub fn tab_title_fade_gradient(
 struct TabTitleFade {
     active: bool,
     frozen: bool,
+    chip_width: f32,
+}
+
+/// Estimated rendered width of a tab title at 12 px: rough
+/// per-character advances (narrow/wide/upper/default). Only
+/// used to decide whether the fade overlay exists at all —
+/// short titles must never get one (Erin 2026-12-23 slab).
+fn tab_title_est_width(title: &str) -> f32 {
+    single_line_title(title).chars().map(|c| match c {
+        ' ' | 'i' | 'l' | 'j' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' => 3.5,
+        'm' | 'w' | 'M' | 'W' | '@' => 10.0,
+        c if c.is_uppercase() => 8.0,
+        _ => 6.5,
+    }).sum()
+}
+
+/// Title area width inside a chip of `chip_width`: padding
+/// 6+6, favicon 16, close 20, two TAB_GAPs.
+fn tab_title_area_width(chip_width: f32) -> f32 {
+    (chip_width - 56.0).max(0.0)
+}
+
+fn tab_title_overflows(title: &str, chip_width: f32) -> bool {
+    tab_title_est_width(title) > tab_title_area_width(chip_width) - 2.0
+}
+
+/// Chip gradient colour at horizontal fraction `frac`
+/// (stops mirror `tab_chip_fill`: 0 / 0.55 / 1.0), so the
+/// fade matches the chip actually under it at that x —
+/// fading to solid turquoise over a violet stretch was the
+/// visible slab in Erin's photo.
+fn tab_chip_color_at(theme: &cosmic::Theme, active: bool, frozen: bool, frac: f32)
+    -> cosmic::iced::core::Color {
+    if frozen { return tab_chip_background(theme, active, frozen); }
+    let (a, b, c) = if active {
+        (shell_theme::accent(theme), shell_theme::violet(), shell_theme::turquoise())
+    } else {
+        (shell_theme::indigo(), shell_theme::depth(), shell_theme::indigo())
+    };
+    let lerp = |x: cosmic::iced::core::Color, y: cosmic::iced::core::Color, t: f32| {
+        cosmic::iced::core::Color {
+            r: x.r + (y.r - x.r) * t,
+            g: x.g + (y.g - x.g) * t,
+            b: x.b + (y.b - x.b) * t,
+            a: 1.0,
+        }
+    };
+    let f = frac.clamp(0.0, 1.0);
+    if f <= 0.55 { lerp(a, b, f / 0.55) } else { lerp(b, c, (f - 0.55) / 0.45) }
 }
 
 impl
@@ -7153,7 +7244,24 @@ impl
         // Record 158: end colour from THIS theme (the widget
         // tree's, matching the chip style closure), never the
         // global active theme read at view-build time.
-        let end = tab_chip_background(theme, self.active, self.frozen);
+        // Fade right edge sits before gap+close+padding
+        // (30 px from chip right); sample chip gradient there.
+        let fade_right = (self.chip_width - 30.0).max(bounds.width);
+        let frac = |x: f32| if self.chip_width > 0.0 { x / self.chip_width } else { 1.0 };
+        let at = |offset: f32, alpha: f32| {
+            let mut col = tab_chip_color_at(theme, self.active, self.frozen,
+                frac(fade_right - bounds.width + offset * bounds.width));
+            col.a = alpha;
+            col
+        };
+        let gradient = cosmic::iced::widget::canvas::gradient::Linear::new(
+            cosmic::iced::core::Point::new(0.0, 0.0),
+            cosmic::iced::core::Point::new(bounds.width, 0.0),
+        )
+        .add_stop(0.0, at(0.0, 0.0))
+        .add_stop(0.45, at(0.45, 0.2))
+        .add_stop(0.75, at(0.75, 0.55))
+        .add_stop(1.0, at(1.0, 1.0));
         let mut frame = cosmic::iced::widget::canvas::Frame::new(
             renderer,
             cosmic::iced::core::Size::new(bounds.width, bounds.height),
@@ -7163,10 +7271,7 @@ impl
                 cosmic::iced::core::Point::ORIGIN,
                 cosmic::iced::core::Size::new(bounds.width, bounds.height),
             ),
-            cosmic::iced::widget::canvas::Fill::from(tab_title_fade_gradient(
-                end,
-                bounds.width,
-            )),
+            cosmic::iced::widget::canvas::Fill::from(gradient),
         );
         vec![frame.into_geometry()]
     }
@@ -7571,6 +7676,21 @@ fn host_label(url: &str) -> Option<String> {
     }
 }
 
+/// Bright & Cool internal-page backdrop: a real gradient
+/// (depth -> indigo -> vibrant blue, diagonal), not the flat
+/// depth colour Erin saw 2026-12-23. Dark enough for white
+/// text everywhere on it.
+fn internal_page_background() -> cosmic::iced::core::Background {
+    use cosmic::iced::core::{Background, gradient::Linear};
+    Background::Gradient(
+        Linear::new(std::f32::consts::FRAC_PI_4)
+            .add_stop(0.0, shell_theme::depth())
+            .add_stop(0.55, shell_theme::indigo())
+            .add_stop(1.0, cosmic::iced::core::Color::from_rgb8(0x03, 0x39, 0xf8))
+            .into(),
+    )
+}
+
 fn initial_letter(url: &str, title: &str) -> char {
     let host = url
         .strip_prefix("https://")
@@ -7579,6 +7699,9 @@ fn initial_letter(url: &str, title: &str) -> char {
         .split('/')
         .next()
         .unwrap_or(url);
+    // www.google.com is "G", not "W" — every tile showed W
+    // before this (Erin, 2026-12-23).
+    let host = host.strip_prefix("www.").unwrap_or(host);
     host.chars()
         .next()
         .or_else(|| title.chars().next())
@@ -9473,6 +9596,22 @@ fn bundled_pluto_icon_png() -> Option<Vec<u8>> {
     STANDARD.decode(clean).ok()
 }
 
+/// Decode the bundled Pluto planet-with-heart hero image
+/// (`assets/pluto-heart.png.b64`, same text-only snapshot
+/// pattern as the icon; original art, MIT OR Apache-2.0
+/// — see `planet_hero`). Decoded once, cached.
+fn bundled_pluto_heart() -> Option<&'static pluto_paint::DecodedImage> {
+    static HEART: std::sync::OnceLock<Option<pluto_paint::DecodedImage>> =
+        std::sync::OnceLock::new();
+    HEART.get_or_init(|| {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let text = include_str!("../assets/pluto-heart.png.b64");
+        let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let png = STANDARD.decode(clean).ok()?;
+        decode_image(&png).ok()
+    }).as_ref()
+}
+
 /// The window-focus filter for the visibility subscription
 /// (Stage 8 Rec 1): focus/unfocus map to visibility, everything
 /// else is discarded. `listen_with` takes a plain function, so
@@ -10134,7 +10273,9 @@ impl Application for PlutoBrowser {
         } else {
             Task::none()
         };
-        (app, Task::batch(vec![theme_task, refresh_task, restore_task, focus_task]))
+        let mut tasks = vec![theme_task, refresh_task, restore_task, focus_task];
+        tasks.extend(app.missing_tile_favicon_tasks());
+        (app, Task::batch(tasks))
     }
 
     /// The OS theme mode changed (M6 Phase 3, Rec 12): libcosmic
@@ -15561,6 +15702,24 @@ mod tests {
     }
 
     #[test]
+    fn tab_fade_only_on_overflow() {
+        // Erin's photo: short titles got a turquoise slab.
+        assert!(!tab_title_overflows("yahoo.com", TAB_WIDTH));
+        assert!(!tab_title_overflows("New Tab", TAB_WIDTH));
+        assert!(tab_title_overflows(
+            "A very long page title that cannot fit in one tab chip",
+            TAB_WIDTH));
+        assert_eq!(TAB_TITLE_FADE_WIDTH, 24.0);
+        // Fade end colour is chip gradient at that x, not
+        // solid turquoise: at frac 0.7 active is violet->turq mix.
+        let theme = cosmic::theme::active();
+        let mid = tab_chip_color_at(&theme, true, false, 0.7);
+        assert_ne!(mid, shell_theme::turquoise());
+        assert_eq!(tab_chip_color_at(&theme, true, false, 1.0),
+                   shell_theme::turquoise());
+    }
+
+    #[test]
     fn tab_title_is_single_line() {
         assert_eq!(single_line_title("a\nb\r\nc\td"), "a b c d");
         assert_eq!(single_line_title("  spaced   out  "), "spaced out");
@@ -16668,9 +16827,22 @@ mod tests {
     fn initial_letter_uses_host_then_title() {
         assert_eq!(initial_letter("https://example.com/page", ""), 'E');
         assert_eq!(initial_letter("http://sub.example.org/", ""), 'S');
+        assert_eq!(initial_letter("https://www.google.com/", "Google"), 'G');
+        assert_eq!(initial_letter("https://www.youtube.com/", ""), 'Y');
+        assert_eq!(initial_letter("https://www.reddit.com/", ""), 'R');
         assert_eq!(initial_letter("", "Hello"), 'H');
         assert_eq!(initial_letter("", ""), '?');
         assert_eq!(initial_letter("about:blank", ""), 'A');
+    }
+
+    #[test]
+    fn internal_page_background_is_gradient_and_heart_decodes() {
+        assert!(matches!(
+            internal_page_background(),
+            cosmic::iced::core::Background::Gradient(_)
+        ));
+        let heart = bundled_pluto_heart().expect("heart asset decodes");
+        assert_eq!((heart.width, heart.height), (320, 320));
     }
 
     #[test]

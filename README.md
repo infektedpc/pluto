@@ -13,7 +13,7 @@ wgpu on the GPU, the shell is built on libcosmic, and the engine is
 embeddable in other Rust applications (see
 [Embedding](#embedding-pluto-in-another-app)).
 
-> **Status:** Pluto is under active development (version **0.10.62**)
+> **Status:** Pluto is under active development (version **0.10.63**)
 > and is not yet a daily-driver browser. It loads and paints many
 > real sites — in our current headless painting corpus, 14 of 21
 > sites paint recognisably — but parts of the web platform are still
@@ -407,5 +407,5 @@ See `ARCHITECTURE.md` for the full record-by-record history.
 
 ## License
 
-MIT OR Apache-2.0, as declared in the workspace `Cargo.toml`
-(`license.workspace = true` in every crate).
+GPL-3.0-or-later, as declared in the workspace `Cargo.toml`
+(`license.workspace = true` in every crate). Dependencies keep their own licences.

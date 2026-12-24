@@ -20,9 +20,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.62"
+version = "0.10.63"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 # Shared dependency versions. These are pinned to match what the libcosmic
 # pin below actually uses (see README.md "Version notes"):
