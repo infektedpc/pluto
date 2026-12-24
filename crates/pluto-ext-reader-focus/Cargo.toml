@@ -1,0 +1,20 @@
+[package]
+name = "pluto-ext-reader-focus"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Reader Focus — first-party Pluto extension guest (archive + tabs permissions)"
+
+# Standalone crate: lives inside the pluto folder but is NOT part of the
+# main pluto workspace build (same shape as pluto-ext-ua-switcher). It is
+# built for wasm32-wasip2 by scripts/build-reader-focus-ext.sh; the
+# resulting component is the signed fixture the host's tests load and
+# the bundled copy under extensions/reader-focus/.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pluto-ext-sdk = { path = "../pluto-ext-sdk" }
+wit-bindgen = "0.36"

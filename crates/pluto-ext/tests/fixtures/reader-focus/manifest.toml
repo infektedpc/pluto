@@ -1,0 +1,10 @@
+[extension]
+name = "Reader Focus"
+version = "0.1.0"
+id = "reader-focus"
+permissions = ["tabs", "ui", "archive"]
+entry = "extension.wasm"
+
+[signature]
+public-key = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+signature = "493b0c8aa1b4134e57968e723a1a2210fb5c669d326bbeb810e6c4b104ea77f40b89cc56067685b334c8a475b906a89fe479939d5b4e43d1e36897134ea4110b"
