@@ -3091,6 +3091,14 @@ struct TabState {
     /// behind the initial context/navigation commands.
     queued_frame_messages: Vec<(NodeId,String,String,String)>,
     queued_frame_navigations: Vec<(NodeId,String)>,
+    /// Incoming parent postMessages that arrived before this
+    /// frame's document committed (or before its realm
+    /// exists): dispatching then would hit the initial
+    /// about:blank realm with no listener and lose the
+    /// message — Google's ogs init handshake posts exactly
+    /// then (2026-12-24). Flushed after commit/frame-loaded,
+    /// targetOrigin re-checked against the committed origin.
+    pending_incoming_messages: Vec<(String,String,String,bool)>,
     parent_nav_epoch: Arc<std::sync::atomic::AtomicU64>,
     frame_download_routes: HashMap<u64, NodeId>,
     frame_websocket_routes: HashMap<u64, NodeId>,
@@ -3432,6 +3440,7 @@ impl TabState {
             focused_frame: None, hover_frame: None,
             staged_parent_messages: Vec::new(), staged_top_navigations: Vec::new(),
             queued_frame_messages: Vec::new(), queued_frame_navigations: Vec::new(),
+            pending_incoming_messages: Vec::new(),
             parent_nav_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             frame_download_routes: HashMap::new(), frame_websocket_routes: HashMap::new(), frame_open_routes: HashMap::new(),
             pending_srcdoc: None, frame_allow: String::new(), frame_name: String::new(),
@@ -7094,6 +7103,7 @@ async fn handle_nav_outcome(
             )
             .await;
             emit_frame_loaded(state, events, &final_url, epoch).await;
+            flush_pending_incoming_messages(state);
             sync_frames(state, events).await;
             // Stage 16 Phase 3, Rec 8 (finisher): a traversal's
             // `popstate` fires after the commit — the state was
@@ -7172,6 +7182,7 @@ async fn handle_nav_outcome(
             )
             .await;
             emit_frame_loaded(state, events, &url, epoch).await;
+            flush_pending_incoming_messages(state);
             let _ = emit_tab(events, RendererToBrowser::LoadFailed { url, reason, epoch }).await;
         }
         LoadOutcome::Partial { .. } => {
@@ -11469,13 +11480,36 @@ async fn drain_staged_frame_requests(state: &mut TabState, events: &tokio::sync:
         } else { start_navigation(state,url); }
     }
 }
-fn handle_incoming_frame_message(state: &mut TabState, data_json: String, target_origin: String, source_origin: String, _source_is_parent: bool) {
+fn handle_incoming_frame_message(state: &mut TabState, data_json: String, target_origin: String, source_origin: String, source_is_parent: bool) {
+    // Pre-commit (navigation in flight) or no realm yet: queue
+    // instead of dispatching into the initial about:blank
+    // document, where no listener exists and the message is
+    // lost. A never-navigated frame (nav_epoch 0) with a realm
+    // delivers immediately, as a browser would to about:blank.
+    let pre_commit = state.nav_epoch > 0 && state.document_epoch != Some(state.nav_epoch);
+    if pre_commit || state.tab_js.is_none() {
+        if state.pending_incoming_messages.len() < 128 {
+            state.pending_incoming_messages.push((data_json, target_origin, source_origin, source_is_parent));
+        }
+        return;
+    }
     if !crate::frames::target_origin_allows(&target_origin,&state.document_origin) { return; }
     if let Some(js)=state.tab_js.as_mut() {
         let source=format!("typeof globalThis.__pluto_dispatch_parent_message + \":\" + (globalThis.__pluto_dispatch_parent_message && globalThis.__pluto_dispatch_parent_message({},{}))",serde_json::to_string(&data_json).unwrap_or_else(|_|"\"null\"".into()),serde_json::to_string(&source_origin).unwrap_or_else(|_|"\"null\"".into()));
         let _=js.eval_value(&source);
     }
     drain_host_requests(state);
+}
+/// Deliver parent postMessages queued before commit, now that
+/// the committed document (and its sync-script listeners)
+/// exists. Called after emit_frame_loaded on both commit and
+/// load-failed paths.
+fn flush_pending_incoming_messages(state: &mut TabState) {
+    if state.pending_incoming_messages.is_empty() { return; }
+    let queued = std::mem::take(&mut state.pending_incoming_messages);
+    for (data_json, target_origin, source_origin, source_is_parent) in queued {
+        handle_incoming_frame_message(state, data_json, target_origin, source_origin, source_is_parent);
+    }
 }
 fn navigate_frame(state: &mut TabState, node: NodeId, url: String, override_source: bool) {
     let Some(frame)=state.frames.get_mut(&node) else {return};

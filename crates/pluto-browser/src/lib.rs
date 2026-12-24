@@ -5244,7 +5244,16 @@ impl PlutoBrowser {
 
     /// Bright & Cool internal-page backdrop (mockup, Erin
     /// 2026-12-21): indigo depth, centered column, scrollable.
-    fn internal_page<'a>(&self, children: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    /// With `wallpaper` (new-tab page, Erin 2026-12-24) her
+    /// planet-heart wallpaper covers the whole page behind
+    /// the column — the smaller planet hero stays on top of
+    /// it. The gradient stays underneath as the fallback if
+    /// the wallpaper ever fails to decode.
+    fn internal_page<'a>(
+        &self,
+        children: Vec<Element<'a, Message>>,
+        wallpaper: bool,
+    ) -> Element<'a, Message> {
         let page = widget::column(children)
             .spacing(16)
             .width(Length::Fixed(820.0))
@@ -5257,7 +5266,21 @@ impl PlutoBrowser {
         )
         .width(Length::Fill)
         .height(Length::Fill);
-        widget::container(scrolled)
+        let content: Element<'a, Message> = match (wallpaper, bundled_newtab_wallpaper()) {
+            (true, Some((handle, _, _))) => cosmic::iced::widget::stack(vec![
+                cosmic::iced::widget::image(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(cosmic::iced::core::ContentFit::Cover)
+                    .into(),
+                scrolled.into(),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            _ => scrolled.into(),
+        };
+        widget::container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_theme: &cosmic::Theme| cosmic::iced::widget::container::Style {
@@ -5456,7 +5479,7 @@ impl PlutoBrowser {
                 Some(editor) => self.tile_editor_form(editor),
                 None => widget::text("").into(),
             },
-        ])
+        ], true)
     }
 
     fn welcome_card(
@@ -5560,7 +5583,7 @@ impl PlutoBrowser {
                 .size(12)
                 .class(cosmic::theme::Text::Color(shell_theme::turquoise()))
                 .into(),
-        ])
+        ], false)
     }
 
     /// The Settings page (settings-as-a-tab-page, 2026-11-29):
@@ -9609,6 +9632,31 @@ fn bundled_pluto_heart() -> Option<&'static pluto_paint::DecodedImage> {
         let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         let png = STANDARD.decode(clean).ok()?;
         decode_image(&png).ok()
+    }).as_ref()
+}
+
+/// Erin's new-tab wallpaper (2026-12-24): her planet-heart
+/// image at full 1918x1017, stored as JPEG base64
+/// (`assets/pluto-newtab-wallpaper.jpg.b64`, same text-only
+/// snapshot pattern as the heart) so it survives the push
+/// route. Decoded once and cached as an iced handle — the
+/// raw RGBA is ~7.8MB, so cloning it per view rebuild the
+/// way the 320px hero does would churn; a handle clone is
+/// cheap. Returns the handle plus pixel size for the test.
+fn bundled_newtab_wallpaper(
+) -> Option<&'static (cosmic::iced::widget::image::Handle, u32, u32)> {
+    static WALLPAPER: std::sync::OnceLock<
+        Option<(cosmic::iced::widget::image::Handle, u32, u32)>,
+    > = std::sync::OnceLock::new();
+    WALLPAPER.get_or_init(|| {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let text = include_str!("../assets/pluto-newtab-wallpaper.jpg.b64");
+        let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        let jpeg = STANDARD.decode(clean).ok()?;
+        let img = decode_image(&jpeg).ok()?;
+        let handle = cosmic::iced::widget::image::Handle::from_rgba(
+            img.width, img.height, img.rgba);
+        Some((handle, img.width, img.height))
     }).as_ref()
 }
 
@@ -16843,6 +16891,10 @@ mod tests {
         ));
         let heart = bundled_pluto_heart().expect("heart asset decodes");
         assert_eq!((heart.width, heart.height), (320, 320));
+        // Erin's wallpaper decodes at full size behind the
+        // new-tab column (hero above stays).
+        let (_, w, h) = bundled_newtab_wallpaper().expect("wallpaper asset decodes");
+        assert_eq!((*w, *h), (1918, 1017));
     }
 
     #[test]
