@@ -279,35 +279,28 @@ pub fn needs_preflight(
 /// The `Origin` request-header value for a request (Fetch §3.2):
 /// the byte-serialized request origin, forced to `"null"` when the
 /// request origin is a tuple origin with scheme `https` and the URL
-/// is not `https`, or when credentials mode is `same-origin` and
-/// the URL is not same-origin. An opaque origin always serializes
-/// to `"null"`.
+/// is not `https`. An opaque origin always serializes to `"null"`.
 ///
-/// Note the consequence of the second rule, stated plainly: a
-/// cross-origin CORS fetch with credentials `same-origin` (the
-/// `fetch()` default) sends `Origin: null`. The CORS *check* below
-/// still compares the byte-serialized request origin against
-/// `Access-Control-Allow-Origin` — so such a fetch passes only
-/// when the server returns the literal serialized origin (or `*`),
-/// not a reflection of the received `null`.
+/// Credentials mode does NOT null the origin: browsers send the
+/// serialized origin on cross-origin CORS fetches and preflights
+/// even with credentials `same-origin` (the `fetch()` default).
+/// Nulling it broke Google's ogads-pa GetAsyncData on-box
+/// 2026-12-23 — the preflight carried `Origin: null`, Google
+/// reflected no ACAO for it, `cors_blocked`.
 pub fn origin_header_for(
     request_origin: &Origin,
     url: &Uri,
-    credentials: CredentialsMode,
+    _credentials: CredentialsMode,
 ) -> String {
     if request_origin.is_opaque() {
         return "null".to_string();
     }
-    let url_origin = Origin::from_url(&url.to_string());
     let url_is_https = url.scheme_str() == Some("https");
     let request_is_https = matches!(
         request_origin,
         Origin::Tuple { scheme, .. } if scheme == "https"
     );
-    if (request_is_https && !url_is_https)
-        || (credentials == CredentialsMode::SameOrigin
-            && !request_origin.is_same_origin(&url_origin))
-    {
+    if request_is_https && !url_is_https {
         return "null".to_string();
     }
     request_origin.serialize()
@@ -1250,10 +1243,12 @@ mod tests {
             origin_header_for(&https_origin, &http_url, CredentialsMode::Omit),
             "null"
         );
-        // Cross-origin with credentials `same-origin`: `null`.
+        // Cross-origin with credentials `same-origin` (fetch
+        // default): serialized origin, NOT null — Google
+        // ogads-pa preflight regression 2026-12-23.
         assert_eq!(
             origin_header_for(&https_origin, &https_url, CredentialsMode::SameOrigin),
-            "null"
+            "https://example.com"
         );
         // Cross-origin with credentials `include`: serialized.
         assert_eq!(

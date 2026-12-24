@@ -2090,6 +2090,20 @@
       if (!/\S/.test(text)) return []; // QuickJS: plain Array
       return makeCollection("class", handleOf(this), text, "");
     });
+    // Document in spec; QuickJS host also installs it on
+    // elements, mirror that. Google xjs threw
+    // "getElementsByName is not a function" on-box
+    // 2026-12-23 — tok prelude never installed it.
+    // Snapshot via attribute selector.
+    if (full) {
+      defMethod(proto, "getElementsByName", function (name) {
+        var text = domString(name)
+          .replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        return wrapList(parseHandles(hStr(
+          OP_QUERY_SELECTOR_ALL, handleOf(this),
+          '[name="' + text + '"]')));
+      });
+    }
   }
   function childrenGetter() {
     return makeCollection("children", handleOf(this), "", "");

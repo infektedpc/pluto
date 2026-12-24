@@ -3680,6 +3680,10 @@ mod tests {
             "var items = document.getElementsByClassName('item'); var before = items.length; document.getElementById('btn').classList.add('item'); return [before, items.length, Array.isArray(document.getElementsByClassName('')), document.getElementsByClassName('').length, document.getElementById('list').getElementsByClassName('item').length, document.getElementsByClassName('item lead').length].join(',');",
         ),
         (
+            "get-elements-by-name",
+            "var inp = document.createElement('input'); inp.setAttribute('name', 'q'); document.getElementById('app').appendChild(inp); var found = document.getElementsByName('q'); return [typeof document.getElementsByName, found.length, found[0] === inp, document.getElementsByName('nope').length, typeof document.body.getElementsByName].join(',');",
+        ),
+        (
             "children-collection",
             "var app = document.getElementById('app'); var kids = app.children; var out = [kids.length, kids[0].id, kids.para === document.getElementById('para'), kids.namedItem('btn').tagName, kids.namedItem('nope'), 'para' in kids, Object.keys(kids).join('|')]; var s = document.createElement('span'); app.appendChild(s); out.push(kids.length); return out.join(',');",
         ),
