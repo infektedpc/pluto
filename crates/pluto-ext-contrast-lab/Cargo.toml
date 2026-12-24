@@ -1,0 +1,26 @@
+[package]
+name = "pluto-ext-contrast-lab"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Contrast Lab — WCAG contrast checker Pluto extension guest (ui permission only)"
+
+# Standalone crate: lives inside the pluto folder but is NOT part of the
+# main pluto workspace build (same shape as pluto-ext-ua-switcher). It is
+# built for wasm32-wasip2 by scripts/build-contrast-lab-ext.sh; the
+# resulting component is the signed bundled copy under
+# extensions/contrast-lab/.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pluto-ext-sdk = { path = "../pluto-ext-sdk" }
+wit-bindgen = "0.36"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"

@@ -1,0 +1,10 @@
+[extension]
+name = "Passphrase Forge"
+version = "0.1.0"
+id = "passphrase-forge"
+permissions = ["ui"]
+entry = "extension.wasm"
+
+[signature]
+public-key = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+signature = "96de1ae32f5115c9f613ac914055d9a44cdd6e33016436685efdb57a2a7196881dcad942e3c4018ec2e63255025c2a0f5309fce8be71156cc12378a3fbdcd60a"

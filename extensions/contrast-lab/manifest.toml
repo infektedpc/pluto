@@ -1,0 +1,10 @@
+[extension]
+name = "Contrast Lab"
+version = "0.1.0"
+id = "contrast-lab"
+permissions = ["ui"]
+entry = "extension.wasm"
+
+[signature]
+public-key = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+signature = "b36fe1435f82517812ed786655052ceea086abf06398ce84da1a799f1dcbf92700323be60ab5611a016ad0fb24cef87a31a022de045a324f95d95d6686518009"

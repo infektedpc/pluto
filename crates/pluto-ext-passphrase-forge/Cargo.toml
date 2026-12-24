@@ -1,0 +1,27 @@
+[package]
+name = "pluto-ext-passphrase-forge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Passphrase Forge — first-party Pluto extension guest (ui permission only): strong passphrases/passwords generated in-guest from OS/WASI randomness"
+
+# Standalone crate: lives inside the pluto folder but is NOT part of
+# the main pluto workspace build (same shape as pluto-ext-ua-switcher).
+# Built for wasm32-wasip2 by scripts/build-passphrase-forge-ext.sh;
+# the resulting component is the bundled copy under
+# extensions/passphrase-forge/.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pluto-ext-sdk = { path = "../pluto-ext-sdk" }
+wit-bindgen = "0.36"
+getrandom = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
