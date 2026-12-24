@@ -14577,7 +14577,17 @@ impl Application for PlutoBrowser {
             // rebuilds per tick — the rest of the shell view is
             // not re-laid-out for a colour change. Fill = mockup
             // active-tab gradient while loading, white loaded.
-            cosmic::iced::widget::lazy(
+            // Joel on-box 2026-12-24: hamburger (and star/UA/
+            // Reader/Tabs) gone, address bar ran to the right
+            // edge. The pinned iced `Lazy::size_hint` is
+            // Shrink/Shrink even though the inner input is
+            // Fill, so the nav row itself sized Shrink and the
+            // trailing buttons could be pushed/clipped off
+            // the right edge. The Fill container restores a
+            // Fill size_hint for the address slot, so flex
+            // reserves the trailing buttons before allocating
+            // the address bar its remaining width.
+            widget::container(cosmic::iced::widget::lazy(
                 (
                     active.url_input.clone(),
                     (address_glow::fill_strength(
@@ -14613,7 +14623,8 @@ impl Application for PlutoBrowser {
                         .trailing_icon(go.into())
                         .width(Length::Fill)
                 },
-            )
+            ))
+            .width(Length::Fill)
             .into(),
             star.on_press(Message::ToggleBookmark).into(),
             // UA Switcher extension icon + active-profile
@@ -14650,15 +14661,23 @@ impl Application for PlutoBrowser {
                 .class(icon_button_style())
                 .on_press(Message::ToggleExtension("tab-saver".to_string()))
                 .into(),
+            // Hamburger: explicit id + icon size so it can
+            // never collapse to a zero/invisible slot at the
+            // nav row's right end (Joel, 2026-12-24).
             widget::button::icon(bundled_icon(include_bytes!(
                 "../assets/icons/open-menu-symbolic.svg"
             )))
             .class(icon_button_style())
+            .id(cosmic::iced::core::widget::Id::new(
+                "pluto-hamburger-menu",
+            ))
+            .icon_size(16)
             .on_press(Message::ToggleMenu)
             .into(),
         ])
         .spacing(8)
         .padding(8)
+        .width(Length::Fill)
         .align_y(Alignment::Center);
 
         // The content area: the spatial canvas when it is
