@@ -6631,6 +6631,115 @@ defAccessor(DocumentProto, "cookie",
     }
   });
 
+// --- window.cookieStore (Cookie Store API) ---
+// microsoft.com threw "cookieStore is not defined"
+// (2026-12-24). Backed by the same host ops as
+// document.cookie; only name/value are observable there,
+// so get/getAll report those (domain/path null, secure
+// from the page scheme, sameSite "lax" default).
+var CookieStoreProto = {};
+Object.defineProperty(CookieStoreProto, Symbol.toStringTag,
+  { value: "CookieStore", configurable: true });
+var CookieStoreCtor = function CookieStore() {
+  throw new TypeError("Illegal constructor");
+};
+CookieStoreCtor.prototype = CookieStoreProto;
+Object.defineProperty(CookieStoreProto, "constructor",
+  { value: CookieStoreCtor, writable: true,
+    configurable: true });
+var cookieStoreObj = Object.create(CookieStoreProto);
+function cookieStoreEntries() {
+  var text = hStr(OP_COOKIE_GET, 0) || "";
+  var out = [];
+  text.split(";").forEach(function (part) {
+    var trimmed = part.trim();
+    if (!trimmed) return;
+    var eq = trimmed.indexOf("=");
+    var name = eq < 0 ? trimmed : trimmed.slice(0, eq);
+    var value = eq < 0 ? "" : trimmed.slice(eq + 1);
+    try { value = decodeURIComponent(value); } catch (e) {}
+    out.push({
+      name: name, value: value, domain: null, path: "/",
+      expires: null,
+      secure: !!(globalThis.location &&
+        globalThis.location.protocol === "https:"),
+      sameSite: "lax", partitioned: false
+    });
+  });
+  return out;
+}
+function cookieStoreName(options) {
+  if (typeof options === "string") return options;
+  if (options && typeof options === "object") {
+    return domString(options.name);
+  }
+  throw new TypeError("cookieStore: name required");
+}
+cookieStoreObj.get = function (options) {
+  var name = cookieStoreName(options);
+  var found = null;
+  cookieStoreEntries().forEach(function (entry) {
+    if (!found && entry.name === name) found = entry;
+  });
+  return Promise.resolve(found);
+};
+cookieStoreObj.getAll = function (options) {
+  var entries = cookieStoreEntries();
+  if (options !== undefined) {
+    var name = cookieStoreName(options);
+    entries = entries.filter(function (entry) {
+      return entry.name === name;
+    });
+  }
+  return Promise.resolve(entries);
+};
+cookieStoreObj.set = function (options, value) {
+  var name, val, path = "/", expires = null, domain = null;
+  var sameSite = null, secure = false;
+  if (typeof options === "string") {
+    name = options; val = domString(value);
+  } else if (options && typeof options === "object") {
+    name = domString(options.name);
+    val = domString(options.value);
+    if (options.path) path = domString(options.path);
+    if (options.domain) domain = domString(options.domain);
+    if (options.expires) expires = Number(options.expires);
+    if (options.sameSite) sameSite = domString(options.sameSite);
+    secure = !!options.secure;
+  } else {
+    return Promise.reject(
+      new TypeError("cookieStore.set: options required"));
+  }
+  var text = name + "=" + encodeURIComponent(val) +
+    "; path=" + path;
+  if (domain) text += "; domain=" + domain;
+  if (expires) {
+    text += "; expires=" + new Date(expires).toUTCString();
+  }
+  if (sameSite) text += "; samesite=" + sameSite;
+  if (secure) text += "; secure";
+  if (hNum(OP_COOKIE_SET, 0, text) !== 1) {
+    return Promise.reject(new TypeError(
+      "no document attached to this tab"));
+  }
+  return Promise.resolve(undefined);
+};
+cookieStoreObj.delete = function (options) {
+  var name = cookieStoreName(options);
+  var path = "/";
+  var domain = null;
+  if (options && typeof options === "object") {
+    if (options.path) path = domString(options.path);
+    if (options.domain) domain = domString(options.domain);
+  }
+  var text = name + "=; path=" + path +
+    "; expires=Thu, 01 Jan 1970 00:00:00 GMT";
+  if (domain) text += "; domain=" + domain;
+  hNum(OP_COOKIE_SET, 0, text);
+  return Promise.resolve(undefined);
+};
+cookieStoreObj.onchange = null;
+
 // --- history (bindings/history.rs + api178 scrollRestoration) ---
 var HistoryProto = {};
 Object.defineProperty(HistoryProto, Symbol.toStringTag,
@@ -6751,6 +6860,10 @@ Object.defineProperties(globalThis, {
     value: sessionStorageObj },
   history: { enumerable: true, configurable: true,
     value: historyObj },
+  cookieStore: { enumerable: true, configurable: true,
+    value: cookieStoreObj },
+  CookieStore: { writable: true, configurable: true,
+    value: CookieStoreCtor },
   // Stage E host entry point: one fetch/XHR stream event per
   // realm turn (Networking task). Returns "" or the handler's
   // error message for script-error recording.
