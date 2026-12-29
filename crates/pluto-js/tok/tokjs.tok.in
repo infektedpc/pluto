@@ -340,6 +340,24 @@ fn tokjsInstallDom() -> bool !io {
   if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE48_JS@")
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
+  // Parts 49/50/51/52: Intl depth + using disposal
+  // helpers (intl_family.js, verbatim QuickJS via
+  // api178.rs; tok-js runtime/intl.js + prelude
+  // __tokUsing*/DisposableStack). Installed last so
+  // its Intl/toLocaleString win over the dom_prelude
+  // stub and tail_family's removed en-US Intl.
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE49_JS@")
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE50_JS@")
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE51_JS@")
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE52_JS@")
   ret jsLastErrorKind() == 0
 }
 

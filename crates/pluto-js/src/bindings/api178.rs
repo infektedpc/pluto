@@ -295,8 +295,8 @@ pub fn install_api178<'js>(ctx: &Ctx<'js>, realm: &str) -> Result<(), String> {
     // WebTransport honest no-QUIC, Scheduler/
     // TaskController + Web Locks shape, remaining
     // event ctors, FileReaderSync (worker), Intl
-    // depth (one shared implementation replacing the
-    // divergent api178/tok stubs), IdleDetector/
+    // (moved to intl_family.js, installed last below),
+    // IdleDetector/
     // EyeDropper/WebOTP/Digital Credentials honest,
     // WebGPU shape (requestAdapter resolves null),
     // DocumentPictureInPicture honest,
@@ -395,6 +395,27 @@ pub fn install_api178<'js>(ctx: &Ctx<'js>, realm: &str) -> Result<(), String> {
     );
     ctx.eval::<(), _>(wrapped_web_tail49.as_str())
         .map_err(|e| format!("web_tail49_family shim: {e}"))?;
+    // Intl depth + explicit resource management
+    // (2026-12-29): tok-js runtime/intl.js verbatim
+    // (real multi-locale data, replacing tail_family's
+    // en-US-only Intl and the api178/dom_prelude stubs)
+    // plus the __tokUsing* disposal helpers and
+    // DisposableStack/AsyncDisposableStack from the
+    // tok-js runtime prelude. One implementation
+    // verbatim both engines (tok-js prelude parts
+    // 49/50/51/52); installed last so its Intl and
+    // toLocaleString/localeCompare patches win.
+    // QuickJS cannot parse `using` yet: helpers and
+    // stacks exist there, the syntax still throws.
+    let wrapped_intl = format!(
+        "try {{\n{}\n}} catch (e) {{\
+           globalThis.__pluto_api178_error = \
+             String((e && e.name) + \": \" + (e && e.message) + \"\\n\" + ((e && e.stack) || e));\
+         }}",
+        include_str!("intl_family.js")
+    );
+    ctx.eval::<(), _>(wrapped_intl.as_str())
+        .map_err(|e| format!("intl_family shim: {e}"))?;
     let globals = ctx.globals();
     if let Ok(err) = globals.get::<_, Value>("__pluto_api178_error")
         && !err.is_undefined()

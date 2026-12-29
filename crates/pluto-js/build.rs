@@ -869,6 +869,134 @@ fn main() {
     let part46 = wt_head.to_string();
     let part47 = wt_mid.to_string();
     let part48 = wt_end.to_string();
+    println!("cargo:rerun-if-changed=src/bindings/intl_family.js");
+    // Intl depth + using helpers (2026-12-29): intl
+    // family splits into tok prelude parts 49/50/51/52
+    // at its markers (bytecode budget, R16 lesson).
+    // Part 49 (helpers + locale/number data) exports
+    // the shared closure internals; parts 50/51
+    // re-import and add their own; part 52 re-imports
+    // all and deletes the stash. Lists are the file's
+    // top-level var/function names per part, in order.
+    let intl = std::fs::read_to_string(
+        manifest.join("src/bindings/intl_family.js"),
+    )
+    .expect("tok-js feature: read src/bindings/intl_family.js");
+    let (intl_head, intl_rest) = intl
+        .split_once("  // === INTL SPLIT 1 (build.rs splits here) ===")
+        .expect("tok-js feature: intl split-1 marker missing");
+    let (intl_mid1, intl_rest) = intl_rest
+        .split_once("  // === INTL SPLIT 2 (build.rs splits here) ===")
+        .expect("tok-js feature: intl split-2 marker missing");
+    let (intl_mid2, intl_end) = intl_rest
+        .split_once("  // === INTL SPLIT 3 (build.rs splits here) ===")
+        .expect("tok-js feature: intl split-3 marker missing");
+    let intl_internals49 = [
+        "G",
+        "defGlobal",
+        "defMethod",
+        "defGetter",
+        "usingGetMethod",
+        "usingDisposeSync",
+        "usingDisposeAsync",
+        "makeDisposableStack",
+        "intlBrand",
+        "INTL_LANGS",
+        "intlRange",
+        "intlType",
+        "INTL_GRANDFATHERED",
+        "intlParseLocale",
+        "intlCanonicalLocales",
+        "intlResolveLocale",
+        "intlSupportedLocales",
+        "intlOptions",
+        "intlEnumOpt",
+        "intlBoolOpt",
+        "intlIntOpt",
+        "INTL_DATA",
+        "intlData",
+        "INTL_DIGITS",
+        "intlDigits",
+        "intlNumberingSystem",
+        "INTL_CURRENCIES",
+        "INTL_CURRENCY_CODES",
+        "INTL_UNITS",
+        "intlUnitName",
+    ];
+    let intl_internals50 = [
+        "intlRoundMode",
+        "intlFormatDigits",
+        "intlRoundDigits",
+        "intlGroup",
+        "intlNumberFormatInit",
+        "intlNumberParts",
+        "intlPartsToString",
+        "intlMakeCtor",
+        "intlState",
+        "IntlNumberFormat",
+        "INTL_ZONES",
+        "intlZoneTransition",
+        "intlZoneOffset",
+        "intlLocalZoneName",
+    ];
+    let intl_internals51 = [
+        "INTL_DATE_FIELDS",
+        "intlDateTimeInit",
+        "intlExpandStyles",
+        "intlPad",
+        "intlDateParts",
+        "IntlDateTimeFormat",
+        "intlEngineLocaleCompare",
+        "intlCollatorInit",
+        "intlCollate",
+        "IntlCollator",
+        "intlPluralCategory",
+        "intlPluralCategories",
+        "intlPluralInit",
+        "IntlPluralRules",
+    ];
+    let intl_export49 = intl_internals49
+        .iter()
+        .map(|name| format!("{name}: {name}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let part49 = format!(
+        "{intl_head}  globalThis.__plutoIntlInternals = {{ {intl_export49} }};\n}})();\n"
+    );
+    let intl_import = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| format!("var {name} = I.{name};"))
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    };
+    let intl_add = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| format!("I.{name} = {name};"))
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    };
+    let import49 = intl_import(&intl_internals49);
+    let part50 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoIntlInternals;\n  {import49}\n{intl_mid1}  {}\n}})();\n",
+        intl_add(&intl_internals50)
+    );
+    let import50 = format!(
+        "{import49}\n  {}",
+        intl_import(&intl_internals50)
+    );
+    let part51 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoIntlInternals;\n  {import50}\n{intl_mid2}  {}\n}})();\n",
+        intl_add(&intl_internals51)
+    );
+    let import51 = format!(
+        "{import50}\n  {}",
+        intl_import(&intl_internals51)
+    );
+    let part52 = format!(
+        "(function () {{\n  \"use strict\";\n  var I = globalThis.__plutoIntlInternals;\n  {import51}\n{intl_end}"
+    );
     let part9 = std::fs::read_to_string(manifest.join("src/bindings/indexed_db.js"))
         .expect("tok-js feature: read src/bindings/indexed_db.js");
     let escape = |s: &str| {
@@ -934,7 +1062,11 @@ fn main() {
         .replace("@DOM_PRELUDE45_JS@", &escape(&part45))
         .replace("@DOM_PRELUDE46_JS@", &escape(&part46))
         .replace("@DOM_PRELUDE47_JS@", &escape(&part47))
-        .replace("@DOM_PRELUDE48_JS@", &escape(&part48));
+        .replace("@DOM_PRELUDE48_JS@", &escape(&part48))
+        .replace("@DOM_PRELUDE49_JS@", &escape(&part49))
+        .replace("@DOM_PRELUDE50_JS@", &escape(&part50))
+        .replace("@DOM_PRELUDE51_JS@", &escape(&part51))
+        .replace("@DOM_PRELUDE52_JS@", &escape(&part52));
     let wrapper_path = out.join("tokjs.tok");
     std::fs::write(&wrapper_path, wrapper).expect("tok-js feature: write wrapper");
 
@@ -970,7 +1102,14 @@ fn main() {
         Command::new(&tokc)
     };
     cmd.arg(&wrapper_path)
-        .args(["--target", "x86_64", "--lib", "--arena-mib", "448", "-o"])
+        // Arena 384 -> 768 MiB (2026-12-29): at 384 the
+        // tok realm trapped "arena exhausted" during
+        // prelude install and hung, before and after
+        // the intl_family parts landed (js.tok pool caps
+        // grew past the old arena). BSS is lazy-paged,
+        // so the larger arena costs address space, not
+        // RSS, until touched.
+        .args(["--target", "x86_64", "--lib", "--arena-mib", "768", "-o"])
         .arg(out.join("tokjs"));
     run(&mut cmd, "tokc --lib");
 
@@ -1030,6 +1169,7 @@ fn main() {
         manifest.join("src/bindings/devices_family.js"),
         manifest.join("src/bindings/popover_fsobs_family.js"),
         manifest.join("src/bindings/web_tail49_family.js"),
+        manifest.join("src/bindings/intl_family.js"),
         manifest.join("src/bindings/css_obs_family.js"),
         manifest.join("src/bindings/webgl.js"),
         manifest.join("src/bindings/indexed_db.js"),

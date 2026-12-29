@@ -7,11 +7,15 @@
 //! for bytecode budget). No QUIC/OTP host exists, so
 //! those assert honest rejection; Stage 1C hides
 //! IdleDetector/EyeDropper/DocumentPictureInPicture/
-//! WebGPU entirely (presence was a dead-end trap), and
-//! Intl asserts honest en-US-only signals; scheduler,
-//! locks, trusted types,
-//! sanitizer, FileReaderSync and Intl assert real
-//! behaviour identical in both engines.
+//! WebGPU entirely (presence was a dead-end trap).
+//! Intl moved to intl_family.js (2026-12-29, tok-js
+//! runtime/intl.js verbatim + __tokUsing* disposal
+//! helpers; QuickJS via api178.rs last, tok-js prelude
+//! parts 49/50/51/52): scheduler, locks, trusted
+//! types, sanitizer, FileReaderSync and Intl assert
+//! real behaviour identical in both engines, and a
+//! tok-only test pins `using`/`await using` syntax
+//! (QuickJS cannot parse it yet).
 
 use std::sync::Mutex;
 
@@ -464,11 +468,73 @@ const DIFF_SCRIPTS: &[(&str, &str)] = &[
  var loc=new Intl.Locale("en-US");
  out.push("locale:"+loc.language+"/"+loc.region+"/"+loc.baseName+"/"+String(loc)+"/"+new Intl.Locale("zh-Hant-TW").script+"/"+new Intl.Locale("en").maximize().toString()+"/"+new Intl.Locale("en-Latn-US").minimize().toString()+"/"+new Intl.Locale("de-DE-u-ca-buddhist").calendar);
  out.push("canon:"+Intl.getCanonicalLocales(["EN-us","fr-FR","zh-hant-tw"]).join(","));
- // Stage 1C: honest en-US only.
- out.push("supported:"+Intl.NumberFormat.supportedLocalesOf(["en-US","fr"]).join(",")+"/"+Intl.NumberFormat.supportedLocalesOf(["fr","de"]).length+"/"+Intl.NumberFormat.supportedLocalesOf(["en","en-GB","EN-us"]).join(",")+"/"+Intl.DateTimeFormat.supportedLocalesOf("fr").length+"/"+Intl.supportedValuesOf("calendar").indexOf("gregory")+"/"+(Intl.supportedValuesOf("timeZone").indexOf("UTC")>=0)+"/"+t(function(){return Intl.supportedValuesOf("bogus");}));
- out.push("resolvedLocale:"+new Intl.NumberFormat("fr").resolvedOptions().locale+"/"+new Intl.DateTimeFormat("de-DE").resolvedOptions().locale+"/"+new Intl.Collator("fr").resolvedOptions().locale+"/"+new Intl.PluralRules("fr").resolvedOptions().locale+"/"+new Intl.RelativeTimeFormat("fr").resolvedOptions().locale+"/"+new Intl.ListFormat("fr").resolvedOptions().locale+"/"+new Intl.Segmenter("fr").resolvedOptions().locale+"/"+new Intl.DisplayNames(["fr"],{type:"region"}).resolvedOptions().locale+"/"+new Intl.NumberFormat("en").resolvedOptions().locale);
- out.push("frFormatsEnUs:"+new Intl.NumberFormat("fr").format(1234.5)+"/"+t(function(){return new Intl.NumberFormat("!!");}));
+ // intl_family.js: real multi-locale data; a locale
+ // outside the data resolves to en-US, stated.
+ out.push("supported:"+Intl.NumberFormat.supportedLocalesOf(["en-US","fr"]).join(",")+"/"+Intl.NumberFormat.supportedLocalesOf(["fr","de"]).join(",")+"/"+Intl.NumberFormat.supportedLocalesOf(["en","en-GB","EN-us"]).join(",")+"/"+Intl.DateTimeFormat.supportedLocalesOf("fr").join(",")+"/"+Intl.NumberFormat.supportedLocalesOf(["xx-YY"]).length+"/"+Intl.supportedValuesOf("calendar").indexOf("gregory")+"/"+(Intl.supportedValuesOf("timeZone").indexOf("UTC")>=0)+"/"+t(function(){return Intl.supportedValuesOf("bogus");}));
+ out.push("resolvedLocale:"+new Intl.NumberFormat("fr").resolvedOptions().locale+"/"+new Intl.DateTimeFormat("de-DE").resolvedOptions().locale+"/"+new Intl.Collator("fr").resolvedOptions().locale+"/"+new Intl.PluralRules("fr").resolvedOptions().locale+"/"+new Intl.RelativeTimeFormat("fr").resolvedOptions().locale+"/"+new Intl.ListFormat("fr").resolvedOptions().locale+"/"+new Intl.Segmenter("fr").resolvedOptions().locale+"/"+new Intl.DisplayNames(["fr"],{type:"region"}).resolvedOptions().locale+"/"+new Intl.NumberFormat("en").resolvedOptions().locale+"/"+new Intl.NumberFormat("xx-YY").resolvedOptions().locale);
+ out.push("frFormats:"+new Intl.NumberFormat("fr").format(1234.5)+"/"+new Intl.NumberFormat("de-DE").format(1234.5)+"/"+t(function(){return new Intl.NumberFormat("!!");}));
  out.push("brand:"+t(function(){return Intl.NumberFormat.prototype.format.call({},1);}));
+ return out.join(";");
+"##,
+    ),
+    (
+        // intl_family.js depth beyond the old en-US
+        // tail Intl: real zones/DST, grouping systems,
+        // DurationFormat, collation tailoring, and
+        // toLocaleString honouring locale/options.
+        "intl-deep",
+        r##"
+ function t(f){var r;try{r=f();}catch(e){r="throw:"+e.name+":"+e.message;}return r;}
+ var out=[];
+ var summer=new Date(Date.UTC(2026,6,15,12,0,0));
+ var winter=new Date(Date.UTC(2026,0,15,12,0,0));
+ out.push("zones:"+new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",hour:"numeric",hourCycle:"h23"}).format(summer)+"/"+new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",hour:"numeric",hourCycle:"h23"}).format(winter)+"/"+new Intl.DateTimeFormat("en-GB",{timeZone:"Europe/London",dateStyle:"medium"}).format(summer)+"/"+new Intl.DateTimeFormat("ja-JP",{timeZone:"Asia/Tokyo",year:"numeric",month:"numeric",day:"numeric"}).format(summer));
+ out.push("zoneValidate:"+t(function(){return new Intl.DateTimeFormat("en",{timeZone:"Bogus/Zone"});})+"|"+t(function(){return new Intl.DateTimeFormat("en",{calendar:"buddhist"});}));
+ out.push("grouping:"+new Intl.NumberFormat("en-IN").format(1234567.89)+"/"+new Intl.NumberFormat("de-DE",{style:"currency",currency:"EUR"}).format(1234.5)+"/"+new Intl.NumberFormat("ar-EG").format(1234.5)+"/"+new Intl.NumberFormat("en-US",{style:"unit",unit:"kilometer-per-hour"}).format(42));
+ out.push("duration:"+typeof Intl.DurationFormat+"/"+new Intl.DurationFormat("en").format({hours:1,minutes:30})+"/"+new Intl.DurationFormat("en",{style:"digital"}).format({hours:1,minutes:2,seconds:3})+"/"+JSON.stringify(new Intl.DurationFormat("de").resolvedOptions().locale));
+ out.push("collate:"+("ä".localeCompare("z","sv"))+"/"+("ä".localeCompare("z","en"))+"/"+new Intl.Collator("sv").compare("ö","z")+"/"+new Intl.Collator("es").compare("ñ","n"));
+ out.push("pluralDeep:"+new Intl.PluralRules("ru").select(1)+"/"+new Intl.PluralRules("ru").select(2)+"/"+new Intl.PluralRules("ru").select(5)+"/"+new Intl.PluralRules("ar").select(2));
+ out.push("listDeep:"+new Intl.ListFormat("de").format(["a","b","c"])+"/"+new Intl.RelativeTimeFormat("de",{numeric:"auto"}).format(-1,"day"));
+ out.push("localeHelpers:"+(1234.5).toLocaleString("de-DE")+"/"+(1234567n).toLocaleString("en-US")+"/"+summer.toLocaleDateString("de-DE",{timeZone:"UTC"})+"/"+summer.toLocaleString("en-US",{timeZone:"UTC",dateStyle:"short",timeStyle:"short"}));
+ out.push("names:"+Object.getOwnPropertyNames(Intl).join(",")+"/"+Object.prototype.toString.call(Intl));
+ return out.join(";");
+"##,
+    ),
+    (
+        // __tokUsing* helpers + DisposableStack shape,
+        // identical in both engines. The `using`
+        // syntax itself is tok-only (next test): the
+        // helpers are what tok-js compiles it to, and
+        // QuickJS gets the same stacks/helpers even
+        // though its parser rejects the syntax.
+        "using-helpers",
+        r##"
+ function t(f){var r;try{r=f();}catch(e){r="throw:"+e.name+":"+e.message;}return r;}
+ var out=[];
+ out.push("presence:"+typeof __tokUsingStack+"/"+typeof __tokUsingAdd+"/"+typeof __tokUsingDispose+"/"+typeof __tokUsingCaught+"/"+typeof __tokUsingDisposeAsync+"/"+typeof __tokUsingCaughtAsync+"/"+typeof DisposableStack+"/"+typeof AsyncDisposableStack+"/"+typeof SuppressedError+"/"+typeof Symbol.dispose+"/"+typeof Symbol.asyncDispose);
+ var d=Object.getOwnPropertyDescriptor(globalThis,"__tokUsingAdd");
+ out.push("locked:"+d.writable+"/"+d.configurable+"/"+d.enumerable+"/"+(function(){try{"use strict";globalThis.__tokUsingAdd=null;return "assigned";}catch(e){return "throw:"+e.name;}})());
+ var log=[];
+ var stack=__tokUsingStack();
+ __tokUsingAdd(stack,{[Symbol.dispose]:function(){log.push("a");}},false);
+ __tokUsingAdd(stack,null,false);
+ __tokUsingAdd(stack,{[Symbol.dispose]:function(){log.push("c");}},false);
+ __tokUsingDispose(stack);
+ out.push("order:"+log.join(","));
+ out.push("validate:"+t(function(){__tokUsingAdd(__tokUsingStack(),42,false);})+"|"+t(function(){__tokUsingAdd(__tokUsingStack(),{},false);})+"|"+t(function(){__tokUsingAdd(__tokUsingStack(),{},true);}));
+ var caught=t(function(){var s=__tokUsingStack();__tokUsingAdd(s,{[Symbol.dispose]:function(){throw new RangeError("dispose-boom");}},false);__tokUsingCaught(s,new TypeError("body-boom"));});
+ out.push("suppressed:"+caught);
+ var ds=new DisposableStack();
+ var log2=[];
+ ds.defer(function(){log2.push(1);});
+ ds.adopt("x",function(v){log2.push(v);});
+ var used=ds.use({[Symbol.dispose]:function(){log2.push(3);}});
+ out.push("stack:"+ds.disposed+"/"+(used!==undefined));
+ ds.dispose();
+ out.push("stackOrder:"+log2.join(",")+"/"+ds.disposed+"/"+t(function(){ds.defer(function(){});}));
+ out.push("stackShape:"+DisposableStack.name+"/"+AsyncDisposableStack.name+"/"+Object.prototype.toString.call(ds)+"/"+t(function(){DisposableStack();})+"/"+typeof ds[Symbol.dispose]+"/"+typeof new AsyncDisposableStack()[Symbol.asyncDispose]);
+ var se=new SuppressedError(new Error("new"),new Error("old"),"msg");
+ out.push("suppressedShape:"+(se instanceof Error)+"/"+se.name+"/"+se.message+"/"+se.error.message+"/"+se.suppressed.message);
  return out.join(";");
 "##,
     ),
@@ -729,4 +795,102 @@ fn tail_reset_restores_shape() {
     let tok2 = diff_tok(&mut realm, script);
     assert_eq!(quick, tok2);
     eprintln!("tail reset: 1/1 identical");
+}
+
+#[test]
+fn tok_using_declarations_page_realm() {
+    // tok-js compiles `using`/`await using` to the
+    // __tokUsing* helpers intl_family.js installs
+    // (prelude parts 49-52); before this wiring page
+    // code died with a missing-helper ReferenceError.
+    // QuickJS cannot parse the syntax yet, so this is
+    // tok-only; the helpers/stacks themselves are
+    // pinned identical in both engines by the
+    // "using-helpers" differential script above.
+    let (_guard, mut realm) = realm();
+    let script = r##"
+ var out=[];
+ var log=[];
+ {
+   using a = { [Symbol.dispose]: function () { log.push("a"); } };
+   using b = null;
+   using c = { [Symbol.dispose]: function () { log.push("c"); } };
+   log.push("body");
+ }
+ out.push("order:" + log.join(","));
+ var log2 = [];
+ try {
+   using d = { [Symbol.dispose]: function () {
+     log2.push("d"); throw new RangeError("dispose-boom");
+   } };
+   throw new TypeError("body-boom");
+ } catch (e) {
+   out.push("suppressed:" + e.name + "/" +
+     (e.error && e.error.message) + "/" +
+     (e.suppressed && e.suppressed.message) + "/" +
+     log2.join(","));
+ }
+ var log3 = [];
+ {
+   using stack = new DisposableStack();
+   stack.defer(function () { log3.push(1); });
+   stack.defer(function () { log3.push(2); });
+ }
+ out.push("stack:" + log3.join(","));
+ globalThis.__usingAsync = "pending";
+ (async function () {
+   var log4 = [];
+   {
+     await using e = { [Symbol.asyncDispose]:
+       function () { log4.push("e"); } };
+     using f = { [Symbol.dispose]:
+       function () { log4.push("f"); } };
+     await using g = { [Symbol.dispose]:
+       function () { log4.push("g"); } };
+   }
+   globalThis.__usingAsync = log4.join(",");
+ })().catch(function (err) {
+   globalThis.__usingAsync = "error:" + err.name +
+     ":" + err.message;
+ });
+ return out.join(";");
+"##;
+    let tok = diff_tok(&mut realm, script);
+    assert!(
+        tok.contains("order:body,c,a"),
+        "using order: {tok}"
+    );
+    assert!(
+        tok.contains(
+            "suppressed:SuppressedError/dispose-boom/body-boom/d"
+        ),
+        "using suppressed: {tok}"
+    );
+    assert!(tok.contains("stack:2,1"), "using stack: {tok}");
+    // diff_tok tore the realm down; rerun for the async
+    // half and drain turns until it settles.
+    tok_setup(&mut realm);
+    realm.set_virtual_clock(false);
+    let _ = realm.eval(EvalKind::Classic, &diff_wrap(script), "using.js");
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let async_out = loop {
+        let value = realm
+            .eval_expr("String(globalThis.__usingAsync)")
+            .unwrap_or_else(|e| JsValue::String(format!("{e}")));
+        if let JsValue::String(text) = &value {
+            if text != "pending" {
+                break text.clone();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "await using timed out"
+        );
+        let _ = realm.run_turn();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    tok_teardown(&mut realm);
+    assert_eq!(async_out, "g,f,e", "await using order");
+    eprintln!("tok using: sync+async page realm ok");
 }
