@@ -855,6 +855,20 @@ fn main() {
     // Round R9: indexed_db.js is written to the tok-js
     // subset directly (no Object.is, no slice(0, Infinity)),
     // so it runs verbatim in both engines with no rewrites.
+    println!("cargo:rerun-if-changed=src/bindings/web_tail49_family.js");
+    let web_tail49 = std::fs::read_to_string(
+        manifest.join("src/bindings/web_tail49_family.js"),
+    )
+    .expect("tok-js feature: read src/bindings/web_tail49_family.js");
+    let (wt_head, wt_rest) = web_tail49
+        .split_once("// === WEB_TAIL49 SPLIT 1 (build.rs splits here) ===")
+        .expect("tok-js feature: web_tail49 split-1 marker missing");
+    let (wt_mid, wt_end) = wt_rest
+        .split_once("// === WEB_TAIL49 SPLIT 2 (build.rs splits here) ===")
+        .expect("tok-js feature: web_tail49 split-2 marker missing");
+    let part46 = wt_head.to_string();
+    let part47 = wt_mid.to_string();
+    let part48 = wt_end.to_string();
     let part9 = std::fs::read_to_string(manifest.join("src/bindings/indexed_db.js"))
         .expect("tok-js feature: read src/bindings/indexed_db.js");
     let escape = |s: &str| {
@@ -917,7 +931,10 @@ fn main() {
         .replace("@DOM_PRELUDE42_JS@", &escape(&part42))
         .replace("@DOM_PRELUDE43_JS@", &escape(&part43))
         .replace("@DOM_PRELUDE44_JS@", &escape(&part44))
-        .replace("@DOM_PRELUDE45_JS@", &escape(&part45));
+        .replace("@DOM_PRELUDE45_JS@", &escape(&part45))
+        .replace("@DOM_PRELUDE46_JS@", &escape(&part46))
+        .replace("@DOM_PRELUDE47_JS@", &escape(&part47))
+        .replace("@DOM_PRELUDE48_JS@", &escape(&part48));
     let wrapper_path = out.join("tokjs.tok");
     std::fs::write(&wrapper_path, wrapper).expect("tok-js feature: write wrapper");
 
@@ -1012,6 +1029,7 @@ fn main() {
         manifest.join("src/bindings/webcodecs_family.js"),
         manifest.join("src/bindings/devices_family.js"),
         manifest.join("src/bindings/popover_fsobs_family.js"),
+        manifest.join("src/bindings/web_tail49_family.js"),
         manifest.join("src/bindings/css_obs_family.js"),
         manifest.join("src/bindings/webgl.js"),
         manifest.join("src/bindings/indexed_db.js"),

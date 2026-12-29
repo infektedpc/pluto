@@ -9446,3 +9446,15 @@ fn record178_navigator_scheduler_locks_waapi() {
     assert_eq!(read_str(&mut tab, "typeof visualViewport.width"), "number");
     assert_eq!(read_str(&mut tab, "typeof isSecureContext"), "boolean");
 }
+
+#[test]
+fn web_tail49_remaining_apis() {
+    let mut tab = test_tab();
+    let names = "SVGSVGElement SVGPathElement SVGRectElement SVGCircleElement SVGImageElement SVGTextElement SVGUseElement SVGGElement SVGLineElement SVGPolygonElement XSLTProcessor HTMLModElement HTMLUnknownElement DOMQuad Accelerometer Gyroscope Magnetometer AmbientLightSensor AbsoluteOrientationSensor RelativeOrientationSensor LinearAccelerationSensor GravitySensor BarcodeDetector FaceDetector TextDetector PaintWorkletGlobalScope LayoutWorkletGlobalScope AnimationWorkletGlobalScope AudioWorkletGlobalScope MediaRecorder MediaCapabilities PictureInPictureWindow NavigationHistoryEntry PageRevealEvent PageSwapEvent BeforeInstallPromptEvent NavigateEvent NavigationTransition AsyncIterator BackgroundFetchManager ContentIndex LaunchParams PrioritizedTaskScheduler CookieStore CookieChangeEvent ScrollTimeline NotificationEvent PaymentAddress GPUNavigator";
+    assert_eq!(
+        read_str(&mut tab, &format!("'{names}'.split(' ').filter(n => typeof globalThis[n] !== 'function').join(',')")),
+        ""
+    );
+    assert!(read_bool(&mut tab, "typeof cookieStore.get === 'function' && typeof navigation.entries === 'function' && typeof scheduler.postTask === 'function'"));
+    assert!(read_bool(&mut tab, "MediaRecorder.isTypeSupported('audio/webm;codecs=opus') === true"));
+}

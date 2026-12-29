@@ -382,6 +382,19 @@ pub fn install_api178<'js>(ctx: &Ctx<'js>, realm: &str) -> Result<(), String> {
     );
     ctx.eval::<(), _>(wrapped_popover_fsobs.as_str())
         .map_err(|e| format!("popover_fsobs_family shim: {e}"))?;
+    // Web tail 49 (Erin 2026-12-29): SVG/sensors/worklets/
+    // media/navigation/cookie-store/misc remaining named
+    // APIs, one implementation verbatim both engines
+    // (tok-js prelude parts 46/47/48).
+    let wrapped_web_tail49 = format!(
+        "try {{\n{}\n}} catch (e) {{\
+           globalThis.__pluto_api178_error = \
+             String((e && e.name) + \": \" + (e && e.message) + \"\\n\" + ((e && e.stack) || e));\
+         }}",
+        include_str!("web_tail49_family.js")
+    );
+    ctx.eval::<(), _>(wrapped_web_tail49.as_str())
+        .map_err(|e| format!("web_tail49_family shim: {e}"))?;
     let globals = ctx.globals();
     if let Ok(err) = globals.get::<_, Value>("__pluto_api178_error")
         && !err.is_undefined()

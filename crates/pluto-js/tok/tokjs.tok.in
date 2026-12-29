@@ -329,6 +329,17 @@ fn tokjsInstallDom() -> bool !io {
   if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
   tokjsResetAst()
   jsEval("@DOM_PRELUDE45_JS@")
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
+  // Parts 46/47/48: web tail 49 family
+  // (web_tail49_family.js, verbatim QuickJS via api178.rs).
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE46_JS@")
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE47_JS@")
+  if jsLastErrorKind() != 0 { ret tokjsInstallFail() }
+  tokjsResetAst()
+  jsEval("@DOM_PRELUDE48_JS@")
   ret jsLastErrorKind() == 0
 }
 
